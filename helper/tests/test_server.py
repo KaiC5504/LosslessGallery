@@ -1583,6 +1583,20 @@ async def test_once_backed_up_a_job_reserves_only_room_for_its_result_on_the_wor
     await wait_for_state(bclient, bauth, first, "done")
 
 
+def test_a_backed_up_job_whose_work_copy_is_still_there_reserves_room_for_its_result(tmp_path):
+    store = jobs.JobStore(tmp_path)
+    job = store.create(str(uuid.uuid4()), ".mov", 100, "balanced")
+    job.source_path.write_bytes(b"x" * 100)
+    job.state = "encoding"
+    assert store.reserved()[0] == 100
+
+    # The unlink of the work copy failed, or has not happened yet.
+    job.backup = {"relative_path": "undated/a.mov", "sha256": "ab" * 32, "backed_up_at": "2026-11-29T10:00:00Z"}
+    assert store.reserved()[0] == 100
+    job.result_path.write_bytes(b"r" * 40)
+    assert store.reserved()[0] == 60
+
+
 async def test_a_backup_in_progress_reserves_only_what_it_has_still_to_write(bclient, bauth, env, monkeypatch):
     real = backup._create
     writing, release = threading.Event(), threading.Event()

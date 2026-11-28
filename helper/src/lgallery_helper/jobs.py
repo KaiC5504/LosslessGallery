@@ -75,10 +75,13 @@ def sha256_of_file(path: Path) -> str:
 
 
 def _bytes_written(job: "Job") -> int:
+    skip = {"state.json", "state.json.tmp"}
     total = 0
     for current, _, names in os.walk(job.dir):
+        # A backed-up job's work copy is on its way out (or could not be removed); its room is not the result's.
+        left_out = skip | {job.source_path.name} if job.backup is not None and current == str(job.dir) else skip
         for name in names:
-            if name not in ("state.json", "state.json.tmp"):
+            if name not in left_out:
                 try:
                     total += os.stat(os.path.join(current, name)).st_size
                 except OSError:
@@ -222,7 +225,7 @@ class JobStore:
         backup_written = backup_written or (lambda job_id: 0)
         with self._lock:
             live = [job for job in self._jobs.values() if job.state in (RECEIVING, *_UNFINISHED)]
-        # Once backed up the work copy is gone and only the result is still to come.
+        # Once backed up only the result is still to come.
         work = sum(max(0, (2 if job.backup is None else 1) * job.size - _bytes_written(job)) for job in live)
         backup = sum(max(0, job.size - backup_written(job.id)) for job in live if job.backup is None)
         return work, backup
