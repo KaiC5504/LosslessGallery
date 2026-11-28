@@ -8,6 +8,10 @@ FFMPEG_MISSING = (
     "ffmpeg was not found. Install ffmpeg with SVT-AV1 and libvmaf and make sure it is on your PATH."
 )
 
+NO_AV1_ENCODER = (
+    "No AV1 encoder is available in your ffmpeg. Install a build with SVT-AV1 (libsvtav1)."
+)
+
 # Tried in this order; the software encoder is the fallback and always comes last.
 _HARDWARE_ENCODERS = ("av1_nvenc", "av1_qsv", "av1_amf")
 SOFTWARE_ENCODER = "libsvtav1"
@@ -128,13 +132,20 @@ def probe(path: Path) -> MediaInfo:
 
 
 def usable_av1_encoders(tools: Tools) -> list[str]:
-    """Hardware encoders that really work on this PC, best first, then libsvtav1.
+    """Hardware encoders that really work on this PC, best first, then libsvtav1 if the build has it.
 
     ffmpeg lists every encoder it was built with whether or not the matching hardware is
     present, so each one gets a short test encode instead of being trusted.
     """
     usable = [name for name in _HARDWARE_ENCODERS if _test_encode(tools, name)]
-    return [*usable, SOFTWARE_ENCODER]
+    if _lists_encoder(tools, SOFTWARE_ENCODER):
+        usable.append(SOFTWARE_ENCODER)
+    return usable
+
+
+def _lists_encoder(tools: Tools, name: str) -> bool:
+    listing = _capture([str(tools.ffmpeg), "-hide_banner", "-encoders"], "ffmpeg").stdout
+    return any(line.split()[1:2] == [name] for line in listing.splitlines())
 
 
 def _test_encode(tools: Tools, encoder: str) -> bool:

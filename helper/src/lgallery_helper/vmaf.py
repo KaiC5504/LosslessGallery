@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .ffmpeg import HelperError, Tools
+from .priority import background_popen_kwargs
 
 
 @dataclass
@@ -20,12 +21,12 @@ def score(
     reference: Path,
     threads: int,
     subsample: int = 5,
-    popen_kwargs: dict | None = None,
+    full_speed: bool = False,
 ) -> VmafScore:
     """VMAF of `distorted` against `reference` on every `subsample`-th frame.
 
     Both sides get the same 10-bit conversion so an 8-bit source is not marked down for the
-    encoder's 10-bit output. `popen_kwargs` carries the background priority.
+    encoder's 10-bit output. Runs at background priority unless `full_speed`.
     """
     # log_path sits inside the filter graph, where a drive letter's colon breaks parsing, so
     # ffmpeg runs in a scratch folder and writes a plain relative file name.
@@ -38,14 +39,15 @@ def score(
         )
         cmd = [
             str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-noautorotate", "-i", str(Path(distorted).resolve()),
-            "-noautorotate", "-i", str(Path(reference).resolve()),
+            "-filter_threads", str(threads), "-filter_complex_threads", str(threads),
+            "-threads", str(threads), "-noautorotate", "-i", str(Path(distorted).resolve()),
+            "-threads", str(threads), "-noautorotate", "-i", str(Path(reference).resolve()),
             "-lavfi", graph, "-f", "null", "-",
         ]
         try:
             result = subprocess.run(
                 cmd, cwd=scratch, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                stdin=subprocess.DEVNULL, **(popen_kwargs or {}),
+                stdin=subprocess.DEVNULL, **background_popen_kwargs(full_speed),
             )
         except OSError as exc:
             raise HelperError(f"Could not run ffmpeg to measure quality: {exc}") from exc

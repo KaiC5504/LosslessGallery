@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import vmaf
-from .ffmpeg import HelperError, MediaInfo, Tools, find_tools, probe, usable_av1_encoders
+from .ffmpeg import NO_AV1_ENCODER, HelperError, MediaInfo, Tools, find_tools, probe, usable_av1_encoders
 from .priority import background_popen_kwargs, worker_threads
 
 MAX_ATTEMPTS = 3
@@ -42,15 +42,19 @@ class UnsupportedInput(HelperError):
     """The video is outside what the helper can convert without changing anything but the video."""
 
 
+class EncodeFailed(HelperError):
+    """An encoder produced no usable file; with encoder="auto" the next one is tried."""
+
+
 @dataclass
 class EncodeReport:
     encoder: str
     quality: int
-    attempts: int
+    attempts: int  # of the encoder that produced the result
     met_target: bool
     size: int
     frames: int
-    seconds: float  # the whole run: every attempt and its quality check
+    seconds: float  # the whole run: every attempt, quality check and encoder tried
     vmaf_mean: float
     vmaf_p1: float
 
@@ -137,7 +141,65 @@ def _run_encode(
         if code != 0:
             errors.seek(0)
             tail = " ".join(errors.read().strip().splitlines()[-3:]) or "no details"
-            raise HelperError(f"ffmpeg stopped with an error while encoding: {tail}")
+            raise EncodeFailed(f"ffmpeg stopped with an error while encoding: {tail}")
+
+
+@dataclass
+class _Job:
+    tools: Tools
+    info: MediaInfo
+    src: Path
+    dst: Path
+    target: Target
+    preset: str
+    threads: int
+    full_speed: bool
+    on_progress: Callable[[float], None] | None
+    started: float
+
+
+def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
+    popen_kwargs = background_popen_kwargs(job.full_speed)
+    quality = START_QUALITY[encoder][job.preset]
+    dst = job.dst
+    attempt_files: list[Path] = []
+    try:
+        attempt = 0
+        while True:
+            attempt += 1
+            part = dst.with_name(f".{dst.stem}.attempt{attempt}{dst.suffix}")
+            attempt_files.append(part)
+            _run_encode(
+                build_command(job.tools, job.info, job.src, part, encoder, quality, job.threads),
+                job.info.duration, popen_kwargs, job.on_progress,
+            )
+            frames = probe(part).frame_count
+            if frames != job.info.frame_count:
+                raise EncodeFailed(
+                    f"The encoded video has {frames} frames but the original has {job.info.frame_count}; "
+                    "the result was discarded."
+                )
+            result = vmaf.score(job.tools, part, job.src, job.threads, full_speed=job.full_speed)
+            met = result.mean >= job.target.vmaf_mean and result.p1 >= job.target.vmaf_p1
+            if met or attempt == MAX_ATTEMPTS or quality <= QUALITY_FLOOR:
+                os.replace(part, dst)
+                return EncodeReport(
+                    encoder=encoder, quality=quality, attempts=attempt, met_target=met,
+                    size=dst.stat().st_size, frames=frames, seconds=time.monotonic() - job.started,
+                    vmaf_mean=result.mean, vmaf_p1=result.p1,
+                )
+            part.unlink()
+            quality = max(QUALITY_FLOOR, quality - QUALITY_STEP)
+    finally:
+        for leftover in attempt_files:
+            leftover.unlink(missing_ok=True)
+
+
+def _check_paths(src: Path, dst: Path) -> None:
+    if src.resolve() == dst.resolve() or (dst.exists() and src.samefile(dst)):
+        raise HelperError("The output file must be a different file from the original, which is never overwritten.")
+    if not dst.suffix:
+        raise HelperError(f"The output file name '{dst.name}' needs an extension such as .mp4.")
 
 
 def encode_to_target(
@@ -150,53 +212,31 @@ def encode_to_target(
 ) -> EncodeReport:
     """Encode `src` to AV1 at `dst`, lowering the quality number until VMAF meets the preset.
 
-    `on_progress` gets 0..1 for the encode of the attempt in progress.
+    With encoder="auto" an encoder whose encode fails hands over to the next usable one; a
+    named encoder never does. `on_progress` gets 0..1 for the encode of the attempt in progress.
     """
     src, dst = Path(src), Path(dst)
     if preset not in TARGETS:
         raise HelperError(f"Unknown preset '{preset}'. Use one of: {', '.join(TARGETS)}.")
     if encoder != "auto" and encoder not in START_QUALITY:
         raise HelperError(f"Unknown encoder '{encoder}'. Use auto or one of: {', '.join(START_QUALITY)}.")
+    _check_paths(src, dst)
 
     info = probe(src)
     _check_supported(info)
     tools = find_tools()
-    if encoder == "auto":
-        encoder = usable_av1_encoders(tools)[0]
+    candidates = usable_av1_encoders(tools) if encoder == "auto" else [encoder]
+    if not candidates:
+        raise HelperError(NO_AV1_ENCODER)
 
-    target = TARGETS[preset]
-    threads = worker_threads(full_speed)
-    popen_kwargs = background_popen_kwargs(full_speed)
-    quality = START_QUALITY[encoder][preset]
-    started = time.monotonic()
-    attempt_files: list[Path] = []
-    try:
-        attempt = 0
-        while True:
-            attempt += 1
-            part = dst.with_name(f".{dst.stem}.attempt{attempt}{dst.suffix}")
-            attempt_files.append(part)
-            _run_encode(
-                build_command(tools, info, src, part, encoder, quality, threads),
-                info.duration, popen_kwargs, on_progress,
-            )
-            frames = probe(part).frame_count
-            if frames != info.frame_count:
-                raise HelperError(
-                    f"The encoded video has {frames} frames but the original has {info.frame_count}; "
-                    "the result was discarded."
-                )
-            result = vmaf.score(tools, part, src, threads, popen_kwargs=popen_kwargs)
-            met = result.mean >= target.vmaf_mean and result.p1 >= target.vmaf_p1
-            if met or attempt == MAX_ATTEMPTS or quality <= QUALITY_FLOOR:
-                os.replace(part, dst)
-                return EncodeReport(
-                    encoder=encoder, quality=quality, attempts=attempt, met_target=met,
-                    size=dst.stat().st_size, frames=frames, seconds=time.monotonic() - started,
-                    vmaf_mean=result.mean, vmaf_p1=result.p1,
-                )
-            part.unlink()
-            quality = max(QUALITY_FLOOR, quality - QUALITY_STEP)
-    finally:
-        for leftover in attempt_files:
-            leftover.unlink(missing_ok=True)
+    job = _Job(
+        tools=tools, info=info, src=src, dst=dst, target=TARGETS[preset], preset=preset,
+        threads=worker_threads(full_speed), full_speed=full_speed, on_progress=on_progress,
+        started=time.monotonic(),
+    )
+    for name in candidates[:-1]:
+        try:
+            return _closed_loop(job, name)
+        except EncodeFailed:
+            continue
+    return _closed_loop(job, candidates[-1])
