@@ -159,6 +159,12 @@ private struct PlaybackControls: View {
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
+            if let notice = session.notice {
+                Text(notice)
+                    .font(.footnote)
+                    .foregroundStyle(.yellow)
+                    .multilineTextAlignment(.center)
+            }
             HStack {
                 soundButton
                 Spacer()
@@ -245,7 +251,9 @@ private struct FrameTimeline {
     var end: Double
 
     var lastFrame: Int {
-        max(0, Int(((end - origin) / step).rounded(.up)) - 1)
+        // The epsilon keeps a length that is an exact multiple of the step, which floating point
+        // lands a hair above, from counting one frame too many.
+        max(0, Int(((end - origin) / step - 0.001).rounded(.up)) - 1)
     }
 
     func frame(at seconds: Double) -> Int {
@@ -282,6 +290,7 @@ private final class CompareSession: ObservableObject {
     @Published private(set) var time: Double = 0
     @Published private(set) var duration: Double = 0
     @Published private(set) var displayAspect: CGFloat?
+    @Published private(set) var notice: String?
     /// Only the original is ever audible: the same track from both would echo.
     @Published var soundOn = false {
         didSet {
@@ -293,7 +302,10 @@ private final class CompareSession: ObservableObject {
         }
     }
 
+    private static let maxResyncs = 3
+
     private var timeline = FrameTimeline(origin: 0, step: 1.0 / 30, end: 0)
+    private var resyncs = 0
     private var frame = 0
     private var pendingSeek: CMTime?
     private var seeking = false
@@ -362,7 +374,7 @@ private final class CompareSession: ObservableObject {
     }
 
     func play() {
-        guard status == .ready, !isPlaying else { return }
+        guard status == .ready, !stopped, !isPlaying else { return }
         isPlaying = true
         if frame >= timeline.lastFrame {
             seek(toFrame: 0)
@@ -389,13 +401,13 @@ private final class CompareSession: ObservableObject {
     }
 
     func step(by count: Int) {
-        guard status == .ready else { return }
+        guard status == .ready, !stopped else { return }
         pause()
         seek(toFrame: frame + count)
     }
 
     func beginScrubbing() {
-        guard status == .ready, !scrubbing else { return }
+        guard status == .ready, !stopped, !scrubbing else { return }
         playingBeforeScrub = isPlaying
         pause()
         scrubbing = true
@@ -403,7 +415,7 @@ private final class CompareSession: ObservableObject {
 
     /// Also reached without beginScrubbing, when VoiceOver adjusts the slider.
     func scrub(to seconds: Double) {
-        guard status == .ready else { return }
+        guard status == .ready, !stopped else { return }
         if isPlaying {
             pause()
         }
@@ -491,8 +503,9 @@ private final class CompareSession: ObservableObject {
         status = .failed(message)
     }
 
-    /// The shortest frame, so a step never skips a picture in variable frame rate video; at worst
-    /// it shows the same one twice. A tiny minimum from one stray frame falls back to the average.
+    /// The shortest frame, so in variable frame rate video a step never skips a picture; at worst
+    /// it shows the same one twice. A tiny minimum from one stray frame falls back to the average
+    /// rate instead, and then a step can skip a picture where frames are shorter than average.
     private static func frameStep(minimum: CMTime, nominalRate: Float) -> Double {
         let shortest = minimum.isValid ? minimum.seconds : 0
         if shortest.isFinite, shortest >= 1.0 / 240 {
@@ -552,9 +565,14 @@ private final class CompareSession: ObservableObject {
             return
         }
         let drift = abs(original.currentTime().seconds - converted.currentTime().seconds)
-        if drift > timeline.step, now.seconds < timeline.end - 0.5 {
-            pause()
+        guard drift > timeline.step, now.seconds < timeline.end - 0.5 else { return }
+        pause()
+        // A decoder that cannot keep up would otherwise restart forever.
+        if resyncs < Self.maxResyncs {
+            resyncs += 1
             play()
+        } else {
+            notice = "Playback can't keep up, use the frame controls."
         }
     }
 
@@ -562,8 +580,7 @@ private final class CompareSession: ObservableObject {
         startGeneration += 1
         let generation = startGeneration
         let group = DispatchGroup()
-        // Preroll raises an exception on a player that is not ready.
-        for player in [original, converted] where player.status == .readyToPlay {
+        for player in [original, converted] where Self.canPlay(player) {
             group.enter()
             player.preroll(atRate: 1) { _ in
                 group.leave()
@@ -585,6 +602,10 @@ private final class CompareSession: ObservableObject {
 
     private func startClock(_ generation: Int) {
         guard generation == startGeneration, isPlaying, !running, !stopped else { return }
+        guard Self.canPlay(original), Self.canPlay(converted) else {
+            isPlaying = false
+            return
+        }
         let now = CMClockGetTime(CMClockGetHostTimeClock())
         // A moment ahead, so both calls are made before the shared start arrives.
         let startAt = CMTimeAdd(now, CMTime(value: 1, timescale: 20))
@@ -592,6 +613,13 @@ private final class CompareSession: ObservableObject {
         converted.setRate(1, time: .invalid, atHostTime: startAt)
         running = true
         watchFrom = startAt.seconds + 0.25
+    }
+
+    /// Preroll raises an exception on a player that is not ready, and setRate is held to the same
+    /// rule. The player's own status can stay ready after its item is gone, so the item is
+    /// checked too.
+    private static func canPlay(_ player: AVPlayer) -> Bool {
+        player.status == .readyToPlay && player.currentItem?.status == .readyToPlay
     }
 
     /// A seek asked for while one is in flight replaces the waiting one instead of queueing
@@ -678,6 +706,8 @@ private final class CompareCanvasView: UIView {
     private let originalView: PlayerLayerView
     private let dividerLine = UIView()
     private let knob = DividerKnob(frame: CGRect(x: 0, y: 0, width: 36, height: 36))
+    private let originalChip = PictureChip(text: "Original")
+    private let convertedChip = PictureChip(text: "Converted")
 
     private var divider: CGFloat = 0.5
     private var zoomScale: CGFloat = 1
@@ -706,6 +736,8 @@ private final class CompareCanvasView: UIView {
         addSubview(convertedView)
         addSubview(originalClip)
         originalClip.addSubview(originalView)
+        addSubview(originalChip)
+        addSubview(convertedChip)
         addSubview(dividerLine)
         addSubview(knob)
         knob.onAdjust = { [weak self] change in
@@ -764,6 +796,16 @@ private final class CompareCanvasView: UIView {
         dividerLine.frame = CGRect(x: x - 1, y: 0, width: 2, height: size.height)
         dividerLine.layer.shadowPath = UIBezierPath(rect: dividerLine.bounds).cgPath
         knob.center = CGPoint(x: x, y: size.height / 2)
+
+        // With the divider at an edge the picture alone would not say which version it is.
+        let inset: CGFloat = 8
+        let originalSize = originalChip.sizeThatFits(.zero)
+        let convertedSize = convertedChip.sizeThatFits(.zero)
+        originalChip.frame = CGRect(origin: CGPoint(x: inset, y: inset), size: originalSize)
+        convertedChip.frame = CGRect(origin: CGPoint(x: size.width - inset - convertedSize.width, y: inset),
+                                     size: convertedSize)
+        originalChip.isHidden = x < originalSize.width + inset * 2
+        convertedChip.isHidden = size.width - x < convertedSize.width + inset * 2
     }
 
     private func clamped(_ point: CGPoint) -> CGPoint {
@@ -876,6 +918,38 @@ private final class PlayerLayerView: UIView {
 
     required init?(coder: NSCoder) {
         return nil
+    }
+}
+
+private final class PictureChip: UIView {
+    private static let padding = UIEdgeInsets(top: 3, left: 8, bottom: 3, right: 8)
+
+    private let label = UILabel()
+
+    init(text: String) {
+        super.init(frame: .zero)
+        backgroundColor = UIColor.black.withAlphaComponent(0.55)
+        layer.cornerRadius = 6
+        isUserInteractionEnabled = false
+        label.text = text
+        label.textColor = .white
+        label.font = .preferredFont(forTextStyle: .caption1)
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) {
+        return nil
+    }
+
+    override func sizeThatFits(_ size: CGSize) -> CGSize {
+        let text = label.intrinsicContentSize
+        return CGSize(width: ceil(text.width) + Self.padding.left + Self.padding.right,
+                      height: ceil(text.height) + Self.padding.top + Self.padding.bottom)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        label.frame = bounds.inset(by: Self.padding)
     }
 }
 
