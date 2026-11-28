@@ -3,7 +3,7 @@
 
     python scripts/ipa.py build [--create-signing] [--checks-only]
     python scripts/ipa.py status [RUN_ID]    # one look at a run (default: the latest)
-    python scripts/ipa.py install RUN_ID     # download, decrypt, install over USB, clean up
+    python scripts/ipa.py install RUN_ID [--wifi]   # download, decrypt, install, clean up
 
 There is no watch: the owner's GitHub account gets rate-limited, so a run is checked once
 when its state matters (exit 0 passed, 1 failed, 2 still going), never polled.
@@ -14,7 +14,9 @@ origin/main, and the `signing` environment is locked to main with its secrets in
 expired certificate. --checks-only runs the checks and stops before signing.
 
 install needs the IPA passphrase in LG_IPA_PASSPHRASE or in
-~/.lossless-gallery/ipa-passphrase, and the iPhone connected and trusted. It never prints the
+~/.lossless-gallery/ipa-passphrase, and the iPhone connected and trusted. --wifi reaches an
+unlocked iPhone on the same Wi-Fi instead of over USB (needs "Sync with this iPhone over Wi-Fi"
+ticked once in iTunes or Apple Devices). It never prints the
 passphrase, and removes the decrypted IPA and the download whether or not the install worked.
 """
 
@@ -256,8 +258,10 @@ def environment_without_secrets() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if k.upper() not in SECRET_VARIABLES}
 
 
-def install_command(uvx: str, ipa: Path) -> list[str]:
-    return [uvx, "--from", PYMOBILEDEVICE3, "pymobiledevice3", "apps", "install", str(ipa)]
+def install_command(uvx: str, ipa: Path, wifi: bool = False) -> list[str]:
+    command = [uvx, "--from", PYMOBILEDEVICE3, "pymobiledevice3", "apps", "install", str(ipa)]
+    # Apple's Windows service does not list Wi-Fi devices, so they are found by Bonjour instead.
+    return command + ["--mobdev2"] if wifi else command
 
 
 def decrypt(encrypted: Path, plain: Path, secret: str) -> None:
@@ -282,7 +286,7 @@ def remove_leftovers() -> None:
         print(f"WARNING: could not delete {WORK_DIR}: {error}. Delete it by hand.", file=sys.stderr)
 
 
-def cmd_install(run_id: str) -> int:
+def cmd_install(run_id: str, wifi: bool = False) -> int:
     current = view(run_id)
     if current["status"] != "completed" or current["conclusion"] != "success":
         print(f"run {run_id} is {current['conclusion'] or current['status']}, not a finished "
@@ -307,8 +311,8 @@ def cmd_install(run_id: str) -> int:
         ipa = WORK_DIR / "LosslessGallery.ipa"
         print("Decrypting...")
         decrypt(encrypted[0], ipa, secret)
-        print("Installing on the connected iPhone...")
-        return subprocess.run(install_command(uvx, ipa), env=environment_without_secrets()).returncode
+        print("Installing on the iPhone over Wi-Fi..." if wifi else "Installing on the connected iPhone...")
+        return subprocess.run(install_command(uvx, ipa, wifi), env=environment_without_secrets()).returncode
     finally:
         remove_leftovers()
 
@@ -326,6 +330,8 @@ def main(argv: list[str] | None = None) -> int:
     status.add_argument("run_id", nargs="?")
     install = commands.add_parser("install", help="download, decrypt and install a build")
     install.add_argument("run_id")
+    install.add_argument("--wifi", action="store_true",
+                         help="install over Wi-Fi instead of USB")
 
     args = parser.parse_args(argv)
     if args.command == "build":
@@ -333,7 +339,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "status":
         return cmd_status(args.run_id)
     if args.command == "install":
-        return cmd_install(args.run_id)
+        return cmd_install(args.run_id, args.wifi)
     parser.print_help()
     return 0
 

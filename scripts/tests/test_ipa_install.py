@@ -68,3 +68,10 @@ def test_decrypting_gets_the_passphrase_only_under_the_name_openssl_reads(monkey
     assert seen["IPA_PASSPHRASE"] == PHRASE
     assert "LG_IPA_PASSPHRASE" not in seen
     assert PHRASE not in " ".join(seen["command"])
+
+
+def test_wifi_finds_the_phone_by_bonjour_and_usb_does_not():
+    usb = ipa.install_command("uvx", ipa.Path("a.ipa"))
+    wifi = ipa.install_command("uvx", ipa.Path("a.ipa"), wifi=True)
+    assert "--mobdev2" not in usb
+    assert wifi == usb + ["--mobdev2"]

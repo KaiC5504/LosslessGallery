@@ -27,7 +27,8 @@ once (`ipa.py status <id>` lists them): fix them all before the next run. Load t
    when it should be done (about 10 minutes), or at once if it failed. Never `gh run watch`
    or a polling loop.
 4. `python scripts/ipa.py install <id>` with the iPhone plugged in and trusted
-   (`uvx pymobiledevice3 usbmux list` shows it). It downloads, decrypts with
+   (`uvx pymobiledevice3 usbmux list` shows it), or `install <id> --wifi` with it unlocked on
+   the same Wi-Fi (usbmux does not list Wi-Fi devices on Windows; `--wifi` finds it by Bonjour). It downloads, decrypts with
    `LG_IPA_PASSPHRASE` or `%USERPROFILE%\.lossless-gallery\ipa-passphrase`, installs, and
    deletes the IPA again.
 5. Report the build number (the run summary), what changed and numbered steps to try on the
