@@ -3,21 +3,63 @@ import SwiftUI
 import UIKit
 import GalleryCore
 
+/// The Library tab: every video, or the owner's albums.
 struct LibraryGridView: View {
     @ObservedObject var model: LibraryModel
     @ObservedObject var thumbnails: ThumbnailProvider
+
+    @State private var section: LibrarySection = .all
+
+    var body: some View {
+        Group {
+            switch section {
+            case .all:
+                LibraryVideoGrid(model: model, thumbnails: thumbnails, albumID: nil)
+            case .albums:
+                AlbumsView(model: model, thumbnails: thumbnails)
+            }
+        }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            Picker("Show", selection: $section) {
+                Text("All").tag(LibrarySection.all)
+                Text("Albums").tag(LibrarySection.albums)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(Color(uiColor: .systemBackground))
+        }
+    }
+}
+
+private enum LibrarySection: Hashable {
+    case all, albums
+}
+
+/// The grid for the whole library or for one album.
+struct LibraryVideoGrid: View {
+    @ObservedObject var model: LibraryModel
+    @ObservedObject var thumbnails: ThumbnailProvider
+    let albumID: String?
     @Environment(\.displayScale) private var displayScale
 
     @State private var selecting = false
     @State private var selection: Set<String> = []
-    @State private var opened: OpenedEntry?
+    @State private var viewing: ViewerRequest?
     @State private var convertAssets: [PHAsset] = []
     @State private var showingConvert = false
 
     private static let spacing: CGFloat = 2
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: LibraryGridView.spacing), count: 3)
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: LibraryVideoGrid.spacing), count: 3)
+
+    init(model: LibraryModel, thumbnails: ThumbnailProvider, albumID: String?) {
+        _model = ObservedObject(wrappedValue: model)
+        _thumbnails = ObservedObject(wrappedValue: thumbnails)
+        self.albumID = albumID
+    }
 
     var body: some View {
+        let shown = model.arranged(inAlbum: albumID)
         Group {
             if model.indexFailed {
                 ContentUnavailableView {
@@ -31,10 +73,10 @@ struct LibraryGridView: View {
                     .buttonStyle(.borderedProminent)
                 }
             } else {
-                grid
+                grid(shown)
             }
         }
-        .navigationTitle(selecting ? selectionTitle : "Library")
+        .navigationTitle(selecting ? selectionTitle(in: shown) : title)
         .toolbar {
             if selecting {
                 ToolbarItem(placement: .topBarLeading) {
@@ -42,15 +84,20 @@ struct LibraryGridView: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Convert…") {
-                        convertAssets = selectedAssets
+                        convertAssets = selectedAssets(in: shown)
                         showingConvert = true
                     }
-                    .disabled(selectedAssets.isEmpty)
+                    .disabled(selectedAssets(in: shown).isEmpty)
+                }
+            }
+            if !selecting {
+                ToolbarItem(placement: .topBarTrailing) {
+                    sortMenu
                 }
             }
         }
-        .navigationDestination(item: $opened) { opened in
-            ItemDetailView(entry: opened.entry, model: model)
+        .fullScreenCover(item: $viewing) { request in
+            ViewerScreen(entries: request.entries, start: request.start, model: model)
         }
         .sheet(isPresented: $showingConvert) {
             ConvertSheet(assets: convertAssets) {
@@ -60,7 +107,7 @@ struct LibraryGridView: View {
         .sensoryFeedback(.selection, trigger: selection)
     }
 
-    private var grid: some View {
+    private func grid(_ shown: [LibraryEntry]) -> some View {
         GeometryReader { proxy in
             let side = max(1, (proxy.size.width - Self.spacing * 2) / 3)
             let pixelSize = CGSize(width: side * displayScale, height: side * displayScale)
@@ -69,16 +116,22 @@ struct LibraryGridView: View {
                     FilterChips(selection: $model.filter)
                         .padding(.horizontal)
                         .padding(.vertical, 8)
-                    if model.entries.isEmpty {
+                    if model.sort == .largest, !model.sizeProgress.isComplete {
+                        SizeProgressRow(progress: model.sizeProgress)
+                            .padding(.horizontal)
+                            .padding(.bottom, 8)
+                    }
+                    if shown.isEmpty {
                         Text(emptyMessage)
                             .foregroundStyle(.secondary)
                             .padding(.top, 48)
                     } else {
                         LazyVGrid(columns: columns, spacing: Self.spacing) {
-                            ForEach(model.entries) { entry in
+                            ForEach(shown) { entry in
                                 let selectable = asset(for: entry) != nil
                                 let selected = selection.contains(entry.id)
                                 LibraryCell(entry: entry, source: model.thumbnailSource(for: entry),
+                                            size: model.byteSize(of: entry),
                                             thumbnails: thumbnails, pixelSize: pixelSize,
                                             generation: thumbnails.generation)
                                     .overlay(alignment: .topLeading) {
@@ -88,8 +141,9 @@ struct LibraryGridView: View {
                                     }
                                     .opacity(selecting && !selectable ? 0.4 : 1)
                                     // A NavigationLink would still open the item when a long press ends.
-                                    .onTapGesture { tap(entry) }
+                                    .onTapGesture { tap(entry, in: shown) }
                                     .onLongPressGesture(minimumDuration: 0.4) { startSelection(with: entry) }
+                                    .onAppear { model.loadSize(of: entry) }
                                     .accessibilityAddTraits(.isButton)
                                     .accessibilityAddTraits(selected ? .isSelected : [])
                                     .accessibilityAction(named: "Select") { startSelection(with: entry) }
@@ -101,12 +155,28 @@ struct LibraryGridView: View {
         }
     }
 
-    private var selectedAssets: [PHAsset] {
-        model.entries.filter { selection.contains($0.id) }.compactMap(asset(for:))
+    private var sortMenu: some View {
+        Menu {
+            Picker("Sort", selection: $model.sort) {
+                Text("Newest").tag(LibrarySort.newest)
+                Text("Largest First").tag(LibrarySort.largest)
+            }
+        } label: {
+            Label("Sort", systemImage: "arrow.up.arrow.down")
+        }
     }
 
-    private var selectionTitle: String {
-        let count = selectedAssets.count
+    private var title: String {
+        guard let albumID else { return "Library" }
+        return model.albums.first { $0.id == albumID }?.title ?? "Album"
+    }
+
+    private func selectedAssets(in shown: [LibraryEntry]) -> [PHAsset] {
+        shown.filter { selection.contains($0.id) }.compactMap(asset(for:))
+    }
+
+    private func selectionTitle(in shown: [LibraryEntry]) -> String {
+        let count = selectedAssets(in: shown).count
         return count == 0 ? "Select Videos" : "\(count) Selected"
     }
 
@@ -121,9 +191,9 @@ struct LibraryGridView: View {
         }
     }
 
-    private func tap(_ entry: LibraryEntry) {
+    private func tap(_ entry: LibraryEntry, in shown: [LibraryEntry]) {
         guard selecting else {
-            opened = OpenedEntry(entry: entry)
+            viewing = ViewerRequest(entries: shown, start: entry.id)
             return
         }
         guard asset(for: entry) != nil else { return }
@@ -147,24 +217,19 @@ struct LibraryGridView: View {
 
     private var emptyMessage: String {
         switch model.filter {
-        case .all: return "No videos yet."
+        case .all: return albumID == nil ? "No videos yet." : "No videos in this album."
         case .inPhotos: return "No unconverted videos in Photos."
         case .converted: return "Nothing converted yet."
         }
     }
 }
 
-/// Equal by id, so the pushed screen keeps the entry it was opened with while the library updates.
-private struct OpenedEntry: Hashable {
-    let entry: LibraryEntry
-
-    static func == (lhs: OpenedEntry, rhs: OpenedEntry) -> Bool {
-        lhs.entry.id == rhs.entry.id
-    }
-
-    func hash(into hasher: inout Hasher) {
-        hasher.combine(entry.id)
-    }
+/// The list as it was when the video was tapped, so the viewer pages in that order while the
+/// library keeps changing underneath.
+private struct ViewerRequest: Identifiable {
+    let id = UUID()
+    let entries: [LibraryEntry]
+    let start: LibraryEntry.ID
 }
 
 private struct SelectionMark: View {
@@ -210,48 +275,54 @@ private struct FilterChips: View {
     }
 }
 
+private struct SizeProgressRow: View {
+    let progress: SizeProgress
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ProgressView(value: Double(progress.known), total: Double(max(progress.total, 1)))
+            Text("Reading sizes: \(progress.known) of \(progress.total)")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 private struct LibraryCell: View {
     let entry: LibraryEntry
     let source: ThumbnailSource
+    let size: Int64?
     let thumbnails: ThumbnailProvider
     let pixelSize: CGSize
     let generation: Int
-
-    @State private var image: UIImage?
-    @State private var shownGeneration: Int?
-
-    private struct LoadKey: Equatable {
-        var source: ThumbnailSource
-        var pixelSize: CGSize
-        var generation: Int
-    }
 
     var body: some View {
         Rectangle()
             .fill(Color(uiColor: .secondarySystemBackground))
             .aspectRatio(1, contentMode: .fit)
             .overlay {
-                if let image {
-                    Image(uiImage: image)
-                        .resizable()
-                        .scaledToFill()
-                }
+                EntryThumbnail(source: source, thumbnails: thumbnails, pixelSize: pixelSize,
+                               generation: generation)
             }
             .clipped()
-            .overlay(alignment: .bottomTrailing) {
-                Text(DurationText.format(entry.durationSeconds))
-                    .font(.caption2.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.white)
-                    .shadow(radius: 2)
-                    .padding(4)
+            .overlay(alignment: .bottom) {
+                HStack(spacing: 2) {
+                    if let size {
+                        Text(size.formatted(.byteCount(style: .file)))
+                    }
+                    Spacer(minLength: 0)
+                    Text(DurationText.format(entry.durationSeconds))
+                }
+                .font(.caption2.weight(.semibold).monospacedDigit())
+                .lineLimit(1)
+                .foregroundStyle(.white)
+                .shadow(radius: 2)
+                .padding(4)
             }
             .overlay(alignment: .topTrailing) {
                 badges
             }
             .contentShape(Rectangle())
-            .task(id: LoadKey(source: source, pixelSize: pixelSize, generation: generation)) {
-                await load()
-            }
     }
 
     @ViewBuilder
@@ -274,6 +345,44 @@ private struct LibraryCell: View {
             .padding(4)
             .background(Color.black.opacity(0.45), in: Circle())
             .accessibilityLabel(title)
+    }
+}
+
+/// A video's picture, filling whatever frame it is given; the caller clips it.
+struct EntryThumbnail: View {
+    let source: ThumbnailSource
+    let thumbnails: ThumbnailProvider
+    let pixelSize: CGSize
+    let generation: Int
+
+    @State private var image: UIImage? = nil
+    @State private var shownGeneration: Int? = nil
+
+    private struct LoadKey: Equatable {
+        var source: ThumbnailSource
+        var pixelSize: CGSize
+        var generation: Int
+    }
+
+    init(source: ThumbnailSource, thumbnails: ThumbnailProvider, pixelSize: CGSize, generation: Int) {
+        self.source = source
+        self.thumbnails = thumbnails
+        self.pixelSize = pixelSize
+        self.generation = generation
+    }
+
+    var body: some View {
+        Color.clear
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                }
+            }
+            .task(id: LoadKey(source: source, pixelSize: pixelSize, generation: generation)) {
+                await load()
+            }
     }
 
     private func load() async {
