@@ -30,11 +30,14 @@ _MODULES = ("Network", "WebKit", "CloudKit")
 OUTSIDE_LOCAL_LINK = [(name, re.compile(re.escape(name))) for name in _NAMES]
 OUTSIDE_LOCAL_LINK += [(f"import {m}", re.compile(rf"\bimport\s+{m}\b")) for m in _MODULES]
 
+_INTERFACES = ("allowsCellularAccess", "allowsExpensiveNetworkAccess", "allowsConstrainedNetworkAccess")
+
 # Opting in is forbidden even inside LocalLink: the link is for the home Wi-Fi only.
-EVERYWHERE = [
-    (f"{name} = true", re.compile(rf"\b{name}\s*=\s*true\b"))
-    for name in ("allowsCellularAccess", "allowsExpensiveNetworkAccess")
-]
+EVERYWHERE = [(f"{name} = true", re.compile(rf"\b{name}\s*=\s*true\b")) for name in _INTERFACES]
+
+# The defaults allow all three, so the session has to say no to each of them, in code.
+PINNED_SESSION = LOCAL_LINK / "PinnedSession.swift"
+REQUIRED_IN_PINNED_SESSION = [(f"{name} = false", re.compile(rf"\b{name}\s*=\s*false\b")) for name in _INTERFACES]
 
 
 @dataclass(frozen=True)
@@ -64,7 +67,16 @@ def find_violations(root: Path) -> list[Violation]:
         for number, line in enumerate(text.splitlines(), start=1):
             found += [Violation(path, number, token) for token, pattern in rules
                       if pattern.search(line)]
-    return found
+    return found + _missing_opt_outs(root)
+
+
+def _missing_opt_outs(root: Path) -> list[Violation]:
+    path = root / PINNED_SESSION
+    if not path.is_file():
+        return []
+    code = [line.split("//", 1)[0] for line in path.read_text(encoding="utf-8", errors="replace").splitlines()]
+    return [Violation(path, 0, f"missing {token}") for token, pattern in REQUIRED_IN_PINNED_SESSION
+            if not any(pattern.search(line) for line in code)]
 
 
 def main() -> int:
@@ -74,7 +86,8 @@ def main() -> int:
         print(f"{v.path.relative_to(root).as_posix()}:{v.line}: {v.token}")
     if violations:
         print(f"{len(violations)} networking violation(s). Only {LOCAL_LINK.as_posix()}/ may "
-              "use networking APIs, and nothing may opt in to cellular or expensive networks.")
+              "use networking APIs, nothing may opt in to cellular, expensive or constrained networks, "
+              f"and {PINNED_SESSION.as_posix()} must opt out of all three.")
         return 1
     print("No networking APIs outside LocalLink.")
     return 0
