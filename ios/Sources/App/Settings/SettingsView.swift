@@ -4,6 +4,7 @@ import Photos
 
 struct SettingsView: View {
     @EnvironmentObject private var environment: AppEnvironment
+    @State private var pairingSheet = false
 
     var body: some View {
         List {
@@ -12,6 +13,11 @@ struct SettingsView: View {
             }
             Section("Photos") {
                 PhotosAccessRow(photos: environment.photos)
+            }
+            Section("PC helper") {
+                PairingView(store: environment.pairing) {
+                    pairingSheet = true
+                }
             }
             Section {
                 NavigationLink("Developer") {
@@ -23,6 +29,9 @@ struct SettingsView: View {
             }
         }
         .navigationTitle("Settings")
+        .sheet(isPresented: $pairingSheet) {
+            PairingScanSheet(store: environment.pairing)
+        }
     }
 
     static var build: String {

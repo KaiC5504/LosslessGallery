@@ -11,6 +11,8 @@ final class AppEnvironment: ObservableObject {
     let vault: VaultWriter
     let thumbnails: ThumbnailProvider
     let library: LibraryModel
+    let pairing: PairingStore
+    let staging: URL
 
     init() throws {
         let folders = try AppFolders.prepare()
@@ -24,6 +26,8 @@ final class AppEnvironment: ObservableObject {
                             importStaging: folders.importStaging)
         thumbnails = ThumbnailProvider(folder: folders.thumbnails)
         library = LibraryModel(photos: photos, database: database, layout: layout)
+        pairing = PairingStore()
+        staging = folders.staging
     }
 }
 
