@@ -23,16 +23,18 @@ class FakeFfmpeg:
         self.calls = []
         self.frames = {"d.mp4": 200, "r.mp4": 200}
         self.scored: int | None = None
+        self.paired = 200  # what ffmpeg's progress reports: frame pairs that went through libvmaf
         monkeypatch.setattr(vmaf.subprocess, "run", self._run)
         monkeypatch.setattr(vmaf, "video_packets", lambda tools, path: packets(self.frames[Path(path).name]))
 
     def _run(self, cmd, cwd, **kwargs):
         self.calls.append((cmd, kwargs))
         subsample = int(cmd[cmd.index("-lavfi") + 1].split("n_subsample=")[1].split(":")[0])
-        numbers = list(range(0, 200, subsample))[: self.scored]
+        numbers = list(range(0, self.paired, subsample))[: self.scored]
         frames = [{"frameNum": n, "metrics": {"vmaf": float(n + 1)}} for n in numbers]
         (Path(cwd) / "vmaf.json").write_text(json.dumps({"frames": frames}), encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        progress = f"frame={self.paired // 2}\nprogress=continue\nframe={self.paired}\nprogress=end\n"
+        return subprocess.CompletedProcess(cmd, 0, progress, "")
 
     def __getitem__(self, i):
         return self.calls[i]
@@ -77,6 +79,20 @@ def test_a_score_that_missed_frames_fails_instead_of_giving_a_number(fake_ffmpeg
         vmaf.score(TOOLS, Path("d.mp4"), Path("r.mp4"), threads=4)
 
 
+def test_one_frame_lost_in_decoding_fails_even_where_the_scored_count_hides_it(fake_ffmpeg):
+    # 199 pairs on every 5th frame still give 40 scored frames, the same as 200 would.
+    fake_ffmpeg.paired = 199
+    with pytest.raises(HelperError, match="every frame"):
+        vmaf.score(TOOLS, Path("d.mp4"), Path("r.mp4"), threads=4)
+
+
+def test_the_pairs_are_counted_from_ffmpegs_progress(fake_ffmpeg):
+    vmaf.score(TOOLS, Path("d.mp4"), Path("r.mp4"), threads=4)
+    cmd, _ = fake_ffmpeg[0]
+    assert after(cmd, "-progress") == "pipe:1"
+    assert cmd.index("-progress") < cmd.index("-i")
+
+
 def test_every_stage_is_capped_to_the_given_threads(fake_ffmpeg):
     vmaf.score(TOOLS, Path("d.mp4"), Path("r.mp4"), threads=4)
     cmd, _ = fake_ffmpeg[0]
@@ -103,14 +119,14 @@ def after(cmd, flag):
     return cmd[cmd.index(flag) + 1]
 
 
-def sample_run(monkeypatch, logged=90, sample_frames=90):
+def sample_run(monkeypatch, logged=90, sample_frames=90, paired=None):
     calls = []
 
     def run(cmd, cwd, **kwargs):
         calls.append((cmd, kwargs))
         log = [{"frameNum": n, "metrics": {"vmaf": 90.0 + n}} for n in range(logged)]
         (Path(cwd) / "vmaf.json").write_text(json.dumps({"frames": log}), encoding="utf-8")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        return subprocess.CompletedProcess(cmd, 0, f"frame={logged if paired is None else paired}\nprogress=end\n", "")
 
     monkeypatch.setattr(vmaf.subprocess, "run", run)
     monkeypatch.setattr(
@@ -152,6 +168,31 @@ def test_a_sample_that_does_not_line_up_fails_the_quick_score(monkeypatch):
     sample_run(monkeypatch, logged=89, sample_frames=90)
     with pytest.raises(HelperError, match="line up"):
         vmaf.score_samples(TOOLS, [(Path("s1.mp4"), 0.0, 3.0)], Path("r.mp4"), threads=4, full_speed=False)
+
+
+def test_a_sample_with_fewer_pairs_than_frames_fails_the_quick_score(monkeypatch):
+    sample_run(monkeypatch, logged=90, sample_frames=90, paired=89)
+    with pytest.raises(HelperError, match="line up"):
+        vmaf.score_samples(TOOLS, [(Path("s1.mp4"), 0.0, 3.0)], Path("r.mp4"), threads=4, full_speed=False)
+
+
+def test_a_stop_between_samples_stops_the_scoring(monkeypatch):
+    calls = sample_run(monkeypatch)
+
+    class Stop(Exception):
+        pass
+
+    checks = []
+
+    def before_each():  # like the job's progress hook: once stopped, it raises every time
+        checks.append(1)
+        if len(checks) >= 2:
+            raise Stop
+
+    samples = [(Path(f"s{i}.mp4"), 10.0 * i, 3.0) for i in range(4)]
+    with pytest.raises(Stop):
+        vmaf.score_samples(TOOLS, samples, Path("r.mp4"), threads=2, full_speed=False, before_each=before_each)
+    assert len(calls) == 1
 
 
 def test_a_failed_sample_fails_the_quick_score(monkeypatch):
@@ -211,3 +252,25 @@ def test_a_real_video_with_variable_frame_timing_is_scored_frame_for_frame(tmp_p
     result = vmaf.score(find_tools(), dist, ref, threads=2, subsample=1)
     assert result.frames == 180
     assert result.p1 > 90
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not _has_libvmaf(), reason="needs ffmpeg and ffprobe with libvmaf")
+def test_a_real_side_one_frame_short_fails_the_score_where_the_scored_count_would_hide_it(tmp_path, monkeypatch):
+    from lgallery_helper import ffmpeg as real_ffmpeg
+
+    # 200 frames on every 5th: 199 pairs also give 40 scored frames. The packet counts are made to
+    # agree, as when a decoder loses a frame the container still lists.
+    ref, dist = tmp_path / "ref.mp4", tmp_path / "dist.mp4"
+    run = lambda *a: subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *a], check=True)
+    run("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=30", "-frames:v", "200", "-c:v", "libx264",
+        "-pix_fmt", "yuv420p", str(ref))
+    run("-i", str(ref), "-frames:v", "199", "-c:v", "libx264", "-crf", "20", str(dist))
+    tools = real_ffmpeg.find_tools()
+    real = real_ffmpeg.video_packets
+    reference_packets = real(tools, ref)
+    monkeypatch.setattr(vmaf, "video_packets", lambda t, path: reference_packets if path == dist else real(t, path))
+    with pytest.raises(HelperError, match="every frame"):
+        vmaf.score(tools, dist, ref, threads=2, subsample=5)
+    monkeypatch.setattr(vmaf, "video_packets", real)
+    assert vmaf.score(tools, ref, ref, threads=2, subsample=5).frames == 40

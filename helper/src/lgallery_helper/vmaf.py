@@ -1,6 +1,7 @@
 import json
 import subprocess
 import tempfile
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,8 +30,9 @@ def pooled(values: list[float]) -> VmafScore:
 def _run_libvmaf(
     tools: Tools, distorted: tuple[list[str], Path], reference: tuple[list[str], Path],
     threads: int, subsample: int, full_speed: bool,
-) -> list[dict]:
-    """libvmaf's per-frame log for `distorted` against `reference`, each given as (seek arguments, path).
+) -> tuple[list[dict], int]:
+    """libvmaf's per-frame log for `distorted` against `reference`, each given as (seek arguments,
+    path), and how many frame pairs it compared, scored or not.
 
     Both sides get the same 10-bit conversion so an 8-bit source is not marked down for the
     encoder's 10-bit output.
@@ -41,8 +43,9 @@ def _run_libvmaf(
         log_name = "vmaf.json"
         # Frames are paired by index: paired by timestamp, libvmaf's frame sync matches some
         # frames with their neighbours when the two files round frame times differently
-        # (variable frame timing, or after a seek). shortest=1 stops it padding a short side,
-        # so the callers' frame counts catch a mismatch.
+        # (variable frame timing, or after a seek). With shortest=1 it stops at the end of the
+        # shorter side, so the number of pairs (the frames ffmpeg's progress counts out of
+        # libvmaf) is the smaller of the two sides' decoded frames, which the callers check.
         graph = (
             "[0:v]settb=1/30,setpts=N,format=yuv420p10le[d];"
             "[1:v]settb=1/30,setpts=N,format=yuv420p10le[r];"
@@ -50,7 +53,7 @@ def _run_libvmaf(
             f":log_fmt=json:log_path={log_name}"
         )
         cmd = [
-            str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin",
+            str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:1", "-nostats",
             "-filter_threads", str(threads), "-filter_complex_threads", str(threads),
         ]
         for seek, path in (distorted, reference):
@@ -67,9 +70,10 @@ def _run_libvmaf(
         if result.returncode != 0 or not log.is_file():
             detail = result.stderr.strip().splitlines()[-1:] or ["no details"]
             raise HelperError(f"Measuring quality with VMAF failed: {detail[0]}")
+        counts = [line[len("frame="):] for line in result.stdout.splitlines() if line.startswith("frame=")]
         try:
-            return json.loads(log.read_text(encoding="utf-8"))["frames"]
-        except (KeyError, TypeError, ValueError) as exc:
+            return json.loads(log.read_text(encoding="utf-8"))["frames"], int(counts[-1])
+        except (KeyError, TypeError, ValueError, IndexError) as exc:
             raise HelperError("Measuring quality with VMAF failed: its log could not be read.") from exc
 
 
@@ -91,30 +95,35 @@ def score(
     count = len(video_packets(tools, reference).pts)
     if len(video_packets(tools, distorted).pts) != count:
         raise HelperError("Measuring quality with VMAF failed: the two videos do not have the same number of frames.")
-    frames = _run_libvmaf(tools, ([], distorted), ([], reference), threads, subsample, full_speed)
-    if len(frames) != -(-count // subsample):
-        raise HelperError("Measuring quality with VMAF failed: it did not score every frame of the video.")
+    frames, paired = _run_libvmaf(tools, ([], distorted), ([], reference), threads, subsample, full_speed)
+    # A frame lost in decoding on either side would shift every later pair by one.
+    if paired != count or len(frames) != -(-count // subsample):
+        raise HelperError("Measuring quality with VMAF failed: it did not compare every frame of the video.")
     return pooled([f["metrics"]["vmaf"] for f in frames])
 
 
 def score_samples(
     tools: Tools, samples: list[tuple[Path, float, float]], reference: Path, threads: int, full_speed: bool,
+    before_each: Callable[[], None] | None = None,
 ) -> VmafScore:
     """Every frame of each (sample file, start, length) against that stretch of `reference`, pooled.
 
     A sample's first and last frames lack a neighbour on one side and are left out.
+    `before_each` runs before each sample is scored; an exception from it stops the scoring.
     """
     parts = max(1, min(threads // THREADS_PER_SAMPLE, len(samples)))
     per = max(1, threads // parts)
 
     def one(sample: tuple[Path, float, float]) -> list[float]:
+        if before_each:
+            before_each()
         path, start, length = sample
         expected = len(video_packets(tools, path).pts)
-        frames = _run_libvmaf(
+        frames, paired = _run_libvmaf(
             tools, ([], path), (["-ss", f"{start:.3f}", "-t", f"{length:.3f}"], reference),
             per, 1, full_speed,
         )
-        if len(frames) != expected:
+        if paired != expected or len(frames) != expected:
             raise HelperError(
                 "Measuring quality with VMAF failed: a sample did not line up with the original."
             )
