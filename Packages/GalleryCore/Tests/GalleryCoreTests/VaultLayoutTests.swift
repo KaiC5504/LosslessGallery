@@ -76,6 +76,31 @@ final class VaultLayoutTests: XCTestCase {
         }
     }
 
+    func testMasterNameShapeMatchesWhatTheLayoutGives() {
+        let s = Fixtures.sidecar()
+        let stem = layout.baseName(originalFilename: s.originalFilename, itemID: s.itemID)
+        for role in [RenditionRole.original, .edited] {
+            for ext in ["mp4", "MOV", "m4v"] {
+                let name = layout.masterURL(for: s, role: role, fileExtension: ext).lastPathComponent
+                XCTAssertTrue(VaultLayout.isMasterName(name, stem: stem, role: role), name)
+            }
+        }
+    }
+
+    func testMasterNameShapeRefusesEverythingElse() {
+        let stem = "IMG_1188-3f2a9c1e"
+        let refusedAsOriginal = [
+            "", stem, "\(stem).", "\(stem).edited.mp4", "\(stem).m-4", "\(stem).mp4/", "\(stem).mp4.json",
+            "x\(stem).mp4", "IMG_1188-3f2a9c1f.mp4", "../\(stem).mp4", "\(stem).mp４",
+        ]
+        for name in refusedAsOriginal {
+            XCTAssertFalse(VaultLayout.isMasterName(name, stem: stem, role: .original), name)
+        }
+        for name in ["\(stem).mp4", "\(stem).edited.", "\(stem).edited.a.mp4", "\(stem)edited.mp4"] {
+            XCTAssertFalse(VaultLayout.isMasterName(name, stem: stem, role: .edited), name)
+        }
+    }
+
     func testUndatedSidecarLivesInUndated() {
         let s = Fixtures.sidecar(captureDate: nil)
         XCTAssertEqual(layout.sidecarURL(for: s).deletingLastPathComponent().lastPathComponent, "undated")

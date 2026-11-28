@@ -20,6 +20,9 @@ enum VaultWriterError: LocalizedError {
     case purgeIncomplete(removed: Int, failures: [String])
     case notOwnFile(String)
     case filesMissing
+    case notUntouched
+    case sidecarAheadOfIndex(String)
+    case masterPathTaken(String)
 
     var errorDescription: String? {
         switch self {
@@ -57,6 +60,15 @@ enum VaultWriterError: LocalizedError {
         case .filesMissing:
             return "None of this video's files are left in the vault, so it cannot be restored. "
                 + "Delete it now to finish removing it."
+        case .notUntouched:
+            return "This video has a converted version in the vault, so it was not removed."
+        case .sidecarAheadOfIndex(let detail):
+            return "The change was saved in the video's sidecar file, but the library index could not be "
+                + "updated and the file could not be put back, so the two disagree (\(detail)). "
+                + "Storage → Rebuild index brings the index level with the file."
+        case .masterPathTaken(let name):
+            return "Something in the vault already has the name \(name) and belongs elsewhere, so the converted "
+                + "file was not saved. Nothing was deleted."
         }
     }
 
@@ -209,23 +221,34 @@ final class VaultWriter: Sendable {
         }
     }
 
-    /// Deletes the item's masters, its sidecar and its index row, but only while its original is
-    /// still in Photos: otherwise the vault holds the only copy. The original is not touched.
+    /// Deletes an untouched import's masters, its sidecar and its index row, but only while its
+    /// original is still in Photos: otherwise the vault holds the only copy. The original is not
+    /// touched. An item with any converted rendition is refused.
     func remove(itemID: UUID) throws {
         try serialized {
             let records = try database.items()
             guard let record = records.first(where: { $0.sidecar.itemID == itemID }) else { return }
+            // The caller chose the item from an earlier read; a commit since then may have added a
+            // converted master, and the file may be ahead of the row.
+            let onDisk = try sidecarOnDisk(of: record)
+            let current = onDisk ?? record.sidecar
+            let renditions = current.renditions + record.sidecar.renditions
+            guard !renditions.isEmpty, renditions.allSatisfy({
+                $0.level == .untouched && $0.masterSHA256.lowercased() == $0.originalSHA256.lowercased()
+            }) else {
+                throw VaultWriterError.notUntouched
+            }
             // The owner can delete the original in Photos at any time, so `originalDeletedAt` alone
             // is not enough; Photos is asked as well. Without full access it reports nothing, which
             // also refuses.
-            guard let identifier = record.sidecar.photosLocalIdentifier,
+            guard let identifier = current.photosLocalIdentifier,
+                  identifier == record.sidecar.photosLocalIdentifier,
                   PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).count > 0,
-                  record.sidecar.renditions.allSatisfy({ $0.originalDeletedAt == nil })
+                  renditions.allSatisfy({ $0.originalDeletedAt == nil })
             else {
                 throw VaultWriterError.onlyCopy
             }
-            let masters = try ownMasters(of: record.sidecar.renditions, record: record, onDisk: nil,
-                                         others: records)
+            let masters = try ownMasters(of: renditions, record: record, onDisk: onDisk, others: records)
             let sidecarURL = try ownSidecar(of: record)
             let fileManager = FileManager.default
             for master in masters {
@@ -267,7 +290,7 @@ final class VaultWriter: Sendable {
                 }
                 return
             }
-            _ = try apply(mark, to: record, onDisk: onDisk)
+            _ = try apply(mark, to: record, onDisk: onDisk, undoingOnIndexFailure: false)
         }
     }
 
@@ -375,6 +398,38 @@ final class VaultWriter: Sendable {
         return removed
     }
 
+    /// Reads the index and the vault's files with the lock held, so the scan never catches a write
+    /// half done, such as a purge that has removed a master but not yet its sidecar. Waits behind
+    /// a commit's hashing: not for the main actor.
+    func scanVault() throws -> VaultSnapshot {
+        try serialized {
+            try VaultSnapshot.take(layout: layout, database: database)
+        }
+    }
+
+    /// Adds or refreshes the index row of every readable sidecar and removes nothing. The scan and
+    /// the merge share one hold of the lock: run apart, a trash between them would be undone in
+    /// the row but not the file, and a removed item would get its row back. Waits behind a
+    /// commit's hashing: not for the main actor.
+    func rebuildIndex() throws -> VaultSnapshot {
+        try serialized {
+            var snapshot = try VaultSnapshot.take(layout: layout, database: database)
+            try database.mergeIndex(from: snapshot.report.sidecars)
+            snapshot.indexedItemIDs?.formUnion(snapshot.report.sidecars.map(\.sidecar.itemID))
+            return snapshot
+        }
+    }
+
+    /// Developer only: empties the index and returns how many rows it had. No vault file is
+    /// touched. Waits behind a commit's hashing: not for the main actor.
+    func emptyIndex() throws -> Int {
+        try serialized {
+            let count = try database.items().count
+            try database.rebuildIndex(from: [])
+            return count
+        }
+    }
+
     /// Every method that reads an item's record and writes it back takes this lock; run
     /// unguarded, one would overwrite the other. Synchronous, so the lock is never held across
     /// a suspension. NSLock is not reentrant: nothing called inside may take it again.
@@ -421,14 +476,37 @@ final class VaultWriter: Sendable {
     /// Changes the file's version when there is one, the row's otherwise, and writes the sidecar
     /// and then the index. Nothing is written when the file and the row already say what `change`
     /// produces. Call with the lock held.
+    ///
+    /// Every later write starts from the file, so a change left in the file after its index write
+    /// failed would take effect with the next one, a trash with its old date, after the owner was
+    /// told it failed. Unless told otherwise, the file is put back as it was first.
     private func apply(_ change: (inout Sidecar) throws -> Void, to record: ItemRecord,
-                       onDisk: Sidecar?) throws -> Sidecar {
+                       onDisk: Sidecar?, undoingOnIndexFailure undo: Bool = true) throws -> Sidecar {
         var sidecar = onDisk ?? record.sidecar
         try change(&sidecar)
         guard sidecar != onDisk || sidecar != record.sidecar else { return sidecar }
         let sidecarURL = layout.root.appendingPathComponent(record.sidecarRelativePath)
+        // The bytes, not a re-encoding: they may hold fields this version does not know.
+        var previousFile: Data?
+        if onDisk != nil {
+            previousFile = try Data(contentsOf: sidecarURL)
+        }
         try SidecarCodec.encode(sidecar).write(to: sidecarURL, options: .atomic)
-        try database.upsert(sidecar, sidecarRelativePath: record.sidecarRelativePath)
+        do {
+            try database.upsert(sidecar, sidecarRelativePath: record.sidecarRelativePath)
+        } catch let indexError {
+            guard undo else { throw indexError }
+            do {
+                if let previousFile {
+                    try previousFile.write(to: sidecarURL, options: .atomic)
+                } else {
+                    try FileManager.default.removeItem(at: sidecarURL)
+                }
+            } catch {
+                throw VaultWriterError.sidecarAheadOfIndex(indexError.localizedDescription)
+            }
+            throw indexError
+        }
         return sidecar
     }
 
@@ -491,28 +569,17 @@ final class VaultWriter: Sendable {
         let stems = Set([record.sidecar, onDisk].compactMap { $0 }.map {
             layout.baseName(originalFilename: $0.originalFilename, itemID: itemID)
         })
-        // Lowercased: a case-insensitive volume would treat two spellings as one file.
-        var claimed = Set<String>()
-        for other in others where other.sidecar.itemID != itemID {
-            for rendition in other.sidecar.renditions {
-                if let url = layout.masterURL(named: rendition.masterFilename,
-                                              besideSidecarAt: other.sidecarRelativePath) {
-                    claimed.insert(url.standardizedFileURL.path.lowercased())
-                }
-            }
-        }
+        let claimed = claimedMasterPaths(in: others, except: itemID)
         var found: [URL] = []
         for (name, nameRoles) in roles.sorted(by: { $0.key < $1.key }) {
             guard let url = layout.masterURL(named: name, besideSidecarAt: record.sidecarRelativePath) else {
                 throw VaultWriterError.outsideVault(name)
             }
-            // "Contains the stem" would also pass another item whose name embeds this one's, such
-            // as a vault master exported and imported back into Photos.
             let shaped = stems.contains { stem in
-                nameRoles.contains { Self.isMasterName(name, stem: stem, role: $0) }
+                nameRoles.contains { VaultLayout.isMasterName(name, stem: stem, role: $0) }
             }
             guard !name.lowercased().hasSuffix(".json"), shaped,
-                  !claimed.contains(url.standardizedFileURL.path.lowercased())
+                  !claimed.contains(Self.pathKey(url))
             else {
                 throw VaultWriterError.notOwnFile(name)
             }
@@ -523,15 +590,23 @@ final class VaultWriter: Sendable {
         return found
     }
 
-    /// The shapes `VaultLayout.masterURL(for:role:fileExtension:)` produces: `<stem>.<ext>` for
-    /// the original and `<stem>.edited.<ext>` for the edit, the extension ASCII letters and digits.
-    private static func isMasterName(_ name: String, stem: String, role: RenditionRole) -> Bool {
-        let prefix = role == .edited ? "\(stem).edited." : "\(stem)."
-        guard name.hasPrefix(prefix) else { return false }
-        let fileExtension = name.dropFirst(prefix.count)
-        return !fileExtension.isEmpty && fileExtension.unicodeScalars.allSatisfy {
-            $0.isASCII && CharacterSet.alphanumerics.contains($0)
+    /// The masters that items other than `itemID` list, as `pathKey`s.
+    private func claimedMasterPaths(in records: [ItemRecord], except itemID: UUID) -> Set<String> {
+        var claimed = Set<String>()
+        for other in records where other.sidecar.itemID != itemID {
+            for rendition in other.sidecar.renditions {
+                if let url = layout.masterURL(named: rendition.masterFilename,
+                                              besideSidecarAt: other.sidecarRelativePath) {
+                    claimed.insert(Self.pathKey(url))
+                }
+            }
         }
+        return claimed
+    }
+
+    /// Lowercased: a case-insensitive volume would treat two spellings as one file.
+    private static func pathKey(_ url: URL) -> String {
+        url.standardizedFileURL.path.lowercased()
     }
 
     /// The item's sidecar file, or nil when it is already gone.
@@ -570,7 +645,7 @@ final class VaultWriter: Sendable {
         rendition.masterFilename = masterURL.lastPathComponent
 
         let replacedIndex = sidecar.renditions.firstIndex { $0.role == rendition.role }
-        let replacedName = replacedIndex.map { sidecar.renditions[$0].masterFilename }
+        let replacedRendition = replacedIndex.map { sidecar.renditions[$0] }
         // A new master must not erase that the original is gone: that fact is what keeps
         // `remove` from deleting the only copy. Deleting the asset takes every role with it, so
         // an added rendition inherits it from the others.
@@ -595,14 +670,8 @@ final class VaultWriter: Sendable {
         try fileManager.createDirectory(at: sidecarURL.deletingLastPathComponent(),
                                         withIntermediateDirectories: true)
 
-        // The master being replaced may have the same name; it waits in staging until the new
-        // item is fully in place.
-        var setAside: URL?
-        if replacedName == rendition.masterFilename, fileManager.fileExists(atPath: masterURL.path) {
-            let aside = stagingRoot.appendingPathComponent(UUID().uuidString)
-            try fileManager.moveItem(at: masterURL, to: aside)
-            setAside = aside
-        }
+        let setAside = try moveAside(at: masterURL, role: rendition.role, itemID: sidecar.itemID,
+                                    previous: previous)
 
         var moved = false
         var wroteSidecar = false
@@ -620,7 +689,7 @@ final class VaultWriter: Sendable {
                 try? fileManager.removeItem(at: masterURL)
             }
             if let setAside {
-                try? fileManager.moveItem(at: setAside, to: masterURL)
+                try? fileManager.moveItem(at: setAside.url, to: masterURL)
             }
             if wroteSidecar {
                 if let previous, let data = try? SidecarCodec.encode(previous.sidecar) {
@@ -632,13 +701,88 @@ final class VaultWriter: Sendable {
             throw error
         }
 
-        if let setAside {
-            try? fileManager.removeItem(at: setAside)
-        }
-        if let replacedName, replacedName != rendition.masterFilename {
-            try? fileManager.removeItem(at: sidecarURL.deletingLastPathComponent().appendingPathComponent(replacedName))
+        if let setAside, setAside.isReplacedMaster {
+            try? fileManager.removeItem(at: setAside.url)
+        } else if let previous, let replacedRendition {
+            removeReplacedMaster(replacedRendition, of: previous, keeping: sidecar, sidecarRelativePath: relativePath)
         }
         return sidecar
+    }
+
+    private struct SetAside {
+        var url: URL
+        /// The master of the rendition being replaced, deleted once the new item is in place.
+        /// Anything else stays in staging.
+        var isReplacedMaster: Bool
+    }
+
+    /// Moves a file already at the new master's path into staging. The master being replaced waits
+    /// there until the new item is fully in place. Anything else no sidecar of this item names,
+    /// such as a master a crash left before its sidecar was written, would make every retry fail
+    /// on "file exists"; it is kept there and never deleted. A folder, a link, or a file another
+    /// item or another rendition names throws, with nothing moved.
+    private func moveAside(at masterURL: URL, role: RenditionRole, itemID: UUID,
+                          previous: ItemRecord?) throws -> SetAside? {
+        guard let type = try fileType(at: masterURL) else { return nil }
+        let name = masterURL.lastPathComponent
+        guard type == .typeRegular else { throw VaultWriterError.masterPathTaken(name) }
+        let key = Self.pathKey(masterURL)
+        let others = try database.items()
+        guard !claimedMasterPaths(in: others, except: itemID).contains(key) else {
+            throw VaultWriterError.masterPathTaken(name)
+        }
+        var isReplacedMaster = false
+        if let previous {
+            for named in previous.sidecar.renditions {
+                guard let url = layout.masterURL(named: named.masterFilename,
+                                                 besideSidecarAt: previous.sidecarRelativePath),
+                      Self.pathKey(url) == key else { continue }
+                guard named.role == role else { throw VaultWriterError.masterPathTaken(name) }
+                if Self.isSameFile(url, masterURL) == true {
+                    isReplacedMaster = true
+                }
+            }
+        }
+        let aside = stagingRoot.appendingPathComponent("\(UUID().uuidString)-\(name)")
+        try FileManager.default.moveItem(at: masterURL, to: aside)
+        return SetAside(url: aside, isReplacedMaster: isReplacedMaster)
+    }
+
+    /// The sidecar names the replaced master and can be edited in Files, so it is deleted only when
+    /// it passes the checks a purge makes, beside the sidecar it was listed in, and is not a file
+    /// the new sidecar names. Anything else is left where it is, and the vault scan lists it.
+    private func removeReplacedMaster(_ replaced: Rendition, of previous: ItemRecord, keeping sidecar: Sidecar,
+                                      sidecarRelativePath: String) {
+        guard previous.sidecarRelativePath == sidecarRelativePath,
+              let others = try? database.items(),
+              let masters = try? ownMasters(of: [replaced], record: previous, onDisk: nil, others: others)
+        else { return }
+        let kept = sidecar.renditions.compactMap { rendition in
+            layout.masterURL(named: rendition.masterFilename, besideSidecarAt: sidecarRelativePath)
+        }
+        for master in masters {
+            // Unless the two are known to be different files, a spelling that differs only in
+            // case may be the new master itself.
+            let isKept = kept.contains { url in
+                Self.pathKey(url) == Self.pathKey(master) && Self.isSameFile(url, master) != false
+            }
+            if !isKept {
+                try? FileManager.default.removeItem(at: master)
+            }
+        }
+    }
+
+    /// Whether two paths reach one file, as two spellings do on a case-insensitive volume. Nil when
+    /// either cannot be looked at.
+    private static func isSameFile(_ first: URL, _ second: URL) -> Bool? {
+        if first.standardizedFileURL.path == second.standardizedFileURL.path { return true }
+        let fileManager = FileManager.default
+        guard let a = try? fileManager.attributesOfItem(atPath: first.path),
+              let b = try? fileManager.attributesOfItem(atPath: second.path),
+              let aVolume = a[.systemNumber] as? NSNumber, let bVolume = b[.systemNumber] as? NSNumber,
+              let aFile = a[.systemFileNumber] as? NSNumber, let bFile = b[.systemFileNumber] as? NSNumber
+        else { return nil }
+        return aVolume == bVolume && aFile == bFile
     }
 
     private func checkFreeSpace(for size: Int64) throws {
@@ -657,5 +801,29 @@ final class VaultWriter: Sendable {
             throw VaultWriterError.outsideVault(url.path)
         }
         return parts.dropFirst(root.count).joined(separator: "/")
+    }
+}
+
+/// The index and the vault's files as one scan saw them.
+struct VaultSnapshot {
+    /// Read before the files, so an item committed during the scan cannot look as if its sidecar
+    /// were missing.
+    var indexed: Result<[ItemRecord], Error>
+    /// Every item ID either read of the index held, the second taken after the files so that an
+    /// item committed during the scan does not look missing from the index. Nil when it could
+    /// not be read.
+    var indexedItemIDs: Set<UUID>?
+    var undecodableCount: Int
+    var report: VaultScanReport
+
+    static func take(layout: VaultLayout, database: GalleryDatabase) throws -> VaultSnapshot {
+        let indexed = Result { try database.items() }
+        let undecodable = (try? database.undecodableItemCount()) ?? 0
+        let report = try VaultScanner.scan(layout: layout)
+        var ids: Set<UUID>?
+        if case .success(let before) = indexed, let after = try? database.items() {
+            ids = Set((before + after).map(\.sidecar.itemID))
+        }
+        return VaultSnapshot(indexed: indexed, indexedItemIDs: ids, undecodableCount: undecodable, report: report)
     }
 }

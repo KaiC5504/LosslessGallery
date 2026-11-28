@@ -213,6 +213,62 @@ final class DeletionEligibilityTests: XCTestCase {
         XCTAssertEqual(DeletionEligibility.evaluate(s, facts: facts()), .blocked("already deleted"))
     }
 
+    func testASidecarFileThatSaysWhatTheRowSaysAgrees() {
+        let s = sidecar([rendition()])
+        XCTAssertEqual(DeletionEligibility.agreement(indexed: s, file: .found(s)), .eligible)
+    }
+
+    func testAMissingOrUnreadableSidecarFileBlocks() {
+        let s = sidecar([rendition()])
+        XCTAssertEqual(DeletionEligibility.agreement(indexed: s, file: .missing),
+                       .blocked("its sidecar file is missing from the vault"))
+        XCTAssertEqual(DeletionEligibility.agreement(indexed: s, file: .unreadable),
+                       .blocked("its sidecar file cannot be read"))
+    }
+
+    func testAFileTrashedBehindTheRowsBackBlocks() {
+        let row = sidecar([rendition()])
+        var file = row
+        file.trashedAt = Fixtures.captureDate
+        XCTAssertEqual(DeletionEligibility.agreement(indexed: row, file: .found(file)), .blocked("in Recently Deleted"))
+        XCTAssertEqual(DeletionEligibility.agreement(indexed: file, file: .found(row)), .blocked("in Recently Deleted"))
+        XCTAssertEqual(DeletionEligibility.agreement(indexed: file, file: .found(file)), .blocked("in Recently Deleted"))
+    }
+
+    func testAnyOtherDifferenceBetweenFileAndRowBlocks() {
+        let row = sidecar([rendition()])
+        var file = row
+        file.renditions[0].masterSHA256 = String(repeating: "ee", count: 32)
+        guard case .blocked = DeletionEligibility.agreement(indexed: row, file: .found(file)) else {
+            return XCTFail("a different master hash in the file must block")
+        }
+        var other = row
+        other.itemID = UUID()
+        XCTAssertEqual(DeletionEligibility.agreement(indexed: row, file: .found(other)),
+                       .blocked("its sidecar file belongs to another item"))
+    }
+
+    func testBackupCoversTheItemOnlyWhenEveryRenditionHasOneOfItsOwnOriginal() {
+        let early = Fixtures.captureDate.addingTimeInterval(100)
+        let late = Fixtures.captureDate.addingTimeInterval(900)
+        var original = rendition(.original)
+        var edited = rendition(.edited)
+        original.originalBackup = OriginalBackup(pcName: "Desk", sha256: original.originalSHA256.uppercased(),
+                                                 backedUpAt: early)
+        XCTAssertNil(DeletionEligibility.backup(of: sidecar([original, edited])))
+        XCTAssertEqual(DeletionEligibility.backup(of: sidecar([original])),
+                       BackupSummary(pcNames: ["Desk"], backedUpAt: early))
+
+        edited.originalBackup = OriginalBackup(pcName: "Attic", sha256: edited.originalSHA256, backedUpAt: late)
+        let both = DeletionEligibility.backup(of: sidecar([original, edited]))
+        XCTAssertEqual(both, BackupSummary(pcNames: ["Attic", "Desk"], backedUpAt: late))
+        XCTAssertEqual(both?.pcText, "Attic and Desk")
+
+        edited.originalBackup?.sha256 = String(repeating: "00", count: 32)
+        XCTAssertNil(DeletionEligibility.backup(of: sidecar([original, edited])))
+        XCTAssertNil(DeletionEligibility.backup(of: sidecar([])))
+    }
+
     func testFirstMatchWins() {
         let s = sidecar([rendition(verified: nil, deletedAt: verifiedAt)])
         let f = facts(assetExists: false, hasEdit: true, masterExists: false, hashMatches: false)

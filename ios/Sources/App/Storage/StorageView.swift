@@ -63,9 +63,10 @@ private struct StorageDashboard: View {
             await measureDisk()
         }
         .task {
-            // Normally done at launch; this covers a launch scan that failed or never ran.
+            // Normally done at launch; this covers a launch scan that failed or never ran. It holds
+            // the writer's lock, so it cannot catch the launch purge half done.
             if health.lastCheck == nil, health.activity == nil {
-                await health.scan()
+                await health.scan(through: environment.vault)
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -198,7 +199,7 @@ private struct StorageDashboard: View {
                     .foregroundStyle(.secondary)
             }
             Button("Check vault") {
-                Task { await health.checkEveryMaster() }
+                Task { await health.checkEveryMaster(through: environment.vault) }
             }
             .disabled(health.activity != nil)
             Button("Rebuild index") {
@@ -246,7 +247,7 @@ private struct StorageDashboard: View {
     private func planRebuild() {
         Task {
             // Nil means busy, or a scan failure that is now in the problems banner.
-            guard let plan = await health.planRebuild() else { return }
+            guard let plan = await health.planRebuild(through: environment.vault) else { return }
             rebuildPlan = plan
             confirmingRebuild = true
         }
@@ -255,7 +256,7 @@ private struct StorageDashboard: View {
     private func rebuild() {
         Task {
             do {
-                try await health.rebuildIndex()
+                try await health.rebuildIndex(through: environment.vault)
             } catch {
                 rebuildError = error.localizedDescription
             }

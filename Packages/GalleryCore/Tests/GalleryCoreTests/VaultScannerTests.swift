@@ -114,6 +114,17 @@ final class VaultScannerTests: XCTestCase {
         XCTAssertTrue(report.missingMasters.isEmpty)
     }
 
+    func testSidecarsMissingFromTheIndexAreOnlyTheOnesWithoutARow() throws {
+        let indexed = try addItem(1, filename: "a.MOV")
+        let rowless = try addItem(2, filename: "b.MOV")
+
+        let report = try VaultScanner.scan(layout: layout)
+
+        XCTAssertEqual(report.sidecars(missingFrom: [indexed.itemID]).map(\.sidecar), [rowless])
+        XCTAssertTrue(report.sidecars(missingFrom: [indexed.itemID, rowless.itemID, id(7)]).isEmpty)
+        XCTAssertEqual(report.sidecars(missingFrom: []).count, 2)
+    }
+
     func testVaultThatDoesNotExistYetIsEmpty() throws {
         let report = try VaultScanner.scan(layout: layout)
         XCTAssertTrue(report.sidecars.isEmpty)

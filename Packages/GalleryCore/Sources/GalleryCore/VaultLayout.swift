@@ -60,6 +60,19 @@ public struct VaultLayout: Sendable {
             .appendingPathComponent(name)
     }
 
+    /// Whether `name` has the shape `masterURL(for:role:fileExtension:)` gives an item whose base
+    /// name is `stem`: `<stem>.<ext>` for the original and `<stem>.edited.<ext>` for the edit, the
+    /// extension ASCII letters and digits. "Contains the stem" would also pass another item whose
+    /// name embeds this one's, such as a vault master exported and imported back into Photos.
+    public static func isMasterName(_ name: String, stem: String, role: RenditionRole) -> Bool {
+        let prefix = role == .edited ? "\(stem).edited." : "\(stem)."
+        guard name.hasPrefix(prefix) else { return false }
+        let fileExtension = name.dropFirst(prefix.count)
+        return !fileExtension.isEmpty && fileExtension.unicodeScalars.allSatisfy {
+            $0.isASCII && CharacterSet.alphanumerics.contains($0)
+        }
+    }
+
     private static let maxStemLength = 60
 
     private static func sanitized(_ c: Character) -> Character {

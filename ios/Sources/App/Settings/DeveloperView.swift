@@ -71,14 +71,16 @@ struct DeveloperView: View {
             .confirmationDialog("Delete the library index?", isPresented: $confirmingDeleteIndex,
                                 titleVisibility: .visible) {
                 Button("Delete index", role: .destructive) {
-                    let database = environment.database
+                    let vault = environment.vault
                     run("Deleting the index…") {
-                        try DeveloperActions.deleteIndex(database: database)
+                        try await DeveloperActions.deleteIndex(vault: vault)
                     }
                 }
             } message: {
                 Text("Every item leaves the library until Storage → Rebuild index reads the sidecars again. "
-                     + "No file in the vault is touched, and the job queue stays.")
+                     + "An item whose sidecar is missing or cannot be read does not come back, and what "
+                     + "only the index held about it is lost. No file in the vault is touched, and the job "
+                     + "queue stays.")
             }
 
             if let running {
@@ -208,11 +210,10 @@ private enum DeveloperActions {
 
     /// Empties the index, which is what "Rebuild index" has to recover from. The SQLite file
     /// itself stays: `GalleryDatabase` has no way to close it while the app runs.
-    static func deleteIndex(database: GalleryDatabase) throws -> String {
-        let count = try database.items().count
-        try database.rebuildIndex(from: [])
+    static func deleteIndex(vault: VaultWriter) async throws -> String {
+        let count = try vault.emptyIndex()
         return "Index emptied: \(count) items removed from it. No vault file was touched. "
-            + "Storage → Rebuild index brings them back from the sidecars."
+            + "Storage → Rebuild index brings back every item whose sidecar can be read."
     }
 
     static func rehash(layout: VaultLayout) async throws -> String {
@@ -255,6 +256,7 @@ private enum DeveloperActions {
         }
         var removed = 0
         var kept: [String] = []
+        var converted: [String] = []
         for record in debug {
             try Task.checkCancellation()
             do {
@@ -262,6 +264,8 @@ private enum DeveloperActions {
                 removed += 1
             } catch VaultWriterError.onlyCopy {
                 kept.append(record.sidecarRelativePath)
+            } catch VaultWriterError.notUntouched {
+                converted.append(record.sidecarRelativePath)
             }
         }
         let left = try database.items().count
@@ -269,6 +273,10 @@ private enum DeveloperActions {
         if !kept.isEmpty {
             lines.append("Kept \(kept.count) whose original is no longer in Photos (the only copy):")
             lines += kept
+        }
+        if !converted.isEmpty {
+            lines.append("Kept \(converted.count) that gained a converted version since the list was read:")
+            lines += converted
         }
         return lines.joined(separator: "\n")
     }

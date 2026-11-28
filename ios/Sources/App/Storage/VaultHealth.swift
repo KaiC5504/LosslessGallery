@@ -51,9 +51,11 @@ final class VaultHealth: ObservableObject {
         self.database = database
     }
 
-    /// Missing masters, wrong sizes, unreadable sidecars and index items with no sidecar, without
-    /// reading the masters themselves.
-    func scan() async {
+    /// Missing masters, wrong sizes, unreadable sidecars, files no sidecar names, and items in the
+    /// vault or the index but not both, without reading the masters themselves. Through `vault`
+    /// the scan holds the writer's lock, so it cannot catch a purge or a commit half done; without
+    /// it, it can, so only the launch scan, which runs after the launch purge, leaves it out.
+    func scan(through vault: VaultWriter? = nil) async {
         guard activity == nil else { return }
         activity = VaultHealthActivity(title: "Scanning the vault…")
         defer { activity = nil }
@@ -61,7 +63,7 @@ final class VaultHealth: ObservableObject {
         let database = self.database
         do {
             let found = try await Task.detached(priority: .utility) { () throws -> ScanFindings in
-                try VaultCheck.scan(layout, comparingWith: database)
+                try VaultCheck.scan(layout, comparingWith: database, through: vault)
             }.value
             problems = found.problems
             lastCheck = VaultCheckOutcome(kind: .scan, finishedAt: Date(),
@@ -73,7 +75,7 @@ final class VaultHealth: ObservableObject {
     }
 
     /// Everything `scan` finds, plus every master whose contents no longer match its checksum.
-    func checkEveryMaster() async {
+    func checkEveryMaster(through vault: VaultWriter? = nil) async {
         guard activity == nil else { return }
         activity = VaultHealthActivity(title: "Scanning the vault…")
         defer { activity = nil }
@@ -82,7 +84,7 @@ final class VaultHealth: ObservableObject {
         let found: ScanFindings
         do {
             found = try await Task.detached(priority: .userInitiated) { () throws -> ScanFindings in
-                try VaultCheck.scan(layout, comparingWith: database)
+                try VaultCheck.scan(layout, comparingWith: database, through: vault)
             }.value
         } catch {
             problems = [VaultCheck.vaultUnreadable(error)]
@@ -107,27 +109,25 @@ final class VaultHealth: ObservableObject {
 
     /// Scans, publishing the result exactly as `scan` does, and says what a rebuild would do. Nil
     /// when another operation is running or the vault could not be read (then in `problems`).
-    func planRebuild() async -> RebuildPlan? {
+    func planRebuild(through vault: VaultWriter? = nil) async -> RebuildPlan? {
         guard activity == nil else { return nil }
-        await scan()
+        await scan(through: vault)
         guard let lastCheck else { return nil }
         return RebuildPlan(sidecarCount: lastCheck.itemCount)
     }
 
     /// Adds or refreshes the index row of every readable sidecar in the vault and removes nothing:
-    /// a row whose sidecar is gone or unreadable holds the only copy left of that metadata.
-    func rebuildIndex() async throws {
+    /// a row whose sidecar is gone or unreadable holds the only copy left of that metadata. The
+    /// writer scans and merges in one hold of its lock.
+    func rebuildIndex(through vault: VaultWriter) async throws {
         guard activity == nil else { throw VaultHealthError.busy }
         activity = VaultHealthActivity(title: "Rebuilding the index…")
         defer { activity = nil }
         let layout = self.layout
-        let database = self.database
         let found = try await Task.detached(priority: .userInitiated) { () throws -> ScanFindings in
-            let found = try VaultCheck.scan(layout, comparingWith: database)
-            try database.mergeIndex(from: found.report.sidecars)
-            return found
+            try VaultCheck.findings(in: vault.rebuildIndex(), layout: layout)
         }.value
-        // Nothing was removed, so what the scan said about the index before the merge still holds.
+        // Nothing was removed, so what the scan said about rows without a sidecar still holds.
         problems = found.problems
         lastCheck = VaultCheckOutcome(kind: .rebuild, finishedAt: Date(),
                                       itemCount: found.report.sidecars.count, fileCount: found.fileCount)
@@ -152,20 +152,30 @@ private struct HashFindings: Sendable {
 private enum VaultCheck {
     private static let chunkSize = 4 << 20
 
-    static func scan(_ layout: VaultLayout, comparingWith database: GalleryDatabase?) throws -> ScanFindings {
-        // Read before the files, so an item committed during the scan cannot look orphaned.
-        let indexed: Result<[ItemRecord], Error>? = database.map { index in Result { try index.items() } }
-        let undecodable = database.flatMap { index in try? index.undecodableItemCount() } ?? 0
-        let report = try VaultScanner.scan(layout: layout)
+    static func scan(_ layout: VaultLayout, comparingWith database: GalleryDatabase,
+                     through vault: VaultWriter?) throws -> ScanFindings {
+        let snapshot: VaultSnapshot
+        if let vault {
+            snapshot = try vault.scanVault()
+        } else {
+            snapshot = try VaultSnapshot.take(layout: layout, database: database)
+        }
+        return findings(in: snapshot, layout: layout)
+    }
+
+    static func findings(in snapshot: VaultSnapshot, layout: VaultLayout) -> ScanFindings {
+        let report = snapshot.report
+        let undecodable = snapshot.undecodableCount
         var problems = fileProblems(in: report, layout: layout)
-        switch indexed {
-        case .success(let records)?:
+        switch snapshot.indexed {
+        case .success(let records):
             problems += indexProblems(records, report: report)
-        case .failure(let error)?:
+        case .failure(let error):
             problems.append("The library index could not be read, so it was not compared with the vault. "
                             + error.localizedDescription)
-        case nil:
-            break
+        }
+        if let ids = snapshot.indexedItemIDs, let line = rowlessLine(report.sidecars(missingFrom: ids)) {
+            problems.append(line)
         }
         if undecodable == 1 {
             problems.append("1 entry in the library index cannot be read by this version of the app, so it is "
@@ -245,7 +255,31 @@ private enum VaultCheck {
             problems.append("A file is not the size its sidecar records (\(key)).")
         }
         problems += report.unreadableSidecars.map { "A sidecar cannot be read (\($0))." }
+        if !report.orphanFiles.isEmpty {
+            let count = report.orphanFiles.count
+            problems.append((count == 1 ? "1 file in the vault is" : "\(count) files in the vault are")
+                            + " not named by any readable sidecar, so the library does not show "
+                            + (count == 1 ? "it" : "them") + " (" + listed(report.orphanFiles) + "). "
+                            + (count == 1 ? "It was" : "They were") + " left as they are.")
+        }
         return problems
+    }
+
+    /// Items the vault holds but the index does not, which the library cannot show.
+    private static func rowlessLine(_ sidecars: [ScannedSidecar]) -> String? {
+        guard !sidecars.isEmpty else { return nil }
+        let names = listed(sidecars.map(\.sidecar.originalFilename))
+        return sidecars.count == 1
+            ? "1 video in the vault is missing from the library (\(names)). Rebuild index brings it back."
+            : "\(sidecars.count) videos in the vault are missing from the library (\(names)). "
+                + "Rebuild index brings them back."
+    }
+
+    /// The first few, so a long list does not fill the banner.
+    private static func listed(_ items: [String]) -> String {
+        let shown = 3
+        guard items.count > shown else { return items.joined(separator: ", ") }
+        return items.prefix(shown).joined(separator: ", ") + " and \(items.count - shown) more"
     }
 
     private static func indexProblems(_ records: [ItemRecord], report: VaultScanReport) -> [String] {

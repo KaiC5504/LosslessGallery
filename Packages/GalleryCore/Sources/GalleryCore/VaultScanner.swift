@@ -34,6 +34,12 @@ public struct VaultScanReport: Codable, Equatable, Sendable {
         self.orphanFiles = orphanFiles
         self.unreadableSidecars = unreadableSidecars
     }
+
+    /// Readable sidecars whose item has no row in an index holding `indexedItemIDs`: the vault
+    /// has them, but the library does not show them until the index is rebuilt.
+    public func sidecars(missingFrom indexedItemIDs: Set<UUID>) -> [ScannedSidecar] {
+        sidecars.filter { !indexedItemIDs.contains($0.sidecar.itemID) }
+    }
 }
 
 public enum VaultScanner {
