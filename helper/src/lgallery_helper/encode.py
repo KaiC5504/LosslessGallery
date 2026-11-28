@@ -171,7 +171,9 @@ def encode_to_target(
     started = time.monotonic()
     attempt_files: list[Path] = []
     try:
-        for attempt in range(1, MAX_ATTEMPTS + 1):
+        attempt = 0
+        while True:
+            attempt += 1
             part = dst.with_name(f".{dst.stem}.attempt{attempt}{dst.suffix}")
             attempt_files.append(part)
             _run_encode(
@@ -195,7 +197,6 @@ def encode_to_target(
                 )
             part.unlink()
             quality = max(QUALITY_FLOOR, quality - QUALITY_STEP)
-        raise AssertionError("unreachable: the last attempt always returns")
     finally:
         for leftover in attempt_files:
             leftover.unlink(missing_ok=True)
