@@ -1,0 +1,180 @@
+import XCTest
+import GalleryCore
+
+final class DeletionEligibilityTests: XCTestCase {
+    private let verifiedAt = Fixtures.captureDate.addingTimeInterval(3_600)
+
+    private func rendition(
+        _ role: RenditionRole = .original,
+        level: CompressionLevel = .looksIdentical,
+        verified: Bool? = true,
+        verifiedAt: Date? = nil,
+        deletedAt: Date? = nil
+    ) -> Rendition {
+        var record: VerificationRecord?
+        if let verified {
+            var made = Fixtures.verification(passed: verified)
+            made.verifiedAt = verifiedAt ?? self.verifiedAt
+            record = made
+        }
+        var made = Fixtures.rendition(role: role, verification: record)
+        made.level = level
+        made.originalDeletedAt = deletedAt
+        return made
+    }
+
+    private func sidecar(_ renditions: [Rendition]) -> Sidecar {
+        Fixtures.sidecar(renditions: renditions)
+    }
+
+    private func facts(
+        assetExists: Bool = true,
+        modifiedAt: Date? = nil,
+        hasEdit: Bool = false,
+        roles: [RenditionRole] = [.original],
+        masterExists: Bool = true,
+        hashMatches: Bool = true
+    ) -> DeletionFacts {
+        DeletionFacts(
+            assetExists: assetExists,
+            assetModifiedAt: modifiedAt,
+            assetHasEdit: hasEdit,
+            masterExists: Dictionary(uniqueKeysWithValues: roles.map { ($0, masterExists) }),
+            masterHashMatches: Dictionary(uniqueKeysWithValues: roles.map { ($0, hashMatches) })
+        )
+    }
+
+    func testAVerifiedIntactItemIsEligible() {
+        XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition()]), facts: facts()), .eligible)
+    }
+
+    func testMissingAssetIsBlocked() {
+        XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition()]), facts: facts(assetExists: false)),
+                       .blocked("original is no longer in Photos"))
+    }
+
+    func testEditWithoutAnEditedRenditionIsBlocked() {
+        XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition()]), facts: facts(hasEdit: true)),
+                       .blocked("edited version has not been converted"))
+    }
+
+    func testEditWithBothRenditionsIsEligible() {
+        let s = sidecar([rendition(.original), rendition(.edited)])
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: facts(hasEdit: true, roles: [.original, .edited])), .eligible)
+    }
+
+    func testUnverifiedRenditionIsBlocked() {
+        XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition(verified: nil)]), facts: facts()),
+                       .blocked("not verified"))
+    }
+
+    func testRenditionWhoseVerificationFailedIsBlocked() {
+        XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition(verified: false)]), facts: facts()),
+                       .blocked("not verified"))
+    }
+
+    func testOneUnverifiedRenditionAmongTwoIsBlocked() {
+        let s = sidecar([rendition(.original), rendition(.edited, verified: nil)])
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: facts(hasEdit: true, roles: [.original, .edited])),
+                       .blocked("not verified"))
+    }
+
+    func testUntouchedRenditionNeedsNoVerification() {
+        let s = sidecar([rendition(level: .untouched, verified: nil)])
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: facts()), .eligible)
+    }
+
+    func testAnItemWithNoRenditionsIsNotVerified() {
+        XCTAssertEqual(DeletionEligibility.evaluate(sidecar([]), facts: facts(roles: [])), .blocked("not verified"))
+    }
+
+    func testAssetChangedAfterVerificationIsBlocked() {
+        let later = verifiedAt.addingTimeInterval(1)
+        XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition()]), facts: facts(modifiedAt: later)),
+                       .blocked("changed in Photos since it was verified"))
+    }
+
+    func testAssetChangedBeforeOrAtVerificationIsEligible() {
+        let s = sidecar([rendition()])
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: facts(modifiedAt: verifiedAt)), .eligible)
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: facts(modifiedAt: verifiedAt.addingTimeInterval(-60))), .eligible)
+    }
+
+    func testAnAssetWithNoModificationDateIsNotBlockedByIt() {
+        XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition()]), facts: facts(modifiedAt: nil)), .eligible)
+    }
+
+    func testChangeAfterTheEarlierVerificationOfTwoRenditionsIsBlocked() {
+        let s = sidecar([
+            rendition(.original, verifiedAt: verifiedAt),
+            rendition(.edited, verifiedAt: verifiedAt.addingTimeInterval(600)),
+        ])
+        let between = verifiedAt.addingTimeInterval(300)
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: facts(modifiedAt: between, hasEdit: true, roles: [.original, .edited])),
+                       .blocked("changed in Photos since it was verified"))
+    }
+
+    func testUntouchedRenditionIsIgnoredForTheChangeCheck() {
+        let s = sidecar([rendition(level: .untouched, verified: nil)])
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: facts(modifiedAt: verifiedAt.addingTimeInterval(9_999))), .eligible)
+    }
+
+    func testMissingMasterIsBlocked() {
+        XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition()]), facts: facts(masterExists: false)),
+                       .blocked("converted file is missing"))
+    }
+
+    func testMasterWithoutAnyFactIsTreatedAsMissing() {
+        XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition()]), facts: facts(roles: [])),
+                       .blocked("converted file is missing"))
+    }
+
+    func testOneMissingMasterAmongTwoIsBlocked() {
+        let s = sidecar([rendition(.original), rendition(.edited)])
+        var f = facts(hasEdit: true, roles: [.original, .edited])
+        f.masterExists[.edited] = false
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: f), .blocked("converted file is missing"))
+    }
+
+    func testDamagedMasterIsBlocked() {
+        XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition()]), facts: facts(hashMatches: false)),
+                       .blocked("converted file is damaged"))
+    }
+
+    func testMasterWhoseHashWasNotCheckedIsTreatedAsDamaged() {
+        var f = facts()
+        f.masterHashMatches = [:]
+        XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition()]), facts: f), .blocked("converted file is damaged"))
+    }
+
+    func testAlreadyDeletedIsBlocked() {
+        let s = sidecar([rendition(deletedAt: verifiedAt.addingTimeInterval(60))])
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: facts()), .blocked("already deleted"))
+    }
+
+    func testFirstMatchWins() {
+        let s = sidecar([rendition(verified: nil, deletedAt: verifiedAt)])
+        let f = facts(assetExists: false, hasEdit: true, masterExists: false, hashMatches: false)
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: f), .blocked("original is no longer in Photos"))
+
+        var g = f
+        g.assetExists = true
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: g), .blocked("edited version has not been converted"))
+
+        g.assetHasEdit = false
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: g), .blocked("not verified"))
+
+        let verified = sidecar([rendition(deletedAt: verifiedAt)])
+        g.assetModifiedAt = verifiedAt.addingTimeInterval(5)
+        XCTAssertEqual(DeletionEligibility.evaluate(verified, facts: g), .blocked("changed in Photos since it was verified"))
+
+        g.assetModifiedAt = nil
+        XCTAssertEqual(DeletionEligibility.evaluate(verified, facts: g), .blocked("converted file is missing"))
+
+        g.masterExists = [.original: true]
+        XCTAssertEqual(DeletionEligibility.evaluate(verified, facts: g), .blocked("converted file is damaged"))
+
+        g.masterHashMatches = [.original: true]
+        XCTAssertEqual(DeletionEligibility.evaluate(verified, facts: g), .blocked("already deleted"))
+    }
+}
