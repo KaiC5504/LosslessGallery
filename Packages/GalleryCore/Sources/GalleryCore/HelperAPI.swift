@@ -196,6 +196,17 @@ public enum HelperAPI {
         return Int64(range[..<dash])
     }
 
+    /// All three numbers of a "bytes first-last/total" Content-Range; nil for any other form.
+    public static func contentRange(_ header: String?) -> (first: Int64, last: Int64, total: Int64)? {
+        guard let header, header.hasPrefix("bytes ") else { return nil }
+        let parts = header.dropFirst("bytes ".count).split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return nil }
+        let bounds = parts[0].split(separator: "-", omittingEmptySubsequences: false)
+        guard bounds.count == 2, let first = Int64(bounds[0]), let last = Int64(bounds[1]),
+              let total = Int64(parts[1]), first >= 0, first <= last, last < total else { return nil }
+        return (first, last, total)
+    }
+
     private static func shortened(_ text: String) -> String {
         let flat = text.components(separatedBy: .newlines).joined(separator: " ")
         return flat.count > 300 ? String(flat.prefix(300)) + "…" : flat

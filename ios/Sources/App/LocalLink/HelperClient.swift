@@ -72,8 +72,8 @@ final class HelperClient: @unchecked Sendable {
     }
 
     /// Appends to what is already at `url` (up to `resumeFrom` bytes are kept), then checks the
-    /// whole file against the size and hash the helper reports. A file that does not match is
-    /// deleted.
+    /// whole file against the size and hash the helper reports. Nothing past that size is written.
+    /// The partial file is kept only for a failure that a later call can resume from.
     func downloadResult(jobID: UUID, to url: URL, resumeFrom: Int64,
                         progress: @escaping (Int64) -> Void) async throws {
         let status = try await jobStatus(jobID)
@@ -82,7 +82,8 @@ final class HelperClient: @unchecked Sendable {
             throw HelperError.notReady
         }
         let fileManager = FileManager.default
-        try fileManager.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let folder = url.deletingLastPathComponent()
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
         if !fileManager.fileExists(atPath: url.path) {
             guard fileManager.createFile(atPath: url.path, contents: nil) else {
                 throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
@@ -91,15 +92,22 @@ final class HelperClient: @unchecked Sendable {
         let handle = try FileHandle(forWritingTo: url)
         do {
             let onDisk = Int64(try handle.seekToEnd())
-            var position = min(max(resumeFrom, 0), onDisk)
-            if position > expectedSize { position = 0 }
+            var position = ResultDownload.resumeOffset(resumeFrom: resumeFrom, onDisk: onDisk,
+                                                       expectedSize: expectedSize)
             try handle.truncate(atOffset: UInt64(position))
             try handle.seek(toOffset: UInt64(position))
+            let free = (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                .volumeAvailableCapacityForImportantUsage
+            if let problem = ResultDownload.spaceProblem(position: position, expectedSize: expectedSize,
+                                                         freeBytes: free) {
+                throw problem
+            }
             progress(position)
             while position < expectedSize {
                 let before = position
                 do {
-                    position = try await fetch(jobID, from: position, into: handle, progress: progress)
+                    position = try await fetch(jobID, from: position, expectedSize: expectedSize, into: handle,
+                                               progress: progress)
                 } catch HelperError.unreachable {
                     // The resource timeout ends long downloads; carry on while bytes keep arriving.
                     position = Int64(try handle.offset())
@@ -111,7 +119,7 @@ final class HelperClient: @unchecked Sendable {
             try handle.close()
         } catch {
             try? handle.close()
-            if case HelperError.badRange = error {
+            if !ResultDownload.keepsPartialFile(after: error) {
                 try? fileManager.removeItem(at: url)
             }
             throw error
@@ -128,7 +136,7 @@ final class HelperClient: @unchecked Sendable {
         _ = try await call("DELETE", "/v1/jobs/\(id.uuidString)", route: .deleteJob)
     }
 
-    private func fetch(_ jobID: UUID, from start: Int64, into handle: FileHandle,
+    private func fetch(_ jobID: UUID, from start: Int64, expectedSize: Int64, into handle: FileHandle,
                        progress: @escaping (Int64) -> Void) async throws -> Int64 {
         var request = try makeRequest("GET", "/v1/jobs/\(jobID.uuidString)/result")
         if start > 0 {
@@ -137,20 +145,18 @@ final class HelperClient: @unchecked Sendable {
         request.setValue("video/mp4", forHTTPHeaderField: "Accept")
         let written = Counter(start)
         let (response, data) = try await session.send(request) { response in
-            switch response.statusCode {
-            case 206:
-                guard HelperAPI.contentRangeStart(response.value(forHTTPHeaderField: "Content-Range")) == start else {
-                    throw HelperError.badRange
-                }
-            case 200:
-                // The helper sent the whole file instead of the rest.
+            guard let use = try ResultDownload.bodyUse(
+                status: response.statusCode, contentRange: response.value(forHTTPHeaderField: "Content-Range"),
+                start: start, expectedSize: expectedSize) else { return nil }
+            if use == .replace {
                 try handle.truncate(atOffset: 0)
                 try handle.seek(toOffset: 0)
                 written.value = 0
-            default:
-                return nil
             }
             return { data in
+                guard ResultDownload.fits(written: written.value, adding: data.count, expectedSize: expectedSize) else {
+                    throw HelperError.resultMismatch
+                }
                 try handle.write(contentsOf: data)
                 written.value += Int64(data.count)
                 progress(written.value)
