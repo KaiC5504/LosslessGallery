@@ -84,7 +84,7 @@ The app's device tests use a **Developer** section in Settings, present in all P
 **Interfaces:**
 - Produces: `python scripts/ipa.py build [--create-signing] [--checks-only]`, `status <run-id>`, `install <run-id>`; `find_violations(root: Path) -> list[Violation]` with `Violation(path: Path, line: int, token: str)`.
 
-Sources to copy from, in `C:\Users\KaiChuan\.claude\skills\ios-testflight\`: `templates/project.yml`, `templates/testflight.yml`, `templates/testflight-requirements.txt`, `scripts/testflight.py`, `templates/CLAUDE-section.md`.
+Sources to copy from, in the owner's `ios-testflight` skill folder (`~/.claude/skills/ios-testflight/`): `templates/project.yml`, `templates/testflight.yml`, `templates/testflight-requirements.txt`, `scripts/testflight.py`, `templates/CLAUDE-section.md`.
 
 - [ ] **Step 1: `git init` on `main`; write `.gitignore`** with `samples/`, `build/`, `*.xcodeproj/`, `ios/Generated/`, `.build/`, `.venv/`, `__pycache__/`, `*.ipa`, `*.ipa.enc`. Add the Apache-2.0 `LICENSE`.
 
@@ -490,7 +490,7 @@ def background_popen_kwargs(full_speed: bool) -> dict
 - [ ] **Step 3: Run** `uv run --project helper pytest helper/tests -q` → FAIL; **implement**; **run** → all pass.
 - [ ] **Step 4: CLI.** `lgallery-helper probe <file>` and `lgallery-helper encode <in> <out> [--preset balanced|smaller] [--encoder auto|<name>] [--full-speed]`, printing the `EncodeReport`.
 - [ ] **Step 5: Calibrate the GPU start values.** On `samples/` source `1188_raw.MP4`, encode with av1_nvenc at cq 24, 28, 32, 36 and score each. Set `START_QUALITY["av1_nvenc"]["balanced"]` to the highest cq meeting 97.0 / 94.5 and `["smaller"]` to the highest meeting 96.0 / 93.5. Record the table in `helper/CALIBRATION.md`.
-- [ ] **Step 6: PC test (owner).** `uv run --project helper lgallery-helper encode "C:\Users\KaiChuan\Downloads\localsend\1188_raw.MP4" out.mp4`. The report shows `av1_nvenc`, `met_target: True`. Task Manager shows ffmpeg at Low priority and the laptop stays usable.
+- [ ] **Step 6: PC test (owner).** `uv run --project helper lgallery-helper encode "<path to>\1188_raw.MP4" out.mp4`. The report shows `av1_nvenc`, `met_target: True`. Task Manager shows ffmpeg at Low priority and the laptop stays usable.
 - [ ] **Step 7: HDR check, when the owner supplies a true HEVC camera original.** `probe` shows `color_trc` `arib-std-b67`; after `encode` the output has the same four colour tags and 10-bit pixels, and it plays with HDR on the phone. If the file has an audio track the helper cannot copy, record that in the design doc's risks: it decides whether camera videos convert at all.
 - [ ] **Step 8: Commit.**
 
