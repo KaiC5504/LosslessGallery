@@ -66,13 +66,17 @@ enum JobRunnerError: LocalizedError {
     }
 }
 
-/// Takes a conversion from "selected in the grid" to "verified and in the vault", one job at a
-/// time, oldest first. Every state change goes through `GalleryDatabase.apply`, so after a
+/// Takes a conversion from "selected in the grid" to "verified and in the vault". One step of one
+/// job runs at a time, chosen each round by `PipelineScheduler`, so the next video is sent while
+/// the PC converts the last. Every state change goes through `GalleryDatabase.apply`, so after a
 /// force-quit, lost Wi-Fi or a restarted helper each job carries on from the state it was in.
 /// Nothing here writes to Photos.
 actor JobRunner {
     private static let log = Logger(subsystem: "com.kaichuan.losslessgallery", category: "jobs")
-    private static let pollInterval: UInt64 = 5_000_000_000
+    private static let pollSeconds: TimeInterval = 5
+    /// Unanswered polls in a row that are waited out before the PC is held.
+    private static let allowedPollMisses = 2
+    private static let maxOnPC = 3
     private static let holdSeconds: TimeInterval = 30
     private static let batchPrefix = "com.kaichuan.losslessgallery.batch."
     private static let batchTitle = "Converting videos"
@@ -139,9 +143,23 @@ actor JobRunner {
     private var backgroundCount = 0
     private var lifecycleSeen = 0
     private var pcHold: Hold?
+    /// The PC had no room for another original while it held other jobs; uploads wait for room.
+    private var uploadHold: Hold?
+    private var pollMisses = 0
+    /// Jobs in `encodingOnPC` whose result the helper reported done; after a relaunch polling finds them again.
+    private var readyOnPC: Set<UUID> = []
+    /// The jobs held in the last round.
+    private var heldIDs: Set<UUID> = []
+    /// Jobs whose note is a hold's, which goes when the hold does.
+    private var holdNotes: Set<UUID> = []
     /// A step that the lock screen may have spoiled; it is run again with the app open.
     private var waitingForForeground: Set<UUID> = []
     private var pcName = "the PC"
+    /// When each upload of this run finished, for the PC's time when the helper reports none.
+    private var sentAt: [UUID: Date] = [:]
+    private let timesStore: JobTimesStore
+    private var timesLog: [JobTimesLog.Entry] = []
+    private var timesByID: [UUID: JobTimes] = [:]
 
     /// Read in this run of the app; a stored hash from an earlier run is never passed on.
     private var originals: [UUID: Original] = [:]
@@ -170,6 +188,7 @@ actor JobRunner {
         self.vault = vault
         self.photos = photos
         jobsFolder = staging.appendingPathComponent("jobs", isDirectory: true)
+        timesStore = JobTimesStore(folder: staging.deletingLastPathComponent())
     }
 
     /// Call once at start-up. Safe to call again.
@@ -185,6 +204,8 @@ actor JobRunner {
             Self.log.error("Could not recover interrupted jobs: \(error.localizedDescription, privacy: .public)")
         }
         removeOrphanedStaging()
+        timesLog = timesStore.load()
+        timesByID = Self.index(timesLog)
         // Only now may the loop start: before recovery it would pick up states from the last run.
         launched = true
         if inForeground {
@@ -266,6 +287,8 @@ actor JobRunner {
     func resumeAll() async {
         pauses.removeAll()
         pcHold = nil
+        uploadHold = nil
+        pollMisses = 0
         refreshJobs()
         publish()
         drive()
@@ -309,6 +332,7 @@ actor JobRunner {
         }
         forget(id)
         removeStaging(id)
+        dropTimes(id)
         refreshJobs()
         publish()
         ownerAskedForWork()
@@ -391,24 +415,45 @@ actor JobRunner {
             refreshJobs()
             let live = jobs.filter { !$0.state.isTerminal }
             if live.isEmpty { break }
-            guard let job = await pickNext(live) else {
-                if Task.isCancelled { break }
+            let inputs = await pipelineInputs(live)
+            if Task.isCancelled { break }
+            let step = inputs.map { PipelineScheduler.next($0) } ?? .idle
+            let id: UUID
+            switch step {
+            case .idle:
                 if !inForeground, live.allSatisfy({ waitingForForeground.contains($0.id) }) {
-                    // Nothing can move until the app is open; hand the background time back.
+                    // Nothing can move until the app is open; hand the background time back. A job
+                    // on the PC is never in that set, so while one is there the time is kept.
                     finishBatch(success: true)
                 }
                 await nap(napSeconds())
                 continue
+            case .pollPC:
+                var foundReady = false
+                if let inputs {
+                    foundReady = await pollPC(inputs)
+                }
+                // A result is ready: bring it back now rather than after a nap.
+                if !foundReady {
+                    await nap(Self.pollSeconds)
+                }
+                continue
+            case .check(let picked), .download(let picked), .upload(let picked), .convertOnPhone(let picked):
+                id = picked
             }
-            if Task.isCancelled { break }
-            running = job.id
+            guard let job = live.first(where: { $0.id == id }) else { continue }
+            running = id
             publish()
-            await run(job)
+            let started = ProcessInfo.processInfo.systemUptime
+            await perform(step, id)
+            let after = jobs.first(where: { $0.id == id })
+            addStepTime(step, id, seconds: ProcessInfo.processInfo.systemUptime - started,
+                        moved: after?.state != job.state)
             running = nil
             publish()
             updateBatchProgress()
             if Task.isCancelled { break }
-            if let after = jobs.first(where: { $0.id == job.id }), !after.state.isTerminal,
+            if let after, !after.state.isTerminal,
                after.state == job.state, after.updatedAt == job.updatedAt, !isHeld(after) {
                 // Nothing moved and nothing explains why; keep a fault from spinning.
                 await nap(5)
@@ -426,27 +471,35 @@ actor JobRunner {
         publish()
     }
 
-    private func pickNext(_ live: [Job]) async -> Job? {
+    /// Notes every hold on its job; nil while nothing may move at all.
+    private func pipelineInputs(_ live: [Job]) async -> PipelineInputs? {
         let now = Date()
         if let hold = pcHold, hold.until <= now {
             pcHold = nil
         }
+        if let hold = uploadHold, hold.until <= now {
+            uploadHold = nil
+        }
         guard PHPhotoLibrary.authorizationStatus(for: .readWrite) == .authorized else {
             for job in live {
                 setNote(job.id, "Waiting for full access to Photos.")
+                holdNotes.insert(job.id)
             }
+            heldIDs = Set(live.map(\.id))
             publish()
             return nil
         }
         var gate: GateDecision?
-        var picked: Job?
+        var held: Set<UUID> = []
         for job in live {
             var hold: String?
             if waitingForForeground.contains(job.id), !inForeground {
                 hold = "Carries on when Lossless Gallery is open."
             } else if job.route == .pcAV1, job.state != .verifying, let pcHold {
                 hold = pcHold.reason
-            } else if job.route == .phoneHEVC, job.state == .queued {
+            } else if job.route == .pcAV1, job.state == .queued || job.state == .uploading, let uploadHold {
+                hold = uploadHold.reason
+            } else if job.route == .phoneHEVC, job.state == .queued || job.state == .convertingOnPhone {
                 if gate == nil {
                     gate = await currentGate()
                 }
@@ -455,26 +508,37 @@ actor JobRunner {
                 }
             }
             if let hold {
+                held.insert(job.id)
                 setNote(job.id, hold)
-            } else if picked == nil {
-                picked = job
-            } else {
+                holdNotes.insert(job.id)
+            } else if holdNotes.remove(job.id) != nil || job.state != .encodingOnPC {
+                // A job on the PC keeps the progress its last poll reported while others take steps.
                 setNote(job.id, nil)
             }
         }
+        heldIDs = held
         publish()
-        return picked
+        var gateOpen = true
+        if case .pause(_)? = gate {
+            gateOpen = false
+        }
+        return PipelineInputs(jobs: live, held: held, pcHeld: pcHold != nil, readyOnPC: readyOnPC,
+                              phoneGateOpen: gateOpen, maxOnPC: Self.maxOnPC)
     }
 
     private func isHeld(_ job: Job) -> Bool {
         if waitingForForeground.contains(job.id), !inForeground { return true }
         if job.route == .pcAV1, job.state != .verifying, let pcHold, pcHold.until > Date() { return true }
+        if job.route == .pcAV1, job.state == .queued || job.state == .uploading, let uploadHold,
+           uploadHold.until > Date() { return true }
         return false
     }
 
     private func napSeconds() -> TimeInterval {
-        guard let pcHold else { return Self.holdSeconds }
-        return min(Self.holdSeconds, max(1, pcHold.until.timeIntervalSinceNow))
+        guard let soonest = [pcHold?.until, uploadHold?.until].compactMap({ $0 }).min() else {
+            return Self.holdSeconds
+        }
+        return min(Self.holdSeconds, max(1, soonest.timeIntervalSinceNow))
     }
 
     /// Ends early on `wakeNap`; a wake that comes while nobody naps cuts the next nap short.
@@ -505,28 +569,49 @@ actor JobRunner {
         }
     }
 
-    private func run(_ job: Job) async {
+    private func perform(_ step: PipelineStep, _ id: UUID) async {
         do {
-            switch job.route {
-            case .pcAV1:
-                try await runOnPC(job.id)
-            case .phoneHEVC:
-                try await runOnPhone(job.id)
+            switch step {
+            case .check:
+                try await check(id)
+            case .download:
+                try await bringBack(id)
+            case .upload:
+                try await send(id)
+            case .convertOnPhone:
+                try await runOnPhone(id)
+            case .pollPC, .idle:
+                return
             }
         } catch {
-            await handle(error, jobID: job.id)
+            await handle(error, jobID: id)
         }
     }
 
-    private func runOnPC(_ id: UUID) async throws {
-        var job = try stored(id)
-        guard !job.state.isTerminal else { return }
-        let paired = await pairing.client()
-        if let paired {
-            pcName = paired.pairing.name
+    /// The paired PC, or nil with the PC held until one is paired.
+    private func pairedClient(for id: UUID) async -> HelperClient? {
+        guard let paired = await pairing.client() else {
+            let hold = Hold(until: Date().addingTimeInterval(Self.holdSeconds),
+                            reason: "Waiting for a paired PC. Pair one in Settings.")
+            pcHold = hold
+            setNote(id, hold.reason)
+            publish()
+            return nil
         }
+        pcName = paired.pairing.name
+        return paired
+    }
+
+    private func check(_ id: UUID) async throws {
+        let job = try stored(id)
+        guard job.state == .verifying else { return }
         guard let asset = Self.asset(for: job) else { throw JobRunnerError.notInPhotos }
-        if job.state == .verifying {
+        switch job.route {
+        case .pcAV1:
+            let paired = await pairing.client()
+            if let paired {
+                pcName = paired.pairing.name
+            }
             // Only the advisory VMAF numbers come from the PC here; the check runs without them.
             var report = reports[id]
             if report == nil, let paired, let status = try? await paired.jobStatus(id) {
@@ -534,79 +619,131 @@ actor JobRunner {
             }
             try await verify(job, asset: asset, staged: stagedResult(id, fileExtension: "mp4"), codec: "av1",
                              encoder: Self.encoderName(report?.status), helper: report)
-            return
+        case .phoneHEVC:
+            try await verify(job, asset: asset, staged: stagedResult(id, fileExtension: "mov"), codec: "hevc",
+                             encoder: phoneEncoders[id] ?? HEVCConverter.encoderName, helper: nil)
         }
-        guard let client = paired else {
-            let hold = Hold(until: Date().addingTimeInterval(Self.holdSeconds),
-                            reason: "Waiting for a paired PC. Pair one in Settings.")
-            pcHold = hold
-            setNote(id, hold.reason)
-            publish()
-            return
-        }
+    }
+
+    /// Ends once the helper has the whole original; the PC's work is followed by `pollPC`.
+    private func send(_ id: UUID) async throws {
+        var job = try stored(id)
+        guard job.route == .pcAV1, job.state == .queued || job.state == .uploading else { return }
+        guard let asset = Self.asset(for: job) else { throw JobRunnerError.notInPhotos }
+        guard let client = await pairedClient(for: id) else { return }
 
         if job.state == .queued {
             job = try transition(.start, id)
         }
-        if job.state == .uploading {
-            setStep(id, "Sending to \(pcName)")
-            let albums = albumTitles(of: asset)
-            let sent = try await PCTransfer.upload(asset: asset, role: job.role, job: job, client: client,
-                                                   progress: Self.bytesReporter(self, id), albums: albums)
-            originals[id] = Original(sha256: sent.sha256, size: sent.size)
-            // Stored before the state moves on, so a restart past this point knows what was sent.
-            try database.setOriginalHash(job: id, sha256: sent.sha256)
-            try? database.updateProgress(job: id, bytesDone: sent.size, bytesTotal: sent.size)
-            job = try transition(.uploadFinished, id)
+        setStep(id, "Sending to \(pcName)")
+        let albums = albumTitles(of: asset)
+        let sent: (sha256: String, size: Int64)
+        do {
+            sent = try await PCTransfer.upload(asset: asset, role: job.role, job: job, client: client,
+                                               progress: Self.bytesReporter(self, id), albums: albums)
+        } catch HelperError.pcOutOfSpace where othersOnPC(id) {
+            // The helper counts the room the other jobs still need; it frees up as their results come back.
+            let hold = Hold(until: Date().addingTimeInterval(Self.holdSeconds),
+                            reason: "Waiting for room on \(pcName), which is still busy with other videos.")
+            uploadHold = hold
+            setActivity(id, fraction: nil, note: hold.reason)
+            return
         }
-        if job.state == .encodingOnPC {
-            setStep(id, "Converting on \(pcName)")
-            let status = try await waitForResult(id, client: client)
-            reports[id] = Report(status: status, pcName: client.pairing.name)
-            job = try transition(.encodeFinished, id)
-        }
-        if job.state == .downloading {
-            let status = try await waitForResult(id, client: client)
-            reports[id] = Report(status: status, pcName: client.pairing.name)
-            try await download(id, status: status, client: client)
-            job = try transition(.downloadFinished, id)
-        }
-        if job.state == .verifying {
-            let report = reports[id]
-            try await verify(job, asset: asset, staged: stagedResult(id, fileExtension: "mp4"), codec: "av1",
-                             encoder: Self.encoderName(report?.status), helper: report)
-        }
+        originals[id] = Original(sha256: sent.sha256, size: sent.size)
+        // Stored before the state moves on, so a restart past this point knows what was sent.
+        try database.setOriginalHash(job: id, sha256: sent.sha256)
+        try? database.updateProgress(job: id, bytesDone: sent.size, bytesTotal: sent.size)
+        try transition(.uploadFinished, id)
+        sentAt[id] = Date()
+        holdNotes.remove(id)
+        setActivity(id, fraction: nil, note: "Waiting its turn on \(pcName)")
     }
 
-    /// Polls until the helper has the result. A short drop is waited out; a longer one gives the
-    /// slot to other jobs until the PC is back (see `handle`).
-    private func waitForResult(_ id: UUID, client: HelperClient) async throws -> RemoteJobStatus {
-        var misses = 0
-        while true {
+    private func othersOnPC(_ id: UUID) -> Bool {
+        let states: Set<JobState> = [.uploading, .encodingOnPC, .downloading, .verifying]
+        return ((try? database.jobs(in: states)) ?? []).contains { $0.id != id && $0.route == .pcAV1 }
+    }
+
+    /// Asks the helper once about each job converting there. Returns whether a result became ready.
+    private func pollPC(_ inputs: PipelineInputs) async -> Bool {
+        let waiting = inputs.jobs.filter {
+            $0.route == .pcAV1 && $0.state == .encodingOnPC && !inputs.held.contains($0.id)
+        }
+        guard let first = waiting.first, let client = await pairedClient(for: first.id) else { return false }
+        var foundReady = false
+        for job in waiting {
+            if Task.isCancelled { return foundReady }
+            let status: RemoteJobStatus
             do {
-                let status = try await client.jobStatus(id)
-                misses = 0
-                if status.isDone { return status }
+                status = try await client.jobStatus(job.id)
                 if status.state == "failed" { throw Self.failure(of: status) }
-                setActivity(id, fraction: status.progress, note: Self.remoteNote(status, pcName: pcName))
-            } catch HelperError.unreachable where misses < 2 {
-                misses += 1
-                setNote(id, HelperError.unreachable.message(pcName: pcName))
-                publish()
+            } catch HelperError.unreachable where pollMisses < Self.allowedPollMisses && !Task.isCancelled {
+                // A short drop is waited out, as one job's wait for its result always did.
+                pollMisses += 1
+                if (try? stored(job.id))?.state == .encodingOnPC {
+                    setNote(job.id, HelperError.unreachable.message(pcName: pcName))
+                    publish()
+                }
+                return foundReady
+            } catch {
+                pollMisses = 0
+                // The same handling as a step's error: an unreachable PC holds every PC job, a lost one starts again.
+                await handle(error, jobID: job.id)
+                if pcHold != nil { return foundReady }
+                continue
             }
-            try await Task.sleep(nanoseconds: Self.pollInterval)
+            pollMisses = 0
+            // A cancel does not wait for a poll, so the answer may be about a job that has gone.
+            guard (try? stored(job.id))?.state == .encodingOnPC else { continue }
+            if status.isDone {
+                reports[job.id] = Report(status: status, pcName: client.pairing.name)
+                if readyOnPC.insert(job.id).inserted {
+                    notePCTime(job.id, status)
+                    foundReady = true
+                }
+                setActivity(job.id, fraction: 1, note: "Ready to come back from \(pcName)")
+            } else {
+                setActivity(job.id, fraction: status.progress, note: Self.remoteNote(status, pcName: pcName))
+            }
         }
+        return foundReady
     }
 
-    private func download(_ id: UUID, status: RemoteJobStatus, client: HelperClient) async throws {
+    /// Brings a finished result back; a job still in `encodingOnPC` is moved on first.
+    private func bringBack(_ id: UUID) async throws {
+        let job = try stored(id)
+        guard job.route == .pcAV1, job.state == .encodingOnPC || job.state == .downloading else { return }
+        guard Self.asset(for: job) != nil else { throw JobRunnerError.notInPhotos }
+        guard let client = await pairedClient(for: id) else { return }
+        let status = try await client.jobStatus(id)
+        if status.state == "failed" { throw Self.failure(of: status) }
+        guard status.isDone else {
+            readyOnPC.remove(id)
+            setActivity(id, fraction: status.progress, note: Self.remoteNote(status, pcName: pcName))
+            return
+        }
+        reports[id] = Report(status: status, pcName: client.pairing.name)
+        notePCTime(id, status)
+        if job.state == .encodingOnPC {
+            try transition(.encodeFinished, id)
+        }
+        let downloaded = try await download(id, status: status, client: client)
+        guard downloaded else { return }
+        readyOnPC.remove(id)
+        // A result off the PC is room on it again.
+        uploadHold = nil
+        try transition(.downloadFinished, id)
+    }
+
+    /// False when the helper said the result was not ready after all; the job stays in `downloading`.
+    private func download(_ id: UUID, status: RemoteJobStatus, client: HelperClient) async throws -> Bool {
         let url = stagedResult(id, fileExtension: "mp4")
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        var current = status
         var restarted = false
         while true {
             // A size past the ceiling would overflow the sums below, and the job would resume into
             // the same trap at every launch.
-            guard let expected = SpaceCheck.plausibleResultSize(current.resultSize) else {
+            guard let expected = SpaceCheck.plausibleResultSize(status.resultSize) else {
                 throw JobRunnerError.impossibleResultSize
             }
             let onDisk = min(max(Self.fileSize(at: url), 0), SpaceCheck.largestResult)
@@ -620,10 +757,9 @@ actor JobRunner {
                 try await client.downloadResult(jobID: id, to: url, resumeFrom: onDisk,
                                                 progress: Self.downloadReporter(self, id, total: expected))
                 try? database.updateProgress(job: id, bytesDone: expected, bytesTotal: expected)
-                return
+                return true
             } catch HelperError.notReady {
-                current = try await waitForResult(id, client: client)
-                reports[id] = Report(status: current, pcName: client.pairing.name)
+                return false
             } catch let error as HelperError where (error == .badRange || error == .resultMismatch) && !restarted {
                 // The client has deleted what it had; one fresh start is worth a try.
                 restarted = true
@@ -631,9 +767,19 @@ actor JobRunner {
         }
     }
 
+    /// The helper's own times when it reports them, else the time since the upload finished in this run.
+    private func notePCTime(_ id: UUID, _ status: RemoteJobStatus) {
+        if let total = status.timings?.totalSeconds {
+            mergeTimes(JobTimes(pcSeconds: total), id)
+        } else if let sent = sentAt[id], timesByID[id]?.pcSeconds == nil {
+            mergeTimes(JobTimes(pcSeconds: Date().timeIntervalSince(sent)), id)
+        }
+    }
+
+    /// Ends once the result is staged; checking it is a step of its own.
     private func runOnPhone(_ id: UUID) async throws {
         var job = try stored(id)
-        guard !job.state.isTerminal else { return }
+        guard job.route == .phoneHEVC, job.state == .queued || job.state == .convertingOnPhone else { return }
         guard let asset = Self.asset(for: job) else { throw JobRunnerError.notInPhotos }
 
         if job.state == .queued {
@@ -685,11 +831,7 @@ actor JobRunner {
                 }
                 throw error
             }
-            job = try transition(.conversionFinished, id)
-        }
-        if job.state == .verifying {
-            try await verify(job, asset: asset, staged: stagedResult(id, fileExtension: "mov"), codec: "hevc",
-                             encoder: phoneEncoders[id] ?? HEVCConverter.encoderName, helper: nil)
+            try transition(.conversionFinished, id)
         }
     }
 
@@ -1034,6 +1176,8 @@ actor JobRunner {
         var subtitle = "\(min(finished + 1, members.count)) of \(members.count)"
         if let id = running, let job = members.first(where: { $0.id == id }) {
             subtitle += ": \(Self.stepName(job.state))"
+        } else if members.contains(where: { $0.state == .encodingOnPC }) {
+            subtitle += ": \(Self.stepName(.encodingOnPC))"
         }
         if subtitle != batchSubtitle {
             batchSubtitle = subtitle
@@ -1088,8 +1232,11 @@ actor JobRunner {
 
     private func publish() {
         sequence += 1
+        let working = pauses.isEmpty
+            && (running != nil || jobs.contains { !$0.state.isTerminal && !heldIDs.contains($0.id) })
         let snapshot = JobFeedSnapshot(sequence: sequence, jobs: jobs, activity: activity, runningID: running,
-                                       isPaused: !pauses.isEmpty && jobs.contains { !$0.state.isTerminal })
+                                       isPaused: !pauses.isEmpty && jobs.contains { !$0.state.isTerminal },
+                                       times: timesByID, isWorking: working)
         let feed = self.feed
         Task { @MainActor in
             feed.apply(snapshot)
@@ -1114,6 +1261,41 @@ actor JobRunner {
     private func setNote(_ id: UUID, _ note: String?) {
         guard activity[id]?.note != note else { return }
         activity[id, default: JobActivity()].note = note
+    }
+
+    /// Adds the step's time to its stage. A step that did no work, such as one that found no
+    /// paired PC, is not counted.
+    private func addStepTime(_ step: PipelineStep, _ id: UUID, seconds: TimeInterval, moved: Bool) {
+        guard moved || seconds >= 1 else { return }
+        let stage: WritableKeyPath<JobTimes, Double?>
+        switch step {
+        case .upload: stage = \.sentSeconds
+        case .download: stage = \.broughtBackSeconds
+        case .check: stage = \.checkedSeconds
+        case .convertOnPhone, .pollPC, .idle: return
+        }
+        var added = JobTimes()
+        added[keyPath: stage] = (timesByID[id]?[keyPath: stage] ?? 0) + max(seconds, 0)
+        mergeTimes(added, id)
+    }
+
+    private func mergeTimes(_ times: JobTimes, _ id: UUID) {
+        timesLog = JobTimesLog.merging(times, for: id, into: timesLog)
+        timesByID = Self.index(timesLog)
+        timesStore.save(timesLog)
+        publish()
+    }
+
+    /// A retried job starts its times again.
+    private func dropTimes(_ id: UUID) {
+        guard timesByID[id] != nil else { return }
+        timesLog.removeAll { $0.id == id }
+        timesByID = Self.index(timesLog)
+        timesStore.save(timesLog)
+    }
+
+    private static func index(_ log: [JobTimesLog.Entry]) -> [UUID: JobTimes] {
+        Dictionary(log.map { ($0.id, $0.times) }, uniquingKeysWith: { _, newer in newer })
     }
 
     private func collect(_ id: UUID, from mailbox: ProgressMailbox) {
@@ -1203,6 +1385,9 @@ actor JobRunner {
         phoneEncoders[id] = nil
         converting.remove(id)
         waitingForForeground.remove(id)
+        readyOnPC.remove(id)
+        holdNotes.remove(id)
+        sentAt[id] = nil
         activity[id] = nil
         progressStoredAt[id] = nil
     }

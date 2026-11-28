@@ -77,7 +77,7 @@ private struct ActivityList: View {
 
     private func row(_ job: Job) -> some View {
         JobRow(job: job, activity: feed.activity[job.id], isRunning: feed.runningID == job.id,
-               runner: runner, library: library, thumbnails: thumbnails)
+               times: feed.times[job.id], runner: runner, library: library, thumbnails: thumbnails)
     }
 }
 
@@ -85,6 +85,7 @@ private struct JobRow: View {
     let job: Job
     let activity: JobActivity?
     let isRunning: Bool
+    let times: JobTimes?
     let runner: JobRunner
     let library: LibraryModel
     let thumbnails: ThumbnailProvider
@@ -113,6 +114,9 @@ private struct JobRow: View {
                         ProgressView()
                             .controlSize(.small)
                     }
+                } else if job.state == .encodingOnPC, let fraction = activity?.fraction {
+                    // The PC works on it between the phone's steps; this is its last reported progress.
+                    ProgressView(value: fraction)
                 }
                 if let bytes = bytesText {
                     Text(bytes)
@@ -131,6 +135,13 @@ private struct JobRow: View {
                         .font(.caption)
                         .foregroundStyle(.red)
                         .textSelection(.enabled)
+                }
+                if job.state.isTerminal, let caption = times?.caption {
+                    Text(caption)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                 }
                 actions
             }
