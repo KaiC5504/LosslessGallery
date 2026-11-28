@@ -1,0 +1,857 @@
+import Combine
+import Foundation
+import Photos
+import SwiftUI
+import UIKit
+import GalleryCore
+import GalleryStore
+
+/// The only place in the app that deletes originals from Photos. The list is a preview: when
+/// the owner asks to delete, every selected item is checked again from live state (Photos, the
+/// index, each master read in full against its hash), and only what still passes goes to
+/// Photos, which asks the owner to confirm. Vault masters are only ever read here.
+struct DeleteOriginalsView: View {
+    @EnvironmentObject private var environment: AppEnvironment
+
+    init() {}
+
+    var body: some View {
+        DeleteOriginalsScreen(environment: environment, photos: environment.photos)
+            .navigationTitle("Delete Originals")
+    }
+}
+
+private struct DeleteOriginalsScreen: View {
+    let environment: AppEnvironment
+    @ObservedObject var photos: PhotoLibrary
+
+    @StateObject private var model = DeleteOriginalsModel()
+    @State private var showBlocked = false
+    @State private var compareTarget: DeletionCompareTarget?
+
+    var body: some View {
+        Group {
+            if photos.status == .authorized {
+                list
+            } else {
+                PhotosAccessView(photos: photos)
+            }
+        }
+        .task {
+            model.start(environment: environment)
+        }
+        .onDisappear {
+            // Photos' dialog must not pop up over a screen the owner has already left.
+            model.cancelCheck()
+        }
+        .fullScreenCover(item: $compareTarget) { target in
+            CompareView(asset: target.asset, rendition: target.rendition, master: target.master)
+        }
+    }
+
+    private var list: some View {
+        List {
+            Section {
+                ReclaimReminderView()
+            }
+            if let outcome = model.outcome {
+                Section("Last deletion") {
+                    DeletionOutcomeRows(outcome: outcome)
+                }
+            }
+            progressSection
+            readySection
+            blockedSection
+        }
+        .safeAreaInset(edge: .bottom) {
+            deleteBar
+        }
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                if !model.eligible.isEmpty {
+                    Button(model.allSelected ? "Deselect All" : "Select All") {
+                        if model.allSelected {
+                            model.deselectAll()
+                        } else {
+                            model.selectAll()
+                        }
+                    }
+                    .disabled(model.isRunning)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var progressSection: some View {
+        switch model.phase {
+        case .idle:
+            EmptyView()
+        case .checking(let done, let total):
+            Section {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Checking the converted files")
+                    ProgressView(value: Double(done), total: Double(max(total, 1)))
+                    Text("\(DeleteFormat.bytes(done)) of \(DeleteFormat.bytes(total))")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Button("Cancel") {
+                    model.cancelCheck()
+                }
+            }
+        case .deleting:
+            Section {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text("Waiting for Photos…")
+                }
+            }
+        case .recording:
+            Section {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text("Noting the deletion in the vault…")
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var readySection: some View {
+        if !model.loaded {
+            Section {
+                HStack(spacing: 12) {
+                    ProgressView()
+                    Text("Looking for converted videos…")
+                }
+            }
+        } else if let error = model.loadError {
+            Section {
+                Text(error)
+            }
+        } else if model.eligible.isEmpty {
+            Section {
+                Text(model.blocked.isEmpty
+                     ? "Nothing to delete. A converted video whose original is still in Photos shows up here."
+                     : "No converted video is ready yet. The ones below say why.")
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            Section {
+                ForEach(model.eligible) { candidate in
+                    DeletionCandidateRow(candidate: candidate, thumbnails: environment.thumbnails,
+                                         isSelected: model.selection.contains(candidate.id),
+                                         onToggle: { model.toggle(candidate.id) },
+                                         onCompare: compareAction(for: candidate))
+                }
+            } header: {
+                Text("Ready to delete")
+            } footer: {
+                Text("Before Photos asks you to confirm, each selected video is checked again: "
+                     + "its original in Photos, and every converted file read in full against its SHA-256.")
+            }
+            .disabled(model.isRunning)
+        }
+    }
+
+    @ViewBuilder
+    private var blockedSection: some View {
+        if model.loaded, !model.blocked.isEmpty {
+            Section {
+                DisclosureGroup(isExpanded: $showBlocked) {
+                    ForEach(model.blocked) { candidate in
+                        DeletionCandidateRow(candidate: candidate, thumbnails: environment.thumbnails,
+                                             isSelected: nil, onToggle: {},
+                                             onCompare: compareAction(for: candidate))
+                    }
+                } label: {
+                    Text("Not ready (\(model.blocked.count))")
+                }
+            }
+            .disabled(model.isRunning)
+        }
+    }
+
+    @ViewBuilder
+    private var deleteBar: some View {
+        if !model.eligible.isEmpty {
+            Button(role: .destructive) {
+                model.deleteSelected()
+            } label: {
+                Text(deleteTitle)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(model.selectedIDs.isEmpty || model.isRunning)
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+            .background(.bar)
+        }
+    }
+
+    private var deleteTitle: String {
+        let count = model.selectedIDs.count
+        switch count {
+        case 0: return "Delete originals"
+        case 1: return "Delete 1 original"
+        default: return "Delete \(count) originals"
+        }
+    }
+
+    private func compareAction(for candidate: DeletionCandidate) -> (() -> Void)? {
+        guard let target = candidate.compare else { return nil }
+        return { compareTarget = target }
+    }
+}
+
+@MainActor
+private final class DeleteOriginalsModel: ObservableObject {
+    enum Phase: Equatable {
+        case idle
+        case checking(done: Int64, total: Int64)
+        case deleting
+        case recording
+    }
+
+    private struct Dependencies {
+        let database: GalleryDatabase
+        let layout: VaultLayout
+        let vault: VaultWriter
+    }
+
+    private static let cancelledNotice = "Cancelled. Nothing was deleted."
+
+    @Published private(set) var eligible: [DeletionCandidate] = []
+    @Published private(set) var blocked: [DeletionCandidate] = []
+    @Published private(set) var loaded = false
+    @Published private(set) var loadError: String?
+    @Published private(set) var selection: Set<UUID> = []
+    @Published private(set) var phase: Phase = .idle
+    @Published private(set) var outcome: DeletionOutcome?
+
+    private var dependencies: Dependencies?
+    private var subscription: AnyCancellable?
+    private var refreshTask: Task<Void, Never>?
+    private var checkTask: Task<DeletionEvaluation, Error>?
+    private var runID = UUID()
+    private var cancelRequested = false
+
+    var isRunning: Bool { phase != .idle }
+    var selectedIDs: Set<UUID> { selection.intersection(eligible.map(\.id)) }
+    var allSelected: Bool { !eligible.isEmpty && selectedIDs.count == eligible.count }
+
+    func start(environment: AppEnvironment) {
+        if dependencies == nil {
+            dependencies = Dependencies(database: environment.database, layout: environment.layout,
+                                        vault: environment.vault)
+            // The library changes whenever Photos or the index does, edits made in Photos included.
+            subscription = environment.library.$entries
+                .dropFirst()
+                .debounce(for: .milliseconds(300), scheduler: DispatchQueue.main)
+                .sink { [weak self] _ in
+                    self?.refresh()
+                }
+        }
+        refresh()
+    }
+
+    func refresh() {
+        guard let dependencies, !isRunning else { return }
+        let database = dependencies.database
+        let layout = dependencies.layout
+        refreshTask?.cancel()
+        refreshTask = Task {
+            let result = await Task.detached(priority: .userInitiated) {
+                Result { try DeletionChecks.candidates(database: database, layout: layout) }
+            }.value
+            guard !Task.isCancelled, !isRunning else { return }
+            switch result {
+            case .success(let candidates):
+                eligible = candidates.filter { $0.eligibility == .eligible }
+                blocked = candidates.filter { $0.eligibility != .eligible }
+                selection.formIntersection(eligible.map(\.id))
+                loadError = nil
+            case .failure(let error):
+                loadError = "The vault index could not be read: \(error.localizedDescription)"
+            }
+            loaded = true
+        }
+    }
+
+    func toggle(_ id: UUID) {
+        if selection.contains(id) {
+            selection.remove(id)
+        } else {
+            selection.insert(id)
+        }
+    }
+
+    func selectAll() {
+        selection = Set(eligible.map(\.id))
+    }
+
+    func deselectAll() {
+        selection = []
+    }
+
+    func deleteSelected() {
+        let ids = selectedIDs
+        guard let dependencies, !isRunning, !ids.isEmpty else { return }
+        let database = dependencies.database
+        let layout = dependencies.layout
+        let vault = dependencies.vault
+        let run = UUID()
+        runID = run
+        cancelRequested = false
+        outcome = nil
+        refreshTask?.cancel()
+        phase = .checking(done: 0, total: 0)
+
+        let progress: @Sendable (Int64, Int64) -> Void = { [weak self] done, total in
+            Task { @MainActor in
+                self?.report(done: done, total: total, run: run)
+            }
+        }
+        let check = Task.detached(priority: .userInitiated) { () throws -> DeletionEvaluation in
+            let checked = try DeletionChecks.checkMasters(of: ids, database: database, layout: layout,
+                                                          progress: progress)
+            try Task.checkCancellation()
+            return try DeletionChecks.evaluate(checked, database: database)
+        }
+        checkTask = check
+        Task {
+            await finish(check, vault: vault)
+        }
+    }
+
+    /// Only while files are being hashed: once Photos has been asked, its own dialog is the
+    /// owner's way out.
+    func cancelCheck() {
+        guard case .checking = phase else { return }
+        cancelRequested = true
+        checkTask?.cancel()
+    }
+
+    private func report(done: Int64, total: Int64, run: UUID) {
+        guard run == runID, case .checking(let shown, _) = phase else { return }
+        phase = .checking(done: max(shown, min(done, total)), total: total)
+    }
+
+    private func finish(_ check: Task<DeletionEvaluation, Error>, vault: VaultWriter) async {
+        let evaluation: DeletionEvaluation
+        do {
+            evaluation = try await check.value
+        } catch is CancellationError {
+            end(DeletionOutcome(notice: Self.cancelledNotice))
+            return
+        } catch {
+            end(DeletionOutcome(notice: "The check could not finish, so nothing was deleted: "
+                                + DeleteFormat.sentence(error.localizedDescription)))
+            return
+        }
+        // The check may have finished in the moment between the tap and the task noticing.
+        if cancelRequested {
+            end(DeletionOutcome(notice: Self.cancelledNotice))
+            return
+        }
+        let survivors = evaluation.survivors
+        guard !survivors.isEmpty else {
+            end(DeletionOutcome(notice: "Nothing passed the check, so nothing was deleted.", kept: evaluation.kept))
+            return
+        }
+
+        phase = .deleting
+        do {
+            try await DeletionChecks.deleteFromPhotos(survivors.map(\.asset))
+        } catch {
+            end(DeletionOutcome(notice: Self.notice(forFailed: error, survivors: survivors), kept: evaluation.kept))
+            return
+        }
+
+        phase = .recording
+        let deletedAt = Date()
+        let failures = await Task.detached(priority: .userInitiated) {
+            DeletionChecks.recordDeleted(survivors, vault: vault, at: deletedAt)
+        }.value
+        // Photos deleted every survivor whether or not the vault could note it, so all of them
+        // are waiting in Recently Deleted.
+        let freed = survivors.reduce(Int64(0)) { $0 + DeletionChecks.photosBytes(of: $1.record.sidecar) }
+        AppSettings.pendingReclaimBytes += freed
+        end(DeletionOutcome(deleted: survivors.count, kept: evaluation.kept, recordFailures: failures))
+    }
+
+    private func end(_ result: DeletionOutcome) {
+        checkTask = nil
+        phase = .idle
+        outcome = result
+        refresh()
+    }
+
+    /// Nothing is marked deleted after a failure. Photos applies a change as a whole, but if
+    /// any original has gone all the same the owner should hear that the vault now holds the
+    /// only copy.
+    private static func notice(forFailed error: Error, survivors: [DeletionSurvivor]) -> String {
+        var notice = DeletionChecks.isCancelledByOwner(error)
+            ? "You cancelled in the Photos dialog. Nothing was deleted."
+            : "Photos did not delete them, so nothing was marked deleted: "
+                + DeleteFormat.sentence(error.localizedDescription)
+        let stillInPhotos = DeletionChecks.fetchAssets(survivors.map(\.asset.localIdentifier))
+        let gone = survivors.filter { stillInPhotos[$0.asset.localIdentifier] == nil }
+        if !gone.isEmpty {
+            let names = gone.map(\.record.sidecar.originalFilename).joined(separator: ", ")
+            notice += " Even so, these are no longer in Photos: \(names). Their converted files in the vault "
+                + "are now the only copies and were not touched."
+        }
+        return notice
+    }
+}
+
+// PhotoKit model objects are immutable snapshots, so handing them between threads is safe.
+private struct DeletionCandidate: Identifiable, @unchecked Sendable {
+    let record: ItemRecord
+    let asset: PHAsset
+    let eligibility: Eligibility
+    let compare: DeletionCompareTarget?
+
+    var id: UUID { record.sidecar.itemID }
+    var sidecar: Sidecar { record.sidecar }
+
+    var blockedReason: String? {
+        if case .blocked(let reason) = eligibility { return reason }
+        return nil
+    }
+}
+
+private struct DeletionSurvivor: @unchecked Sendable {
+    let record: ItemRecord
+    let asset: PHAsset
+}
+
+private struct DeletionCheckedItem: Sendable {
+    let record: ItemRecord
+    /// In the order of the sidecar's renditions; nil where the name would leave the folder.
+    let masterURLs: [URL?]
+    let hashMatches: [RenditionRole: Bool]
+}
+
+private struct DeletionEvaluation: Sendable {
+    let survivors: [DeletionSurvivor]
+    let kept: [DeletionKeptItem]
+}
+
+private struct DeletionKeptItem: Identifiable, Sendable {
+    let id = UUID()
+    let name: String
+    let reason: String
+}
+
+private struct DeletionRecordFailure: Identifiable, Sendable {
+    let id = UUID()
+    let name: String
+    let message: String
+}
+
+private struct DeletionOutcome {
+    var deleted = 0
+    var notice: String?
+    var kept: [DeletionKeptItem] = []
+    var recordFailures: [DeletionRecordFailure] = []
+}
+
+private struct DeletionCompareTarget: Identifiable {
+    let itemID: UUID
+    let asset: PHAsset
+    let rendition: Rendition
+    let master: URL
+
+    var id: UUID { itemID }
+}
+
+private enum DeleteOriginalsError: LocalizedError {
+    case photosRefused
+
+    var errorDescription: String? {
+        switch self {
+        case .photosRefused: return "Photos refused without giving a reason."
+        }
+    }
+}
+
+/// PhotoKit and file work. Listing, hashing and recording block, so they run off the main actor.
+private enum DeletionChecks {
+    private static let hashChunkSize = 4 << 20
+    private static let progressStep: Int64 = 32 << 20
+
+    /// An item needs at least one verified conversion to be offered: deleting the original of an
+    /// untouched copy frees nothing, and a failed conversion is not a replacement.
+    static func isConverted(_ sidecar: Sidecar) -> Bool {
+        sidecar.renditions.contains { $0.level != .untouched && $0.verification?.passed == true }
+    }
+
+    /// What Photos holds for the item, and so what deleting it frees once Recently Deleted is emptied.
+    static func photosBytes(of sidecar: Sidecar) -> Int64 {
+        sidecar.renditions.reduce(0) { $0 + $1.originalSize }
+    }
+
+    static func vaultBytes(of sidecar: Sidecar) -> Int64 {
+        sidecar.renditions.reduce(0) { $0 + $1.masterSize }
+    }
+
+    /// Items whose original is no longer in Photos are left out: there is nothing to delete.
+    static func candidates(database: GalleryDatabase, layout: VaultLayout) throws -> [DeletionCandidate] {
+        let records = try database.items().filter { isConverted($0.sidecar) }
+        let assets = fetchAssets(records.compactMap(\.sidecar.photosLocalIdentifier))
+        return records.compactMap { record -> DeletionCandidate? in
+            guard let identifier = record.sidecar.photosLocalIdentifier,
+                  let asset = assets[identifier] else { return nil }
+            let playable = record.sidecar.playableRendition
+            var playableMaster: URL?
+            var exists: [RenditionRole: Bool] = [:]
+            // Hashing every master here would take minutes, so a size check stands in until the
+            // owner asks to delete, when every master is read in full.
+            var sizeMatches: [RenditionRole: Bool] = [:]
+            for rendition in record.sidecar.renditions {
+                let url = masterURL(of: rendition, in: record, layout: layout)
+                let size = url.flatMap(fileSize(at:))
+                exists[rendition.role] = (exists[rendition.role] ?? true) && size != nil
+                sizeMatches[rendition.role] = (sizeMatches[rendition.role] ?? true) && size == rendition.masterSize
+                if rendition == playable, size != nil {
+                    playableMaster = url
+                }
+            }
+            let facts = DeletionFacts(assetExists: true, assetModifiedAt: asset.modificationDate,
+                                      assetHasEdit: hasEdit(asset), masterExists: exists,
+                                      masterHashMatches: sizeMatches)
+            var compare: DeletionCompareTarget?
+            if let playable, let playableMaster {
+                compare = DeletionCompareTarget(itemID: record.sidecar.itemID, asset: asset,
+                                                rendition: playable, master: playableMaster)
+            }
+            return DeletionCandidate(record: record, asset: asset,
+                                     eligibility: DeletionEligibility.evaluate(record.sidecar, facts: facts),
+                                     compare: compare)
+        }
+    }
+
+    /// Reads the index afresh and hashes every master of the chosen items. A master that cannot
+    /// be read counts as not matching.
+    static func checkMasters(of itemIDs: Set<UUID>, database: GalleryDatabase, layout: VaultLayout,
+                             progress: (Int64, Int64) -> Void) throws -> [DeletionCheckedItem] {
+        let records = try database.items().filter { itemIDs.contains($0.sidecar.itemID) }
+        let urls = records.map { record in
+            record.sidecar.renditions.map { masterURL(of: $0, in: record, layout: layout) }
+        }
+        let total = urls.joined().reduce(Int64(0)) { sum, url in
+            sum + (url.flatMap(fileSize(at:)) ?? 0)
+        }
+        var done: Int64 = 0
+        var reported: Int64 = 0
+        progress(0, total)
+
+        var checked: [DeletionCheckedItem] = []
+        for (record, masterURLs) in zip(records, urls) {
+            var matches: [RenditionRole: Bool] = [:]
+            for (rendition, url) in zip(record.sidecar.renditions, masterURLs) {
+                var matched = false
+                if let url, FileManager.default.fileExists(atPath: url.path) {
+                    do {
+                        let digest = try sha256(of: url) { count in
+                            done += Int64(count)
+                            if done - reported >= progressStep {
+                                reported = done
+                                progress(done, total)
+                            }
+                        }
+                        matched = digest == rendition.masterSHA256
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        matched = false
+                    }
+                }
+                matches[rendition.role] = (matches[rendition.role] ?? true) && matched
+            }
+            checked.append(DeletionCheckedItem(record: record, masterURLs: masterURLs, hashMatches: matches))
+        }
+        progress(done, total)
+        return checked
+    }
+
+    /// The last word before Photos is asked. The sidecar must be the one that was hashed, and the
+    /// asset is fetched again so an edit made during the check still blocks.
+    static func evaluate(_ checked: [DeletionCheckedItem], database: GalleryDatabase) throws -> DeletionEvaluation {
+        let current = Dictionary(try database.items().map { ($0.sidecar.itemID, $0) },
+                                 uniquingKeysWith: { first, _ in first })
+        let assets = fetchAssets(checked.compactMap(\.record.sidecar.photosLocalIdentifier))
+        var survivors: [DeletionSurvivor] = []
+        var kept: [DeletionKeptItem] = []
+        var claimed: Set<String> = []
+        for item in checked {
+            let sidecar = item.record.sidecar
+            let name = sidecar.originalFilename
+            guard current[sidecar.itemID] == item.record else {
+                kept.append(DeletionKeptItem(name: name, reason: "changed in the vault while it was being checked"))
+                continue
+            }
+            guard isConverted(sidecar) else {
+                kept.append(DeletionKeptItem(name: name, reason: "not converted"))
+                continue
+            }
+            let asset = sidecar.photosLocalIdentifier.flatMap { assets[$0] }
+            var exists: [RenditionRole: Bool] = [:]
+            for (rendition, url) in zip(sidecar.renditions, item.masterURLs) {
+                let found = url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+                exists[rendition.role] = (exists[rendition.role] ?? true) && found
+            }
+            let facts = DeletionFacts(assetExists: asset != nil, assetModifiedAt: asset?.modificationDate,
+                                      assetHasEdit: asset.map(hasEdit) ?? false, masterExists: exists,
+                                      masterHashMatches: item.hashMatches)
+            switch DeletionEligibility.evaluate(sidecar, facts: facts) {
+            case .blocked(let reason):
+                kept.append(DeletionKeptItem(name: name, reason: reason))
+            case .eligible:
+                guard let asset, claimed.insert(asset.localIdentifier).inserted else {
+                    kept.append(DeletionKeptItem(name: name, reason: "another vault item has the same original"))
+                    continue
+                }
+                survivors.append(DeletionSurvivor(record: item.record, asset: asset))
+            }
+        }
+        return DeletionEvaluation(survivors: survivors, kept: kept)
+    }
+
+    /// One change request for all of them, so the owner sees a single system confirmation.
+    static func deleteFromPhotos(_ assets: [PHAsset]) async throws {
+        let targets = assets as NSArray
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            PHPhotoLibrary.shared().performChanges({
+                PHAssetChangeRequest.deleteAssets(targets)
+            }, completionHandler: { success, error in
+                if success {
+                    continuation.resume()
+                } else {
+                    continuation.resume(throwing: error ?? DeleteOriginalsError.photosRefused)
+                }
+            })
+        }
+    }
+
+    static func recordDeleted(_ survivors: [DeletionSurvivor], vault: VaultWriter,
+                              at date: Date) -> [DeletionRecordFailure] {
+        var failures: [DeletionRecordFailure] = []
+        for survivor in survivors {
+            do {
+                try vault.markOriginalDeleted(itemID: survivor.record.sidecar.itemID, at: date)
+            } catch {
+                failures.append(DeletionRecordFailure(name: survivor.record.sidecar.originalFilename,
+                                                      message: error.localizedDescription))
+            }
+        }
+        return failures
+    }
+
+    /// The owner's "Don't Allow" has been reported as code 3072 in Photos' domain and in Cocoa's.
+    static func isCancelledByOwner(_ error: Error) -> Bool {
+        let error = error as NSError
+        if error.domain == PHPhotosError.errorDomain {
+            return error.code == PHPhotosError.Code.userCancelled.rawValue
+        }
+        return error.domain == NSCocoaErrorDomain && error.code == NSUserCancelledError
+    }
+
+    static func fetchAssets(_ identifiers: [String]) -> [String: PHAsset] {
+        guard !identifiers.isEmpty else { return [:] }
+        let result = PHAsset.fetchAssets(withLocalIdentifiers: identifiers, options: nil)
+        let assets = result.objects(at: IndexSet(integersIn: 0..<result.count))
+        return Dictionary(assets.map { ($0.localIdentifier, $0) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    /// Any sign of an edit counts: a false "edited" only blocks, a missed one would lose the edit.
+    static func hasEdit(_ asset: PHAsset) -> Bool {
+        asset.hasAdjustments || PHAssetResource.assetResources(for: asset).contains {
+            $0.type == .fullSizeVideo || $0.type == .adjustmentData
+        }
+    }
+
+    private static func masterURL(of rendition: Rendition, in record: ItemRecord, layout: VaultLayout) -> URL? {
+        layout.masterURL(named: rendition.masterFilename, besideSidecarAt: record.sidecarRelativePath)
+    }
+
+    private static func fileSize(at url: URL) -> Int64? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path) else { return nil }
+        return (attributes[.size] as? NSNumber)?.int64Value
+    }
+
+    /// Streams the file so memory stays flat however large it is, and stops at cancellation.
+    private static func sha256(of url: URL, onChunk: (Int) -> Void) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var stream = SHA256Stream()
+        while true {
+            try Task.checkCancellation()
+            let count = try autoreleasepool { () throws -> Int in
+                guard let chunk = try handle.read(upToCount: hashChunkSize), !chunk.isEmpty else { return 0 }
+                stream.update(chunk)
+                return chunk.count
+            }
+            guard count > 0 else { break }
+            onChunk(count)
+        }
+        return stream.finalizeHex()
+    }
+}
+
+private struct DeletionCandidateRow: View {
+    let candidate: DeletionCandidate
+    let thumbnails: ThumbnailProvider
+    /// Nil for a blocked item, which cannot be selected.
+    let isSelected: Bool?
+    let onToggle: () -> Void
+    let onCompare: (() -> Void)?
+
+    var body: some View {
+        HStack(spacing: 12) {
+            if let isSelected {
+                Button(action: onToggle) {
+                    summary(isSelected: isSelected)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
+            } else {
+                summary(isSelected: nil)
+            }
+            if let onCompare {
+                Button("Compare", action: onCompare)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+    }
+
+    private func summary(isSelected: Bool?) -> some View {
+        HStack(spacing: 12) {
+            if let isSelected {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                    .font(.title3)
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                    .accessibilityHidden(true)
+            }
+            DeletionThumbnail(asset: candidate.asset, thumbnails: thumbnails)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(candidate.sidecar.originalFilename)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(details)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                if let reason = candidate.blockedReason {
+                    Text(DeleteFormat.capitalized(reason))
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+            }
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+    }
+
+    private var details: String {
+        let sidecar = candidate.sidecar
+        let before = DeleteFormat.bytes(DeletionChecks.photosBytes(of: sidecar))
+        let after = DeleteFormat.bytes(DeletionChecks.vaultBytes(of: sidecar))
+        return "\(DeleteFormat.date(sidecar.captureDate)) · \(before) → \(after)"
+    }
+}
+
+private struct DeletionThumbnail: View {
+    private static let side: CGFloat = 56
+
+    let asset: PHAsset
+    let thumbnails: ThumbnailProvider
+    @Environment(\.displayScale) private var displayScale
+    @State private var image: UIImage?
+
+    var body: some View {
+        RoundedRectangle(cornerRadius: 6)
+            .fill(Color(uiColor: .secondarySystemBackground))
+            .frame(width: Self.side, height: Self.side)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .accessibilityHidden(true)
+            .task(id: loadKey) {
+                let pixels = Self.side * displayScale
+                for await next in thumbnails.photoThumbnails(for: asset, pixelSize: CGSize(width: pixels, height: pixels)) {
+                    image = next
+                }
+            }
+    }
+
+    /// An edit in Photos keeps the identifier but changes the picture.
+    private var loadKey: String {
+        "\(asset.localIdentifier)|\(asset.modificationDate?.timeIntervalSinceReferenceDate ?? 0)"
+    }
+}
+
+private struct DeletionOutcomeRows: View {
+    let outcome: DeletionOutcome
+
+    var body: some View {
+        if outcome.deleted > 0 {
+            Text(deletedText)
+        }
+        if let notice = outcome.notice {
+            Text(notice)
+        }
+        ForEach(outcome.recordFailures) { failure in
+            Text("Photos deleted the original of \(failure.name), but noting that in the vault failed: "
+                 + "\(DeleteFormat.sentence(failure.message)) Its converted file is now the only copy "
+                 + "and was not touched.")
+                .foregroundStyle(.red)
+        }
+        ForEach(outcome.kept) { item in
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.name)
+                Text("Kept in Photos: \(item.reason)")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var deletedText: String {
+        outcome.deleted == 1
+            ? "Deleted 1 original. It is in Recently Deleted in Photos and still plays here from the vault."
+            : "Deleted \(outcome.deleted) originals. They are in Recently Deleted in Photos and still play "
+                + "here from the vault."
+    }
+}
+
+private enum DeleteFormat {
+    static func bytes(_ count: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
+    }
+
+    static func date(_ date: Date?) -> String {
+        date?.formatted(date: .abbreviated, time: .shortened) ?? "Unknown date"
+    }
+
+    /// GalleryCore's reasons are lower case, written to sit inside a sentence.
+    static func capitalized(_ reason: String) -> String {
+        reason.prefix(1).uppercased() + reason.dropFirst()
+    }
+
+    static func sentence(_ text: String) -> String {
+        guard let last = text.last, !".!?".contains(last) else { return text }
+        return text + "."
+    }
+}

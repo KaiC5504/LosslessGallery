@@ -193,6 +193,24 @@ final class VaultWriter: Sendable {
         try database.delete(itemID: itemID)
     }
 
+    /// Records that the item's Photos original was deleted, on every rendition that does not
+    /// say so yet. The sidecar is written before the index, so if the index write fails the
+    /// record of truth already has it and a rebuild brings the index level. Masters are never
+    /// touched.
+    func markOriginalDeleted(itemID: UUID, at date: Date) throws {
+        guard let record = try database.items().first(where: { $0.sidecar.itemID == itemID }) else {
+            throw CocoaError(.fileNoSuchFile,
+                             userInfo: [NSLocalizedDescriptionKey: "This item is no longer in the vault index."])
+        }
+        var sidecar = record.sidecar
+        for index in sidecar.renditions.indices where sidecar.renditions[index].originalDeletedAt == nil {
+            sidecar.renditions[index].originalDeletedAt = date
+        }
+        let sidecarURL = layout.root.appendingPathComponent(record.sidecarRelativePath)
+        try SidecarCodec.encode(sidecar).write(to: sidecarURL, options: .atomic)
+        try database.upsert(sidecar, sidecarRelativePath: record.sidecarRelativePath)
+    }
+
     private func install(staged: URL, sha256: String, fileExtension: String, rendition: Rendition,
                          into base: Sidecar, previous: ItemRecord?) throws -> Sidecar {
         let fileManager = FileManager.default
