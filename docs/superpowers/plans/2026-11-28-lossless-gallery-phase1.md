@@ -829,3 +829,150 @@ struct StorageSummary: Equatable {
 - [ ] **Step 2: README.** What the app is; the three risks in plain words (deleting the app deletes the library; a build stops opening when its profile expires and data survives a reinstall over it; there is no backup except copying the Vault folder); how to copy the vault off the phone; how to install and run the helper (`uv tool install ./helper`, ffmpeg with libsvtav1 and libvmaf); how others build the app with their own Apple account; licences.
 - [ ] **Step 3: Update the design doc's "Known risks"** with what Phase 1 proved or disproved: HDR through the GPU encoder, the USB install, AV1 playback, spatial-audio tracks on camera originals.
 - [ ] **Step 4: Commit.**
+
+---
+
+## Round two (added 2026-11-29): albums, PC backup, viewer, Recently Deleted
+
+Design: the addendum at the end of the spec. Built as a second parallel wave after Tasks 1-13 compile, split by file ownership. Every task's implementers code against the interfaces below; nobody but the integrator edits `AppEnvironment.swift`, `RootView.swift`, `LosslessGalleryApp.swift`, `Settings/SettingsView.swift`, `Settings/DeveloperView.swift`, `Storage/StorageView.swift` or `ios/project.yml`.
+
+### Round-two interfaces
+
+GalleryCore (all `public`, value types `Sendable`, new stored properties optional or defaulted so existing sidecars and stored JSON still decode):
+
+```swift
+public struct OriginalBackup: Codable, Equatable, Sendable {
+    public var pcName: String
+    public var sha256: String            // lowercase hex of the original
+    public var backedUpAt: Date
+    public init(pcName: String, sha256: String, backedUpAt: Date)
+}
+// Sidecar gains:   public var albums: [String]?      public var trashedAt: Date?     (init: defaulted, at the end)
+// Rendition gains: public var originalBackup: OriginalBackup?                        (init: defaulted, at the end)
+
+public enum LibrarySort: CaseIterable, Sendable { case newest, largest }
+// PhotoRef gains:  public var byteSize: Int64?                                       (init: defaulted, at the end)
+public struct AlbumScope: Equatable, Sendable {
+    public var title: String
+    public var photoIdentifiers: Set<String>
+    public init(title: String, photoIdentifiers: Set<String>)
+}
+extension LibraryEntry {
+    public var byteSize: Int64? { get }      // inPhotos: the PhotoRef's size; converted: the sum of its renditions' masterSize
+}
+// LibraryMerge.merge(photos:vault:filter:) leaves out sidecars with trashedAt set; if such an item's original is still in
+// Photos it appears as an ordinary `.inPhotos` entry again.
+public enum LibraryArrange {
+    /// An entry is in the album when its Photos identifier is a member, or its sidecar's `albums` contains the title.
+    /// `.largest` sorts by byteSize descending, unknown sizes last, ties by newest.
+    public static func arrange(_ entries: [LibraryEntry], sort: LibrarySort, album: AlbumScope?) -> [LibraryEntry]
+}
+public enum TrashPolicy {
+    public static let keepDays = 30
+    public static func removalDate(trashedAt: Date) -> Date
+    public static func isExpired(trashedAt: Date, now: Date) -> Bool
+}
+public enum PlaybackResume {
+    public static let speeds: [Double] = [0.25, 0.5, 1, 1.5, 2]
+    /// nil unless the video is at least 60 s long and the position is between 5% and 95% of it.
+    public static func positionToStore(position: Double, duration: Double) -> Double?
+}
+// DeletionEligibility: a sidecar with trashedAt set is blocked first with "in Recently Deleted".
+
+// Helper wire types (snake_case JSON as before; every new field optional)
+// HelperAPI.CreateJobRequest gains: captureDate: Date? (ISO 8601, `capture_date`), albums: [String]?
+public struct BackupInfo: Codable, Equatable, Sendable {
+    public var relativePath: String      // inside the backup folder, forward slashes
+    public var sha256: String
+    public var backedUpAt: Date
+}
+// RemoteJobStatus gains: public var backup: BackupInfo?      public var errorCode: String?
+// HelperStatus gains:    public var backupEnabled: Bool?     public var backupFreeBytes: Int64?
+public enum BackupCheck {
+    /// The record to store, or nil unless the helper reports a backup whose checksum equals the phone's own.
+    public static func record(for status: RemoteJobStatus, originalSHA256: String, pcName: String, now: Date) -> OriginalBackup?
+}
+```
+
+Helper protocol additions:
+- `lgallery-helper serve --backup-dir PATH` stores the folder in `config.json` beside the helper's other state and keeps using it on later starts; `--no-backup` clears it. `lgallery-helper backup show` prints the folder and its free space; `lgallery-helper backup verify` re-hashes every backed-up file against its note and lists mismatches and missing files.
+- `POST /v1/jobs` accepts optional `capture_date` and `albums`. With a backup folder set it answers 507 when the backup drive has less free space than the upload's size plus 1 GiB.
+- After `complete` accepts the upload's hash and before the job is queued for encoding: the original is stored as `<backup>/<YYYY>/<YYYY-MM>/<original filename>` (capture date; `undated` when there is none). An existing file with the same name and the same hash is reused; a different one gets `-<first 8 hex of the job id>` before the extension. The stored file is flushed, re-hashed, and must equal the upload's hash. A note `<file>.json` is written beside it: `sha256`, `size`, `original_filename`, `capture_date`, `albums`, `backed_up_at`, `helper_version`. Any failure fails the job with `error_code: "backup_failed"` and nothing is encoded. The encoder reads the stored copy, and the work-folder copy is removed.
+- Job status gains `backup: {relative_path, sha256, backed_up_at}` and `error_code` (`"restarted"`, `"result_gone"`, `"backup_failed"`, `"unsupported"`, `"encode_failed"`), so the phone no longer matches English sentences. `GET /v1/status` gains `backup_enabled` and `backup_free_bytes`.
+- Deleting a job never touches the backup folder.
+
+App:
+
+```swift
+// vault (owner of Vault/VaultWriter.swift in this round)
+extension VaultWriter {                                    // all under the writer's lock, sidecar first, then index
+    func setAlbums(itemID: UUID, _ albums: [String]) throws
+    func recordBackup(itemID: UUID, role: RenditionRole, _ backup: OriginalBackup) throws
+    func setFavorite(itemID: UUID, _ isFavorite: Bool) throws
+    func trash(itemID: UUID, at date: Date) throws
+    func restore(itemID: UUID) throws
+    func purge(itemID: UUID) throws                         // only for an item with trashedAt set; removes masters, sidecar, index row
+    func purgeExpired(now: Date) throws -> Int              // TrashPolicy.isExpired; returns how many were removed
+}
+struct RecentlyDeletedView: View { init() }                 // @EnvironmentObject AppEnvironment
+
+// albums
+struct AlbumRef: Identifiable, Equatable { let id: String; let title: String; let videoCount: Int }
+// PhotoLibrary gains: @Published private(set) var albums: [AlbumRef]
+//                     func identifiers(inAlbum id: String) -> Set<String>
+//                     func albumTitles(for asset: PHAsset) -> [String]
+actor AssetSizes { func size(of asset: PHAsset) async -> Int64? }    // OriginalReader.fileSize, cached per identifier and modification date
+struct AlbumsView: View { init(model: LibraryModel, thumbnails: ThumbnailProvider) }
+
+// viewer
+struct ViewerScreen: View { init(entries: [LibraryEntry], start: LibraryEntry.ID, model: LibraryModel) }
+```
+
+`AppEnvironment` gains `let assetSizes: AssetSizes` (integrator).
+
+### Task 14: Albums and sizes
+
+**Files:**
+- core: `Packages/GalleryCore/Sources/GalleryCore/{Model,LibraryMerge}.swift` (modify), `LibraryArrange.swift` (create); Test: `LibraryArrangeTests.swift`, additions to `SidecarCodecTests.swift` and `LibraryMergeTests.swift`
+- albums: `ios/Sources/App/Photos/PhotoLibrary.swift` (modify), `Photos/AssetSizes.swift` (create), `Library/{LibraryModel,LibraryGridView}.swift` (modify), `Library/AlbumsView.swift` (create)
+
+- [ ] **Step 1: Core tests.** A sidecar JSON written before this change decodes with `albums == nil` and `trashedAt == nil`; one with both round-trips. `arrange` with `.largest`: sizes 5, nil, 9, 9 (the second 9 newer) → 9 (newer), 9, 5, nil. `arrange` with an album whose identifiers are `{"A"}` and title "Trip": keeps the `.inPhotos` entry "A", keeps a converted entry whose sidecar lists "Trip" even when its identifier is not a member, drops the rest. `merge` leaves out a trashed sidecar and shows its Photos original as `.inPhotos` when it still exists. **Run** → FAIL; **implement**; **run** → pass.
+- [ ] **Step 2: PhotoLibrary.** User albums (`PHAssetCollection`, type `.album`) that contain at least one video, sorted by title, kept current through the existing change observer. `albumTitles(for:)` lists the user albums an asset is in.
+- [ ] **Step 3: AssetSizes.** Sizes are read off the main actor, a few at a time, and cached in memory; a tile shows its size once known and never blocks scrolling.
+- [ ] **Step 4: UI.** The Library has a segmented "All / Albums" control. Albums shows each album with a cover thumbnail, title and video count; tapping one shows the grid for that album. The grid has a sort menu (Newest, Largest first) and every tile shows its size. Tapping a tile opens `ViewerScreen(entries:start:model:)` over the list currently shown, as a full-screen cover; selection mode and "Convert…" keep working as they do now.
+- [ ] **Step 5: Device test.** An album from Photos appears with the right count. Sorting by Largest first puts the owner's biggest video first and its size matches Photos' Info panel. After converting a video from an album and deleting its original, it is still listed in that album.
+
+### Task 15: Originals backed up on the PC
+
+**Files:**
+- helper: `helper/src/lgallery_helper/{backup,config}.py` (create), `jobs.py`, `server.py`, `cli.py` (modify); Test: `helper/tests/{test_backup,test_config}.py`, additions to `test_server.py`
+- core: `Packages/GalleryCore/Sources/GalleryCore/{Model,HelperAPI}.swift` (modify), `BackupCheck.swift` (create); Test: `BackupCheckTests.swift`, additions to `HelperAPITests.swift`
+- link: `ios/Sources/App/LocalLink/HelperClient.swift`, `Jobs/{PCTransfer,JobRunner,ConvertSheet}.swift`, `Delete/DeleteOriginalsView.swift` (modify)
+
+- [ ] **Step 1: Helper tests.** No backup folder → behaviour unchanged and `backup` is null. With one: the stored file's bytes equal the upload, the note carries the hash, the path follows the capture date, a same-name different-content upload gets the suffix, a same-hash upload is reused, a full or read-only folder fails the job with `backup_failed` before any encode, 507 at creation when the drive is short, job deletion leaves the backup, `backup verify` reports a file changed afterwards, `config.json` survives a restart, `--no-backup` clears it. `error_code` is set for each failure kind. **Run** → FAIL; **implement**; **run** → pass (suite stays green).
+- [ ] **Step 2: Core tests.** `BackupCheck.record` returns nil with no backup, nil when the hashes differ, and the record when they match (case-insensitively). Old `RemoteJobStatus`/`HelperStatus` JSON still decodes; new fields decode from snake_case. **Run** → FAIL; **implement**; **run** → pass.
+- [ ] **Step 3: Phone.** `createJob` sends the capture date and the asset's album titles. After a commit the runner stores `BackupCheck.record(...)` with `VaultWriter.recordBackup` and the album titles with `setAlbums`. Lost-job detection switches to `errorCode`. The convert sheet says "Originals are backed up on <PC>" or "This PC keeps no backup of originals". The Delete screen shows "Original backed up on <PC>" per item, and its confirmation warns with a count when any selected item has no backup; it refreshes the album titles with `setAlbums` just before deleting.
+- [ ] **Step 4: Device test.** Start the helper with a backup folder. Convert a video on the PC: the original appears in the folder under its year and month, opens on the PC, and its size equals the original's. The video's info shows "Original backed up on <PC>". Stop the helper, start it without `--backup-dir`: it still backs up. Select one backed-up and one not-backed-up video on the Delete screen: the warning names one video.
+
+### Task 16: The viewer
+
+**Files:**
+- core: `Packages/GalleryCore/Sources/GalleryCore/PlaybackResume.swift` (create); Test: `PlaybackResumeTests.swift`
+- viewer: `ios/Sources/App/Viewer/{ViewerScreen,ViewerPage,PlayerSurface,PlaybackBar,NeighbourStrip,ViewerChrome,InfoPanel,PlaybackSettings}.swift` (create), `Viewer/{ItemDetailView,VideoPlayerView}.swift` (modify or remove)
+
+- [ ] **Step 1: Core tests.** `positionToStore(30, 50) == nil` (short); `(3, 100) == nil`; `(96, 100) == nil`; `(40, 100) == 40`. **Run** → FAIL; **implement**; **run** → pass.
+- [ ] **Step 2: Build the viewer** to the addendum's "Viewer" decision and the owner's screenshot (`docs/superpowers/specs/viewer-reference.png`): two states switched by a tap; top bar with back, date-and-time capsule and "…"; inset rounded video; glass playback capsule (play, progress, mute); neighbour strip; bottom bar with share, the favourite / info / Convert-or-Compare capsule, and trash. Paging sideways, swipe down to close, pinch and double-tap zoom, landscape, HDR. "…" menu: speed, loop, frame step, Picture in Picture. Double-tap a side skips 10 s, press and hold plays at 2x, long videos resume, the neighbours are loaded ahead. `allowsExternalPlayback = false`. Originals in Photos play with `deliveryMode = .highQualityFormat` and network access off. Use the system glass material for the buttons (check Apple's current documentation for the iOS 26 API before writing it).
+- [ ] **Step 3: Actions.** Favourite calls `VaultWriter.setFavorite` (converted items only; hidden otherwise). Info shows what the detail view shows today plus albums and the backup line. Convert presents `ConvertSheet(assets:)`; Compare presents `CompareView(asset:rendition:master:)` and pauses the viewer's player first. Share presents the system share sheet with the master file (converted items only). Trash (converted items only) asks for confirmation naming the removal date and whether the original is still in Photos, then calls `VaultWriter.trash` and moves to the next video.
+- [ ] **Step 4: Device test.** Open a video from the grid: it plays full screen; a tap shows the layout of the reference screenshot; swiping reaches the neighbours in the grid's order; swipe down closes; zoom, speed, loop, frame step, PiP and resume work; an HDR video looks HDR; a converted video and one still in Photos both play.
+
+### Task 17: Recently Deleted
+
+**Files:**
+- core: `Packages/GalleryCore/Sources/GalleryCore/{TrashPolicy}.swift` (create), `DeletionEligibility.swift` (modify); Test: `TrashPolicyTests.swift`, additions to `DeletionEligibilityTests.swift`
+- vault: `ios/Sources/App/Vault/VaultWriter.swift` (modify), `ios/Sources/App/Trash/RecentlyDeletedView.swift` (create)
+
+- [ ] **Step 1: Core tests.** `removalDate` is 30 days after `trashedAt`; `isExpired` is false one second before it and true at it; a trashed sidecar is blocked with "in Recently Deleted". **Run** → FAIL; **implement**; **run** → pass.
+- [ ] **Step 2: VaultWriter.** The seven methods in the interfaces, all under the writer's existing lock. `purge` refuses (throws) for an item that is not trashed. `remove(itemID:)` keeps its only-copy guard unchanged. `purgeExpired` is the only caller of `purge` besides the Recently Deleted screen.
+- [ ] **Step 3: RecentlyDeletedView.** Trashed items with thumbnail, size, the day they will be removed, and whether the original is still in Photos. Restore; "Delete now" and "Empty" each behind a confirmation that says the video cannot be recovered when the vault holds its only copy. The Storage tab links to it and counts trashed bytes separately.
+- [ ] **Step 4: Launch.** `purgeExpired(now:)` runs once at launch, after the job runner's recovery.
+- [ ] **Step 5: Device test.** Trash a converted video from the viewer: it leaves the grid and its album, and appears in Recently Deleted with a date 30 days ahead. Restore brings it back. "Delete now" removes its file from the Vault folder in Files. With the phone's date set 31 days ahead, relaunching removes a trashed video.
