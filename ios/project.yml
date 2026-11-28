@@ -66,6 +66,12 @@ targets:
         # The helper is reached by IP literal with a self-signed certificate that the app pins.
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
+        # A conversion batch carries on behind the lock screen as a continued-processing task;
+        # JobRunner submits each batch under its own id below this prefix.
+        BGTaskSchedulerPermittedIdentifiers:
+          - com.kaichuan.losslessgallery.batch.*
+        UIBackgroundModes:
+          - processing
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

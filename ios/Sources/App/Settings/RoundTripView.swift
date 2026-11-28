@@ -3,13 +3,20 @@ import Photos
 import SwiftUI
 import GalleryCore
 
-/// Device test of the whole PC link: send the smallest convertible video, wait for the encode,
-/// download the result into Staging and play it. Nothing goes into the vault or back to Photos.
+/// Device test of the whole PC link: send the smallest convertible video, wait for the encode and
+/// download the result into Staging. Without a verify preset the result is only played: nothing
+/// goes into the vault or back to Photos. With one, the result is checked against the original
+/// and committed to the vault if it passes.
 struct RoundTripView: View {
     @EnvironmentObject private var environment: AppEnvironment
     @Environment(\.scenePhase) private var scenePhase
     @StateObject private var model = RoundTripModel()
     @State private var playing = false
+    private let verifyPreset: String?
+
+    init(verifyingWith preset: String? = nil) {
+        verifyPreset = preset
+    }
 
     var body: some View {
         List {
@@ -24,12 +31,14 @@ struct RoundTripView: View {
                         Button("Delete job on PC", role: .destructive) { model.cancel() }
                     }
                 } else {
-                    Button("Start") { model.start(pairing: environment.pairing, photos: environment.photos.videos,
-                                                  staging: environment.staging) }
+                    Button("Start") {
+                        model.start(pairing: environment.pairing, photos: environment.photos.videos,
+                                    staging: environment.staging, preset: verifyPreset ?? "balanced",
+                                    finisher: verifyPreset == nil ? nil : environment.finisher)
+                    }
                 }
             } footer: {
-                Text("Leaving for another screen pauses the round trip. Going back to Developer cancels it "
-                     + "and deletes the job on the PC.")
+                Text(footer)
             }
 
             Section("Progress") {
@@ -52,6 +61,14 @@ struct RoundTripView: View {
                 }
             }
 
+            if !model.verdict.isEmpty {
+                Section("Verification") {
+                    ForEach(model.verdict, id: \.label) { row in
+                        LabeledContent(row.label, value: row.value)
+                    }
+                }
+            }
+
             if let problem = model.problem {
                 Section("Problem") {
                     Text(problem)
@@ -66,7 +83,7 @@ struct RoundTripView: View {
                 }
             }
         }
-        .navigationTitle("Round trip")
+        .navigationTitle(title)
         .onAppear { model.resume() }
         .onDisappear { model.pause() }
         .onChange(of: scenePhase) { _, phase in
@@ -77,6 +94,27 @@ struct RoundTripView: View {
                 VideoPlayerView(source: .file(url))
             }
         }
+    }
+
+    /// The helper accepts it only when started with `--allow-debug-presets`.
+    static let badQualityPreset = "debug-bad"
+
+    private var title: String {
+        guard let verifyPreset else { return "Round trip" }
+        return verifyPreset == Self.badQualityPreset ? "Round trip + verify (bad)" : "Round trip + verify"
+    }
+
+    private var footer: String {
+        let leaving = "Leaving for another screen pauses the round trip. Going back to Developer cancels it "
+            + "and deletes the job on the PC."
+        guard let verifyPreset else { return leaving }
+        if verifyPreset == Self.badQualityPreset {
+            return "Sends the smallest video with a deliberately poor preset, which the helper accepts only "
+                + "when started with --allow-debug-presets. The check should reject it and leave the vault "
+                + "as it was. " + leaving
+        }
+        return "The result is checked frame by frame against the original and goes into the vault only "
+            + "if it passes. Either way the job on the PC is then deleted. " + leaving
     }
 
     static func format(_ bytes: Int64) -> String {
@@ -97,6 +135,7 @@ final class RoundTripModel: ObservableObject {
     @Published private(set) var bytesTotal: Int64 = 0
     @Published private(set) var remote: RemoteJobStatus?
     @Published private(set) var report: [ReportRow] = []
+    @Published private(set) var verdict: [ReportRow] = []
     @Published private(set) var problem: String?
     @Published private(set) var resultURL: URL?
     @Published private(set) var isRunning = false
@@ -113,6 +152,11 @@ final class RoundTripModel: ObservableObject {
     private var originalSize: Int64 = 0
     private var job: Job?
     private var uploaded = false
+    private var preset = "balanced"
+    /// Set when the result is to be verified and committed rather than played.
+    private var finisher: ConversionFinisher?
+    /// From the bytes uploaded in this run, so what is verified is what was sent.
+    private var originalSHA256: String?
     private var candidates: [PHAsset] = []
     private var runTask: Task<Void, Never>?
     private var runID = 0
@@ -122,7 +166,8 @@ final class RoundTripModel: ObservableObject {
 
     var hasJob: Bool { job != nil || asset != nil }
 
-    func start(pairing: PairingStore, photos: [PHAsset], staging: URL) {
+    func start(pairing: PairingStore, photos: [PHAsset], staging: URL, preset: String = "balanced",
+               finisher: ConversionFinisher? = nil) {
         guard let client = pairing.client(), let paired = pairing.pairing else {
             problem = "Pair with a PC in Settings first."
             return
@@ -130,7 +175,12 @@ final class RoundTripModel: ObservableObject {
         self.client = client
         pcName = paired.name
         self.staging = staging
+        self.preset = preset
+        self.finisher = finisher
         problem = nil
+        remote = nil
+        report = []
+        verdict = []
         candidates = photos
         wanted = true
         resume()
@@ -166,8 +216,10 @@ final class RoundTripModel: ObservableObject {
         asset = nil
         job = nil
         uploaded = false
+        originalSHA256 = nil
         remote = nil
         report = []
+        verdict = []
         resultURL = nil
         bytesDone = 0
         bytesTotal = 0
@@ -216,7 +268,7 @@ final class RoundTripModel: ObservableObject {
             if job == nil {
                 let now = Date()
                 let created = Job(id: UUID(), photosLocalIdentifier: asset.localIdentifier, role: .original,
-                                  route: .pcAV1, preset: "balanced", bytesTotal: originalSize,
+                                  route: .pcAV1, preset: preset, bytesTotal: originalSize,
                                   createdAt: now, updatedAt: now)
                 job = created
                 leftovers.track(client: client,
@@ -237,6 +289,7 @@ final class RoundTripModel: ObservableObject {
                     }
                 }
                 uploaded = true
+                originalSHA256 = result.sha256
                 bytesDone = result.size
                 bytesTotal = result.size
             }
@@ -259,15 +312,20 @@ final class RoundTripModel: ObservableObject {
                 .int64Value ?? 0
             bytesDone = onDisk
             bytesTotal = status.resultSize ?? 0
+            try Self.checkFreeSpace(at: staging, forResultBytes: max(bytesTotal - onDisk, 0))
             try await client.downloadResult(jobID: job.id, to: url, resumeFrom: onDisk) { done in
                 Task { @MainActor in
                     guard self.job?.id == job.id else { return }
                     self.bytesDone = done
                 }
             }
-            resultURL = url
-            wanted = false
-            step = "Done. The result is in Staging only; nothing was added to the vault."
+            guard let finisher else {
+                resultURL = url
+                wanted = false
+                step = "Done. The result is in Staging only; nothing was added to the vault."
+                return
+            }
+            try await verifyAndCommit(url, asset: asset, status: status, finisher: finisher)
         } catch {
             if Task.isCancelled || error is CancellationError { return }
             step = "Stopped."
@@ -298,6 +356,88 @@ final class RoundTripModel: ObservableObject {
         }
     }
 
+    /// The finisher consumes the download either way; the job on the PC is no longer needed after
+    /// a verdict, so it is deleted. A throw leaves the round trip resumable from the download.
+    private func verifyAndCommit(_ url: URL, asset: PHAsset, status: RemoteJobStatus,
+                                 finisher: ConversionFinisher) async throws {
+        guard let originalSHA256 else {
+            wanted = false
+            step = "Stopped."
+            problem = "The original's checksum from the upload is missing. Cancel and start again."
+            return
+        }
+        step = "Checking the result frame by frame…"
+        bytesTotal = 0
+        let outcome = try await finisher.finish(stagedFile: url, asset: asset, role: .original, codec: "av1",
+                                                encoder: Self.encoderName(status),
+                                                originalSHA256: originalSHA256, originalSize: originalSize,
+                                                helper: status, policy: AppSettings.verificationPolicy)
+        let passed: Bool
+        let record: VerificationRecord?
+        switch outcome {
+        case .committed(let sidecar):
+            passed = true
+            record = sidecar.renditions.first { $0.role == .original }?.verification
+        case .rejected(let rejected):
+            passed = false
+            record = rejected
+        }
+        showVerdict(passed: passed, record: record)
+        wanted = false
+        self.asset = nil
+        job = nil
+        uploaded = false
+        self.originalSHA256 = nil
+        step = passed
+            ? "Passed. The converted video is in the vault as Converted; the original is still in Photos."
+            : "Rejected. Nothing was added to the vault and the original is untouched."
+        discardJobAfterVerdict()
+    }
+
+    private func discardJobAfterVerdict() {
+        let left = leftovers.take()
+        if let folder = left.folder {
+            try? FileManager.default.removeItem(at: folder)
+        }
+        guard let client = left.client, let jobID = left.jobID else { return }
+        let name = pcName
+        let verdictStep = step
+        // Not part of the run, so leaving the screen right now does not stop the delete.
+        Task {
+            do {
+                try await client.deleteJob(jobID)
+                step = verdictStep + " \(name) deleted its job."
+            } catch HelperError.unknownJob {
+                step = verdictStep + " \(name) no longer had the job."
+            } catch {
+                let reason = (error as? HelperError)?.message(pcName: name) ?? error.localizedDescription
+                step = verdictStep + " The job could not be deleted on \(name): \(reason)"
+            }
+        }
+    }
+
+    private func showVerdict(passed: Bool, record: VerificationRecord?) {
+        var rows = [ReportRow(label: "Outcome", value: passed ? "Passed, committed" : "Rejected")]
+        if let record {
+            rows.append(ReportRow(label: "SSIM mean",
+                                  value: String(format: "%.4f (needs %.3f)", record.ssimMean, record.ssimMeanThreshold)))
+            rows.append(ReportRow(label: "SSIM worst",
+                                  value: String(format: "%.4f (needs %.3f)", record.ssimWorst, record.ssimWorstThreshold)))
+            rows.append(ReportRow(label: "Frames decoded", value: "\(record.decodedFrameCount)"))
+            if let reason = record.failureReason {
+                rows.append(ReportRow(label: "Reason", value: reason))
+            }
+        }
+        verdict = rows
+    }
+
+    /// The same form the job queue records, so the sidecar says what made the master.
+    private static func encoderName(_ status: RemoteJobStatus) -> String {
+        guard let encoder = status.encoder, !encoder.isEmpty else { return "PC AV1" }
+        guard let quality = status.quality else { return encoder }
+        return "\(encoder) q=\(quality)"
+    }
+
     private func showReport(_ status: RemoteJobStatus) {
         var rows: [ReportRow] = []
         if let encoder = status.encoder { rows.append(ReportRow(label: "Encoder", value: encoder)) }
@@ -324,6 +464,14 @@ final class RoundTripModel: ObservableObject {
         guard let available = values.volumeAvailableCapacityForImportantUsage else { return }
         if available < size + VaultWriter.freeSpaceReserve {
             throw VaultWriterError.notEnoughSpace(needed: size, available: available)
+        }
+    }
+
+    private static func checkFreeSpace(at folder: URL, forResultBytes remaining: Int64) throws {
+        let values = try folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        guard let available = values.volumeAvailableCapacityForImportantUsage else { return }
+        if !SpaceCheck.canFit(resultBytes: remaining, freeBytes: available, reserve: VaultWriter.freeSpaceReserve) {
+            throw JobRunnerError.notEnoughSpace(needed: remaining + VaultWriter.freeSpaceReserve)
         }
     }
 }

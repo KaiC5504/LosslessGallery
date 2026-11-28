@@ -8,9 +8,6 @@ struct SettingsView: View {
 
     var body: some View {
         List {
-            Section("Vault") {
-                Text(VaultWarning.text)
-            }
             Section("Photos") {
                 PhotosAccessRow(photos: environment.photos)
             }
@@ -19,23 +16,18 @@ struct SettingsView: View {
                     pairingSheet = true
                 }
             }
+            ConversionSettingsSection()
             Section {
                 NavigationLink("Developer") {
                     DeveloperView()
                 }
             }
-            Section {
-                LabeledContent("Build", value: Self.build)
-            }
+            AboutSection()
         }
         .navigationTitle("Settings")
         .sheet(isPresented: $pairingSheet) {
             PairingScanSheet(store: environment.pairing)
         }
-    }
-
-    static var build: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
     }
 }
 

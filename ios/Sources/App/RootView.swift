@@ -16,6 +16,10 @@ struct RootView: View {
                 }
             }
         }
+        // Jobs wait for full Photos access by themselves, so this need not wait for onboarding.
+        .task {
+            environment.start()
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
                 environment.photos.refreshStatus()
@@ -37,14 +41,12 @@ private struct MainTabs: View {
             }
             Tab("Activity", systemImage: "arrow.triangle.2.circlepath") {
                 NavigationStack {
-                    PlaceholderView(text: "No conversions yet.")
-                        .navigationTitle("Activity")
+                    ActivityView()
                 }
             }
             Tab("Storage", systemImage: "internaldrive") {
                 NavigationStack {
-                    PlaceholderView(text: "Nothing converted yet.")
-                        .navigationTitle("Storage")
+                    StorageView()
                 }
             }
             Tab("Settings", systemImage: "gearshape") {
@@ -68,15 +70,5 @@ private struct LibraryTab: View {
             PhotosAccessView(photos: photos)
                 .navigationTitle("Library")
         }
-    }
-}
-
-private struct PlaceholderView: View {
-    let text: String
-
-    var body: some View {
-        Text(text)
-            .foregroundStyle(.secondary)
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }

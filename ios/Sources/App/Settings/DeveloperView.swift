@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 import Photos
 import GalleryCore
@@ -8,6 +9,7 @@ struct DeveloperView: View {
     @EnvironmentObject private var environment: AppEnvironment
     @State private var running: String?
     @State private var result: String?
+    @State private var confirmingDeleteIndex = false
 
     var body: some View {
         List {
@@ -15,8 +17,23 @@ struct DeveloperView: View {
                 NavigationLink("Round-trip smallest video") {
                     RoundTripView()
                 }
+                NavigationLink("Round-trip + verify") {
+                    RoundTripView(verifyingWith: "balanced")
+                }
+                NavigationLink("Round-trip + verify (bad quality)") {
+                    RoundTripView(verifyingWith: RoundTripView.badQualityPreset)
+                }
             }
             Section {
+                Button("Convert smallest video on this phone") {
+                    let videos = environment.photos.videos
+                    let staging = environment.staging
+                    let finisher = environment.finisher
+                    run("Converting on this iPhone…") {
+                        try await DeveloperActions.convertSmallestOnPhone(of: videos, staging: staging,
+                                                                         finisher: finisher)
+                    }
+                }
                 Button("Import smallest video untouched") {
                     let videos = environment.photos.videos
                     let database = environment.database
@@ -46,8 +63,23 @@ struct DeveloperView: View {
                         try await DeveloperActions.removeDebugImports(database: database, vault: vault)
                     }
                 }
+                Button("Delete index", role: .destructive) {
+                    confirmingDeleteIndex = true
+                }
             }
             .disabled(running != nil)
+            .confirmationDialog("Delete the library index?", isPresented: $confirmingDeleteIndex,
+                                titleVisibility: .visible) {
+                Button("Delete index", role: .destructive) {
+                    let database = environment.database
+                    run("Deleting the index…") {
+                        try DeveloperActions.deleteIndex(database: database)
+                    }
+                }
+            } message: {
+                Text("Every item leaves the library until Storage → Rebuild index reads the sidecars again. "
+                     + "No file in the vault is touched, and the job queue stays.")
+            }
 
             if let running {
                 Section {
@@ -101,6 +133,86 @@ private enum DeveloperActions {
             lines.append(skipped)
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// The phone route without the queue: hash, convert, verify and commit the smallest video.
+    static func convertSmallestOnPhone(of videos: [PHAsset], staging: URL,
+                                       finisher: ConversionFinisher) async throws -> String {
+        let pick = try await SmallestConvertible.find(in: videos)
+        guard let asset = pick.asset else {
+            return "Nothing converted: no convertible video on this iPhone. \(pick.notOnDevice) only in iCloud, "
+                + "\(pick.special) staying in Photos, \(pick.unreadable) unreadable."
+        }
+        guard let resource = OriginalReader.resource(for: asset, role: .original) else {
+            throw OriginalReadError.noResource
+        }
+        let fileManager = FileManager.default
+        // Under jobs/, so a folder left by a crash is swept up with the queue's own at next launch.
+        let folder = staging.appendingPathComponent("jobs/\(UUID().uuidString)", isDirectory: true)
+        try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: folder) }
+
+        let values = try folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        if let free = values.volumeAvailableCapacityForImportantUsage,
+           !SpaceCheck.canFit(resultBytes: pick.size, freeBytes: free, reserve: VaultWriter.freeSpaceReserve) {
+            throw JobRunnerError.notEnoughSpace(needed: pick.size + VaultWriter.freeSpaceReserve)
+        }
+
+        var hasher = SHA256Stream()
+        var originalSize: Int64 = 0
+        for try await piece in OriginalReader.chunks(of: resource) {
+            try Task.checkCancellation()
+            hasher.update(piece)
+            originalSize += Int64(piece.count)
+        }
+        guard originalSize == pick.size else {
+            throw JobRunnerError.sizeChanged(expected: pick.size, read: originalSize)
+        }
+        let originalSHA256 = hasher.finalizeHex()
+
+        let original = try await OriginalReader.avAsset(for: asset, role: .original)
+        let originalDolbyVision = await HEVCConverter.carriesDolbyVision(original)
+        let staged = folder.appendingPathComponent("result.mov")
+        let started = Date()
+        let made = try await HEVCConverter().convert(asset: original, to: staged) { _ in }
+        let seconds = Int(Date().timeIntervalSince(started).rounded())
+        let resultSize = (try? fileManager.attributesOfItem(atPath: staged.path)[.size] as? NSNumber)?
+            .int64Value ?? 0
+        // finish consumes the staged file, so its Dolby Vision is read first.
+        let resultDolbyVision = await HEVCConverter.carriesDolbyVision(AVURLAsset(url: staged))
+
+        let outcome = try await finisher.finish(stagedFile: staged, asset: asset, role: .original, codec: "hevc",
+                                                encoder: HEVCConverter.encoderName,
+                                                originalSHA256: originalSHA256, originalSize: originalSize,
+                                                helper: nil, policy: AppSettings.verificationPolicy)
+        var lines = [
+            "\(resource.originalFilename): \(format(originalSize)) → \(format(resultSize)) in \(seconds) s",
+            "\(made.encoder), \(made.frames) frames written",
+            "Dolby Vision: original \(originalDolbyVision ? "yes" : "no"), result \(resultDolbyVision ? "yes" : "no")",
+        ]
+        switch outcome {
+        case .committed(let sidecar):
+            lines.append("Passed. In the vault as Converted (hevc); the original is still in Photos.")
+            if let record = sidecar.renditions.first(where: { $0.role == .original })?.verification {
+                lines.append(ssimLine(record))
+            }
+        case .rejected(let record):
+            lines.append("Rejected: \(record.failureReason ?? "no reason given"). Nothing was added to the vault.")
+            lines.append(ssimLine(record))
+        }
+        if let skipped = pick.skippedSummary {
+            lines.append(skipped)
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    /// Empties the index, which is what "Rebuild index" has to recover from. The SQLite file
+    /// itself stays: `GalleryDatabase` has no way to close it while the app runs.
+    static func deleteIndex(database: GalleryDatabase) throws -> String {
+        let count = try database.items().count
+        try database.rebuildIndex(from: [])
+        return "Index emptied: \(count) items removed from it. No vault file was touched. "
+            + "Storage → Rebuild index brings them back from the sidecars."
     }
 
     static func rehash(layout: VaultLayout) async throws -> String {
@@ -159,6 +271,15 @@ private enum DeveloperActions {
             lines += kept
         }
         return lines.joined(separator: "\n")
+    }
+
+    private static func ssimLine(_ record: VerificationRecord) -> String {
+        String(format: "SSIM mean %.4f (needs %.3f), worst %.4f (needs %.3f)", record.ssimMean,
+               record.ssimMeanThreshold, record.ssimWorst, record.ssimWorstThreshold)
+    }
+
+    private static func format(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 
     private static func describe(_ sidecar: Sidecar) -> [String] {

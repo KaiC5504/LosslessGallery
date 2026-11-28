@@ -13,21 +13,54 @@ final class AppEnvironment: ObservableObject {
     let library: LibraryModel
     let pairing: PairingStore
     let staging: URL
+    let verifier: Verifier
+    let finisher: ConversionFinisher
+    let jobFeed: JobFeed
+    let jobRunner: JobRunner
+    let vaultHealth: VaultHealth
+
+    private var started = false
 
     init() throws {
         let folders = try AppFolders.prepare()
         let layout = VaultLayout(root: folders.vault)
         let database = try GalleryDatabase(url: folders.database)
         let photos = PhotoLibrary()
+        let vault = VaultWriter(layout: layout, database: database, stagingRoot: folders.staging,
+                                importStaging: folders.importStaging)
+        let pairing = PairingStore()
+        let verifier = Verifier()
+        let finisher = ConversionFinisher(vault: vault, verifier: verifier)
+        let jobFeed = JobFeed()
         self.layout = layout
         self.database = database
         self.photos = photos
-        vault = VaultWriter(layout: layout, database: database, stagingRoot: folders.staging,
-                            importStaging: folders.importStaging)
+        self.vault = vault
         thumbnails = ThumbnailProvider(folder: folders.thumbnails)
         library = LibraryModel(photos: photos, database: database, layout: layout)
-        pairing = PairingStore()
+        self.pairing = pairing
         staging = folders.staging
+        self.verifier = verifier
+        self.finisher = finisher
+        self.jobFeed = jobFeed
+        jobRunner = JobRunner(database: database, finisher: finisher, pairing: pairing, feed: jobFeed,
+                              staging: folders.staging)
+        vaultHealth = VaultHealth(layout: layout, database: database)
+    }
+
+    /// Resumes the job queue and checks the vault. Safe to call from every window that appears;
+    /// only the first call does anything.
+    func start() {
+        guard !started else { return }
+        started = true
+        let runner = jobRunner
+        let health = vaultHealth
+        Task {
+            await runner.launch()
+        }
+        Task {
+            await health.scan()
+        }
     }
 }
 
