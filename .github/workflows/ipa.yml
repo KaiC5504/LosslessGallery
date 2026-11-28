@@ -36,7 +36,7 @@ concurrency:
 permissions:
   contents: read
 
-# This job holds the signing key: never restore a cache another workflow wrote.
+# The build job holds the signing key: never restore a cache another workflow wrote.
 cache-mode: none
 
 env:
@@ -48,12 +48,14 @@ env:
   SCHEME: LosslessGallery
 
 jobs:
-  build:
-    name: Checks and signed build
+  # A job of its own, on its own runner, with no environment and no secrets: swift test runs
+  # third-party package code, which could otherwise add to PATH or the environment of the
+  # job that holds the signing key.
+  checks:
+    name: Checks
     if: github.ref == 'refs/heads/main'
     runs-on: macos-26
-    timeout-minutes: 60
-    environment: signing
+    timeout-minutes: 30
     steps:
       - name: Build only the checked commit
         env:
@@ -73,8 +75,14 @@ jobs:
         with:
           python-version: "3.13"
 
-      # No secrets here, and it runs before anything touches the signing key: swift test
-      # builds and runs package code and its dependencies.
+      - name: Select Xcode
+        run: |
+          # The same newest Xcode as the build job, so the package tests run on the
+          # toolchain that ships.
+          NEWEST=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$NEWEST"
+          xcodebuild -version
+
       - name: Checks
         run: |
           python scripts/check_no_network.py
@@ -84,8 +92,32 @@ jobs:
             fi
           done
 
+  build:
+    name: Signed build
+    needs: checks
+    if: ${{ !inputs.checks_only && github.ref == 'refs/heads/main' }}
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: signing
+    steps:
+      - name: Build only the checked commit
+        env:
+          WANT: ${{ inputs.sha }}
+        run: |
+          if [ "$WANT" != "$GITHUB_SHA" ]; then
+            echo "main is at $GITHUB_SHA, not $WANT. Start again on the new head."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
       - name: Toolchain
-        if: ${{ !inputs.checks_only }}
         run: |
           # Newest Xcode on the image; the app targets iOS 26. Pin a version (and check
           # `xcodebuild -version`'s build number) once the app is stable.
@@ -101,7 +133,6 @@ jobs:
           python -m pip install --quiet --require-hashes -r scripts/ipa-requirements.txt
 
       - name: Generate the Xcode project
-        if: ${{ !inputs.checks_only }}
         env:
           HOMEBREW_NO_AUTO_UPDATE: "1"
         run: |
@@ -109,7 +140,6 @@ jobs:
           cd ios && xcodegen generate
 
       - name: Create signing files
-        if: ${{ !inputs.checks_only }}
         env:
           APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
           APP_STORE_CONNECT_KEY_IDENTIFIER: ${{ secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
@@ -120,10 +150,17 @@ jobs:
           SIGNING_NAME: ${{ secrets.SIGNING_NAME }}
           CREATE: ${{ inputs.create_signing }}
         run: |
-          set -e
+          set -eo pipefail
           umask 077
           key="$RUNNER_TEMP/cert_key.pem"
           trap 'rm -f "$key"' EXIT
+          # An ad hoc profile carries the UDIDs of the registered devices, and cli-tools may
+          # print them. The log is public, so they are replaced on the way out: 8-16 hex
+          # digits (current devices) and 40 hex digits (older ones). No \b, which BSD sed
+          # on the runner does not have.
+          redact() {
+            sed -E -e 's/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}/<udid>/g' -e 's/[0-9A-Fa-f]{40}/<udid>/g'
+          }
           # Not cli-tools' empty default: with it, anything that copies the keychain
           # file can decrypt the signing key offline.
           KEYCHAIN_PASSWORD=$(openssl rand -hex 16)
@@ -145,7 +182,7 @@ jobs:
           app-store-connect fetch-signing-files "$BUNDLE_ID" \
             --type IOS_APP_ADHOC $create \
             --certificate-key "@file:$key" \
-            --p12-password "$p12_password"
+            --p12-password "$p12_password" 2>&1 | redact
           rm -f "$key"
           keychain add-certificates --certificate-password "$p12_password"
           rm -f "$HOME/Library/Developer/Xcode/UserData/Certificates/"*.p12 \
@@ -155,14 +192,15 @@ jobs:
             "$(security default-keychain | sed -e 's/^ *"//' -e 's/"$//')" > /dev/null
 
       - name: Apply signing settings
-        if: ${{ !inputs.checks_only }}
         run: |
+          set -o pipefail
+          # The verbose log can list the profile's device UDIDs; see "Create signing files".
           xcode-project use-profiles \
             --project "$PROJECT" \
-            --code-signing-setup-verbose-logging
+            --code-signing-setup-verbose-logging 2>&1 \
+            | sed -E -e 's/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}/<udid>/g' -e 's/[0-9A-Fa-f]{40}/<udid>/g'
 
       - name: Build IPA
-        if: ${{ !inputs.checks_only }}
         run: |
           # The timestamp always rises, so a newer build installs over an older one.
           BUILD_NUMBER=$(date -u +%y%m%d%H%M)
@@ -182,7 +220,6 @@ jobs:
           echo "### $BUILD_NUMBER from ${GITHUB_SHA:0:8}" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Encrypt the IPA
-        if: ${{ !inputs.checks_only }}
         env:
           IPA_PASSPHRASE: ${{ secrets.IPA_PASSPHRASE }}
         run: |
@@ -190,7 +227,6 @@ jobs:
             -in "$IPA" -out "$RUNNER_TEMP/LosslessGallery.ipa.enc" -pass env:IPA_PASSPHRASE
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !inputs.checks_only }}
         with:
           name: ipa-encrypted
           path: ${{ runner.temp }}/LosslessGallery.ipa.enc
