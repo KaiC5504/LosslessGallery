@@ -22,8 +22,17 @@ Requires an iPhone with iOS 26 or later. There is no iPad version.
 
 - Shows all your videos in one grid: the ones in the vault and the ones still in Photos, each
   marked with where it lives. Photos stays read-only.
+- Shows your albums from Photos. A converted video stays in its albums after its original is
+  deleted from Photos. Each tile shows the video's size, and the grid can be sorted largest
+  first.
+- Opens a video full screen, much like Photos: swipe between videos, swipe down to close, pinch
+  or double-tap to zoom, turn the phone for landscape, and use Picture in Picture, playback
+  speed, loop and frame step. A long video starts again where you left it.
 - Converts the videos you choose through one queue. A job survives the app being closed and a
   dropped connection.
+- Can keep a copy of each original on the PC that converts it (see
+  [Keep the originals on the PC](#keep-the-originals-on-the-pc)). The app shows which videos
+  have one and warns before you delete an original from Photos that has none.
 - Checks every result on the phone before it counts. The video must play from the first frame
   to the last. Its frame count and timing must match the original. Its audio must be
   byte-for-byte the same. Sampled frames must score above a similarity threshold (SSIM). The
@@ -32,8 +41,11 @@ Requires an iPhone with iOS 26 or later. There is no iPad version.
 - Offers to delete originals from Photos only after a result has passed, in batches, through
   the iOS confirmation dialog. It then reminds you to empty Recently Deleted, because that is
   what frees the space.
-- Shows a storage screen: original size, current size, space saved, and what is waiting in
-  Recently Deleted.
+- Has its own Recently Deleted. A video you delete in the app waits there for 30 days and can be
+  restored. After that it is removed for good the next time the app opens. Removing it sooner,
+  by hand, is always confirmed, and the confirmation says when the vault holds the only copy.
+- Shows a storage screen: original size, current size, space saved, what is waiting in Photos'
+  Recently Deleted, and what is in the app's own Recently Deleted.
 - Leaves special videos alone. Cinematic, spatial, slow-motion, ProRes and anything the app
   does not recognise stay in Photos, untouched.
 
@@ -54,7 +66,12 @@ These three things can cost you your videos. Read them before you delete anythin
    phone before you do this (see below).
 3. **There is no backup except a copy of the Vault folder.** Nothing uploads your videos
    anywhere. If the phone is lost, broken or wiped, the converted videos are gone unless you
-   copied the folder.
+   copied the folder. The helper's backup folder on the PC (see
+   [Keep the originals on the PC](#keep-the-originals-on-the-pc)) does not change this. It holds
+   only the originals of videos that were converted on that PC while a backup folder was set.
+   It does not hold videos converted on the iPhone, videos stored untouched, the converted
+   files, or anything converted before the folder was set. It is not a backup of the app's
+   library.
 
 Two more things to know:
 
@@ -145,8 +162,10 @@ working.
 - It checks that the result has the same number of frames as the original, then scores it with
   VMAF. If the score misses the preset's target, it lowers the quality number by 3 and tries
   again, up to 3 attempts in all.
-- It deletes the received original as soon as the converted file exists. The converted file
-  stays in the work folder until the phone has fetched it and tells the helper to delete the job.
+- It deletes the received original from its work folder as soon as the converted file exists.
+  The converted file stays in the work folder until the phone has fetched it and tells the
+  helper to delete the job. With a backup folder set, the original is kept there instead (see
+  below).
 
 | Preset | VMAF mean at least | VMAF worst 1% at least |
 | --- | --- | --- |
@@ -163,12 +182,57 @@ usable. Add `--full-speed` to `serve` or `encode` to use every core at normal pr
 
 Other options of `serve`: `--work-dir` (where videos are received and converted), `--port`,
 `--host` (the PC's address to put in the QR code), `--bind` (listen on this address only),
-`--encoder` (force one of `libsvtav1`, `av1_nvenc`, `av1_qsv`, `av1_amf`) and `--config-dir`.
+`--encoder` (force one of `libsvtav1`, `av1_nvenc`, `av1_qsv`, `av1_amf`), `--config-dir`, and
+`--backup-dir` and `--no-backup` (see [Keep the originals on the PC](#keep-the-originals-on-the-pc)).
 The certificate, the paired devices and the default work folder live in the config folder:
 `%LOCALAPPDATA%\LosslessGallery\helper` on Windows,
 `~/Library/Application Support/LosslessGallery/helper` on macOS, and
 `~/.config/lossless-gallery/helper` on Linux. `lgallery-helper probe FILE` prints what ffprobe
 finds in a video.
+
+### Keep the originals on the PC
+
+The helper can keep a copy of every video the phone sends it for conversion. Choose a folder
+once, ideally on a separate drive:
+
+```
+lgallery-helper serve --backup-dir PATH
+```
+
+The folder is created if it does not exist. It is saved in `config.json` in the config folder,
+and later starts of `serve` use it without the option. `lgallery-helper serve --no-backup`
+stops keeping copies and leaves the folder and everything in it as it is. The two options cannot be used together. The backup
+folder must not be the work folder, inside it, or around it. If a saved folder is missing when
+the helper starts, for example because its drive is not connected, `serve` stops with a
+message instead of starting without it.
+
+With a folder set:
+
+- Each video is stored as `PATH/<year>/<year-month>/<file name>`, by capture date in the PC's
+  time zone, or under `PATH/undated` when it has none. For an edited video the phone sends the
+  original and the edited version, and both are kept.
+- Beside each one is a `.json` note with its SHA-256 checksum, size, original file name,
+  capture date, albums, the time it was stored and the helper version.
+- The copy is checked against the checksum of what the phone sent before anything is encoded.
+  If it cannot be stored (the drive is full or missing, or the copy does not match), the job
+  fails and nothing is converted. When the backup drive has less free space than the video plus
+  1 GiB, the helper refuses the job at the start.
+- A file with the same name and the same contents is reused. One with the same name and other
+  contents is stored under a new name with part of the job id added.
+- Apart from its own unfinished temporary files, the helper never deletes or changes anything
+  in the folder, including when the phone deletes a job.
+- The app records the backup only when the PC's checksum equals the phone's own. A video's Info
+  then says "Original backed up on" and the PC's name, and the Delete originals screen warns
+  when a selected video has no backup.
+
+Two commands look at the folder:
+
+- `lgallery-helper backup show` prints the folder and its free space, or says that none is set.
+- `lgallery-helper backup verify` reads every stored video again and compares it with the
+  checksum in its note. It lists each file that has changed and each note whose video is
+  missing, and exits with status 1 if there are any. It changes nothing.
+
+Both take `--config-dir` like the other commands.
 
 ## Copy the vault off the phone
 

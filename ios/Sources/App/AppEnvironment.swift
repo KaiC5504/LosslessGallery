@@ -1,15 +1,19 @@
 import Combine
 import Foundation
+import os
 import GalleryCore
 import GalleryStore
 
 @MainActor
 final class AppEnvironment: ObservableObject {
+    private static let log = Logger(subsystem: "com.kaichuan.losslessgallery", category: "vault")
+
     let layout: VaultLayout
     let database: GalleryDatabase
     let photos: PhotoLibrary
     let vault: VaultWriter
     let thumbnails: ThumbnailProvider
+    let assetSizes: AssetSizes
     let library: LibraryModel
     let pairing: PairingStore
     let staging: URL
@@ -18,6 +22,9 @@ final class AppEnvironment: ObservableObject {
     let jobFeed: JobFeed
     let jobRunner: JobRunner
     let vaultHealth: VaultHealth
+
+    /// Why the launch purge of Recently Deleted did not finish, shown on the Storage tab.
+    @Published private(set) var purgeProblem: String?
 
     private var started = false
 
@@ -32,34 +39,56 @@ final class AppEnvironment: ObservableObject {
         let verifier = Verifier()
         let finisher = ConversionFinisher(vault: vault, verifier: verifier)
         let jobFeed = JobFeed()
+        let assetSizes = AssetSizes()
         self.layout = layout
         self.database = database
         self.photos = photos
         self.vault = vault
         thumbnails = ThumbnailProvider(folder: folders.thumbnails)
-        library = LibraryModel(photos: photos, database: database, layout: layout)
+        self.assetSizes = assetSizes
+        library = LibraryModel(photos: photos, database: database, layout: layout, sizes: assetSizes)
         self.pairing = pairing
         staging = folders.staging
         self.verifier = verifier
         self.finisher = finisher
         self.jobFeed = jobFeed
         jobRunner = JobRunner(database: database, finisher: finisher, pairing: pairing, feed: jobFeed,
-                              staging: folders.staging)
+                              staging: folders.staging, vault: vault, photos: photos)
         vaultHealth = VaultHealth(layout: layout, database: database)
     }
 
-    /// Resumes the job queue and checks the vault. Safe to call from every window that appears;
-    /// only the first call does anything.
+    /// Resumes the job queue, removes what has been in Recently Deleted for 30 days and checks the
+    /// vault. Safe to call from every window that appears; only the first call does anything.
     func start() {
         guard !started else { return }
         started = true
         let runner = jobRunner
         let health = vaultHealth
+        let vault = self.vault
+        let database = self.database
+        let thumbnails = self.thumbnails
         Task {
             await runner.launch()
-        }
-        Task {
+            // The writer waits for its lock behind any commit the queue has just resumed.
+            let purge = await Task.detached(priority: .utility) {
+                Result { try vault.purgeExpired(now: Date()) }
+            }.value
+            switch purge {
+            case .success(let removed):
+                if removed > 0 {
+                    Self.log.info("Removed \(removed) expired videos from Recently Deleted")
+                }
+            case .failure(let error):
+                Self.log.error("Recently Deleted was not emptied: \(error.localizedDescription, privacy: .public)")
+                purgeProblem = error.localizedDescription
+            }
+            // After the purge, so the scan cannot catch one half done and report its files missing.
             await health.scan()
+            await Task.detached(priority: .utility) {
+                // Trashed items are in the index too, so Recently Deleted keeps its pictures.
+                guard let records = try? database.items() else { return }
+                thumbnails.removeCachedThumbnails(keeping: Set(records.map(\.sidecar.itemID)))
+            }.value
         }
     }
 }

@@ -36,6 +36,7 @@ private struct StorageDashboard: View {
                 }
             }
             summarySection
+            recentlyDeletedSection
             Section("This iPhone") {
                 LabeledContent("Free space", value: disk.map { Self.bytes($0.freeBytes) } ?? "…")
                 LabeledContent("Vault folder on disk", value: disk.map { Self.bytes($0.vaultBytes) } ?? "…")
@@ -115,7 +116,8 @@ private struct StorageDashboard: View {
     private var summarySection: some View {
         Section {
             if let sidecars {
-                let summary = StorageSummary.compute(sidecars: sidecars,
+                // Trashed videos are counted under Recently Deleted instead.
+                let summary = StorageSummary.compute(sidecars: sidecars.filter { $0.trashedAt == nil },
                                                      pendingReclaimBytes: Int64(max(0, pendingReclaimBytes)))
                 if summary.convertedCount == 0 {
                     Text("Nothing converted yet.")
@@ -126,7 +128,7 @@ private struct StorageDashboard: View {
                     LabeledContent("Current size", value: Self.bytes(summary.currentBytes))
                     LabeledContent("Saved", value: Self.saved(summary))
                 }
-                LabeledContent("Waiting in Recently Deleted",
+                LabeledContent("Waiting in Photos' Recently Deleted",
                                value: summary.pendingReclaimBytes > 0 ? Self.bytes(summary.pendingReclaimBytes) : "None")
             } else if !indexFailed {
                 ProgressView()
@@ -139,8 +141,45 @@ private struct StorageDashboard: View {
             Text("Space")
         } footer: {
             Text("Space is freed on this iPhone only once an original has been deleted from Photos and "
-                 + "Recently Deleted is emptied.")
+                 + "Photos' Recently Deleted is emptied.")
         }
+    }
+
+    private var recentlyDeletedSection: some View {
+        Section {
+            NavigationLink {
+                RecentlyDeletedView()
+            } label: {
+                LabeledContent {
+                    Text(trashedText)
+                } label: {
+                    Label("Recently Deleted", systemImage: "trash")
+                }
+            }
+            if let problem = environment.purgeProblem {
+                Label(problem, systemImage: "exclamationmark.triangle.fill")
+                    .font(.footnote)
+                    .foregroundStyle(.orange)
+            }
+        } footer: {
+            Text("Videos you delete in Lossless Gallery wait in Recently Deleted for \(TrashPolicy.keepDays) days "
+                 + "and still take up space in the vault. After that they are removed for good the next time the "
+                 + "app opens.")
+        }
+    }
+
+    private var trashedText: String {
+        guard let sidecars else { return "…" }
+        var count = 0
+        var bytes: Int64 = 0
+        for sidecar in sidecars where sidecar.trashedAt != nil {
+            count += 1
+            for rendition in sidecar.renditions {
+                bytes += rendition.masterSize
+            }
+        }
+        guard count > 0 else { return "None" }
+        return "\(Self.count(count, "video", "videos")), \(Self.bytes(bytes))"
     }
 
     private var healthSection: some View {

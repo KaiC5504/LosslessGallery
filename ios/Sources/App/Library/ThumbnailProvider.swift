@@ -82,6 +82,22 @@ final class ThumbnailProvider: ObservableObject, @unchecked Sendable {
         generation += 1
     }
 
+    /// Deletes the cached frames of items that are no longer in the vault; purging an item does
+    /// not touch the cache. Files not named after an item are left alone. Reads the disk, so not
+    /// for the main actor.
+    func removeCachedThumbnails(keeping itemIDs: Set<UUID>) {
+        let fileManager = FileManager.default
+        guard let files = try? fileManager.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for file in files where file.pathExtension == "jpg" {
+            guard let itemID = UUID(uuidString: file.deletingPathExtension().lastPathComponent),
+                  !itemIDs.contains(itemID) else { continue }
+            // A frame that stays only costs disk space until the next launch.
+            try? fileManager.removeItem(at: file)
+        }
+    }
+
     private static func cachedImage(at file: URL, master: URL) -> UIImage? {
         let fileManager = FileManager.default
         guard let cachedAt = (try? fileManager.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date else {

@@ -1,8 +1,10 @@
 import SwiftUI
+import UIKit
 import os
 
 @main
 struct LosslessGalleryApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
     private let environment: AppEnvironment?
     private let startupError: String?
 
@@ -26,6 +28,15 @@ struct LosslessGalleryApp: App {
                 StartupErrorView(message: startupError ?? "Unknown error")
             }
         }
+    }
+}
+
+/// The Info.plist lists landscape so that the viewer can turn; every other screen stays portrait.
+@MainActor
+final class AppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        ViewerOrientation.mask
     }
 }
 

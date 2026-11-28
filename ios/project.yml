@@ -70,11 +70,16 @@ targets:
         # JobRunner submits each batch under its own id below this prefix.
         BGTaskSchedulerPermittedIdentifiers:
           - com.kaichuan.losslessgallery.batch.*
+        # `audio` is what lets the viewer's Picture in Picture start.
         UIBackgroundModes:
           - processing
+          - audio
         UILaunchScreen: {}
+        # Landscape is for the viewer only: the app delegate keeps every other screen portrait.
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
         # Upload validation demands all four for iPad regardless of device family.
         UISupportedInterfaceOrientations~ipad:
           - UIInterfaceOrientationPortrait
