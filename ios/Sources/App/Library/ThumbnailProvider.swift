@@ -49,12 +49,12 @@ final class ThumbnailProvider: ObservableObject, @unchecked Sendable {
     /// The cached file if it is readable and newer than the master, otherwise a fresh frame.
     /// Nil only when the master itself cannot be read.
     func vaultThumbnail(itemID: UUID, master: URL, rendition: Rendition) async -> UIImage? {
-        let key = "\(itemID.uuidString)/\(rendition.masterFilename)" as NSString
+        let key = NSString(string: "\(itemID.uuidString)/\(rendition.masterFilename)")
         if let cached = memory.object(forKey: key) {
             return cached
         }
-        let file = folder.appendingPathComponent(itemID.uuidString).appendingPathExtension("jpg")
         let folder = self.folder
+        let file = folder.appendingPathComponent(itemID.uuidString).appendingPathExtension("jpg")
         let work = Task.detached(priority: .utility) { () async -> UIImage? in
             if let image = ThumbnailProvider.cachedImage(at: file, master: master) {
                 return image
