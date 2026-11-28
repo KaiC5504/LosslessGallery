@@ -50,6 +50,9 @@ ROOT = Path(__file__).resolve().parents[1]
 WORK_DIR = ROOT / "build" / "ipa"
 ARTIFACT = "ipa-encrypted"
 PASSPHRASE_FILE = Path.home() / ".lossless-gallery" / "ipa-passphrase"
+# Pinned so a hijacked or broken release cannot arrive unseen; it runs with the iPhone attached.
+PYMOBILEDEVICE3 = "pymobiledevice3==11.66.1"
+SECRET_VARIABLES = ("LG_IPA_PASSPHRASE", "IPA_PASSPHRASE")
 
 if sys.stdout.encoding and sys.stdout.encoding.lower() != "utf-8":
     sys.stdout.reconfigure(encoding="utf-8")
@@ -249,9 +252,17 @@ def openssl() -> str:
     raise SystemExit("openssl not found (Git for Windows includes one)")
 
 
+def environment_without_secrets() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k.upper() not in SECRET_VARIABLES}
+
+
+def install_command(uvx: str, ipa: Path) -> list[str]:
+    return [uvx, "--from", PYMOBILEDEVICE3, "pymobiledevice3", "apps", "install", str(ipa)]
+
+
 def decrypt(encrypted: Path, plain: Path, secret: str) -> None:
     # The passphrase travels in the environment, never on a command line or in output.
-    env = {**os.environ, "IPA_PASSPHRASE": secret}
+    env = {**environment_without_secrets(), "IPA_PASSPHRASE": secret}
     result = subprocess.run(
         [openssl(), "enc", "-d", "-aes-256-cbc", "-pbkdf2", "-iter", "200000",
          "-in", str(encrypted), "-out", str(plain), "-pass", "env:IPA_PASSPHRASE"],
@@ -297,7 +308,7 @@ def cmd_install(run_id: str) -> int:
         print("Decrypting...")
         decrypt(encrypted[0], ipa, secret)
         print("Installing on the connected iPhone...")
-        return subprocess.run([uvx, "pymobiledevice3", "apps", "install", str(ipa)]).returncode
+        return subprocess.run(install_command(uvx, ipa), env=environment_without_secrets()).returncode
     finally:
         remove_leftovers()
 
