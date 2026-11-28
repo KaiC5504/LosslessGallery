@@ -1247,14 +1247,96 @@ async def test_deleting_a_job_while_it_is_being_backed_up_leaves_no_partial_and_
 
 
 @pytest.mark.parametrize("extra", [
-    {"capture_date": "yesterday"}, {"capture_date": 1719490000}, {"capture_date": "2026-13-01T00:00:00Z"},
-    {"albums": "Trip"}, {"albums": [1]}, {"albums": ["x" * 5000]},
+    {"capture_date": 1719490000}, {"capture_date": ["2026"]}, {"albums": "Trip"}, {"albums": [1]}, {"albums": {}},
 ])
-async def test_a_bad_capture_date_or_album_list_is_a_400(client, auth, env, extra):
+async def test_a_capture_date_or_album_list_of_the_wrong_json_type_is_a_400(client, auth, env, extra):
     job_id = str(uuid.uuid4())
     body = {"job_id": job_id, "filename": "a.mov", "size": 10, "preset": "balanced", **extra}
     assert (await client.post("/v1/jobs", json=body, headers=auth)).status == 400
     assert env.store.get(job_id) is None
+
+
+@pytest.mark.parametrize("extra", [
+    {"capture_date": "yesterday"}, {"capture_date": "2026-13-01T00:00:00Z"}, {"capture_date": "0001-01-01T00:00:00Z"},
+    {"albums": ["x" * 5000]}, {"albums": [f"a{n}" for n in range(1500)]},
+])
+async def test_unusual_metadata_never_blocks_a_conversion(client, auth, extra):
+    body = {"job_id": str(uuid.uuid4()), "filename": "a.mov", "size": 10, "preset": "balanced", **extra}
+    assert (await client.post("/v1/jobs", json=body, headers=auth)).status == 200
+
+
+async def test_a_corrupt_capture_date_is_backed_up_as_undated_with_trimmed_albums(bclient, bauth, backup_root):
+    _, done = await send_backed(bclient, bauth, b"odd metadata", capture_date="2026-13-45T99:00:00Z",
+                                albums=["y" * 5000, "Trip"])
+    assert (done["state"], done["backup"]["relative_path"]) == ("done", "undated/IMG_0001.MOV")
+    note = json.loads((backup_root / "undated" / "IMG_0001.MOV.json").read_text(encoding="utf-8"))
+    assert note["capture_date"] is None
+    assert note["albums"] == ["y" * backup.MAX_ALBUM_CHARS, "Trip"]
+
+
+async def test_the_backup_drive_is_asked_for_free_space_off_the_event_loop(bclient, bauth, monkeypatch):
+    loop_thread = threading.get_ident()
+    seen = []
+    monkeypatch.setattr(backup, "free_bytes", lambda path: seen.append(threading.get_ident()) or 50 * GB)
+    monkeypatch.setattr(jobs, "free_bytes", lambda path: 50 * GB)
+    assert (await bclient.get("/v1/status", headers=bauth)).status == 200
+    assert (await create_job(bclient, bauth, 10))[1].status == 200
+    assert len(seen) == 2 and loop_thread not in seen
+
+
+async def test_a_repeated_create_while_the_backup_drive_answers_slowly_is_still_a_200(bclient, bauth, monkeypatch):
+    def slow(path):
+        time.sleep(0.2)
+        return 50 * GB
+
+    monkeypatch.setattr(backup, "free_bytes", slow)
+    monkeypatch.setattr(jobs, "free_bytes", lambda path: 50 * GB)
+    job_id = str(uuid.uuid4())
+    body = {"job_id": job_id, "filename": "a.mov", "size": 10, "preset": "balanced"}
+    first, second = await asyncio.gather(
+        bclient.post("/v1/jobs", json=body, headers=bauth), bclient.post("/v1/jobs", json=body, headers=bauth)
+    )
+    assert (first.status, second.status) == (200, 200)
+    assert await first.json() == await second.json() == {"received": 0}
+
+
+async def test_deleting_a_job_while_its_note_is_written_leaves_the_backup_and_never_encodes(
+    bclient, bauth, env, backup_root, monkeypatch
+):
+    real = BackupFolder._write_note
+    writing, release = threading.Event(), threading.Event()
+
+    def slow_note(self, path, note):
+        writing.set()
+        assert release.wait(5)
+        return real(self, path, note)
+
+    monkeypatch.setattr(BackupFolder, "_write_note", slow_note)
+    payload = b"note in progress"
+    job_id = await create_backed(bclient, bauth, payload)
+    await complete(bclient, bauth, job_id, payload)
+    assert await asyncio.to_thread(writing.wait, 5)
+
+    assert (await bclient.delete(f"/v1/jobs/{job_id}", headers=bauth)).status == 200
+    release.set()
+    await wait_until(lambda: not (env.work / job_id).exists() and env.runner.busy is False)
+    assert env.encoder.calls == []
+    assert backup_files(backup_root) == ["2026/2026-06/IMG_0001.MOV", "2026/2026-06/IMG_0001.MOV.json"]
+    assert (backup_root / "2026" / "2026-06" / "IMG_0001.MOV").read_bytes() == payload
+
+
+async def test_deleting_a_job_during_its_encode_leaves_the_backup(bclient, bauth, env, backup_root):
+    env.encoder.spin_until_stopped = True
+    payload = b"encoding now"
+    job_id = await create_backed(bclient, bauth, payload)
+    await complete(bclient, bauth, job_id, payload)
+    await wait_for_state(bclient, bauth, job_id, "encoding")
+
+    assert (await bclient.delete(f"/v1/jobs/{job_id}", headers=bauth)).status == 200
+    assert await asyncio.to_thread(env.encoder.stopped.wait, 5)
+    await wait_until(lambda: not (env.work / job_id).exists() and env.runner.busy is False)
+    assert backup_files(backup_root) == ["2026/2026-06/IMG_0001.MOV", "2026/2026-06/IMG_0001.MOV.json"]
+    assert (backup_root / "2026" / "2026-06" / "IMG_0001.MOV").read_bytes() == payload
 
 
 async def test_a_null_capture_date_and_albums_are_accepted(client, auth):

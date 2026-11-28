@@ -4,6 +4,7 @@ A copy here may be the only one left once the phone deletes the original, so not
 module ever deletes or rewrites a file in the backup folder, except a partial file of its own.
 """
 
+import ctypes
 import errno
 import hashlib
 import json
@@ -24,6 +25,7 @@ from .ffmpeg import HelperError
 
 log = logging.getLogger("lgallery_helper.backup")
 
+VIDEO_EXTENSIONS = (".mov", ".mp4", ".m4v")
 CHUNK = 1024 * 1024
 MAX_STEM_BYTES = 150
 MAX_FILENAME_CHARS = 1024
@@ -46,6 +48,10 @@ NOT_ALLOWED = f"{FAILED_PREFIX}: the helper may not write to the backup folder."
 MISSING = f"{FAILED_PREFIX}: the backup folder is missing. Is its drive connected?"
 MISMATCH = f"{FAILED_PREFIX}: the stored copy does not match the video that was sent."
 NAMES_TAKEN = f"{FAILED_PREFIX}: every name for it in the backup folder is taken."
+NO_SAFE_RENAME = (
+    f"{FAILED_PREFIX}: the backup drive cannot add a file without risking replacing another. "
+    "Use a drive formatted as NTFS, APFS or ext4."
+)
 UNKNOWN = f"{FAILED_PREFIX}."
 
 
@@ -70,6 +76,7 @@ class VerifyReport:
     checked: int = 0
     mismatched: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
+    unnoted: list[str] = field(default_factory=list)
 
 
 def free_bytes(path: Path) -> int:
@@ -105,26 +112,30 @@ def _without_surrogates(text: str) -> str:
 
 
 def parse_capture_date(raw: object) -> str | None:
-    """The phone's capture date in a normal ISO 8601 form; ValueError for anything else."""
+    """The phone's capture date in a normal ISO 8601 form, or None when there is no usable one.
+
+    ValueError only for a value that is not text at all: a corrupt date must not stop a conversion.
+    """
     if raw is None:
         return None
-    if not isinstance(raw, str) or not raw or len(raw) > MAX_DATE_CHARS:
-        raise ValueError("not a date")
-    moment = datetime.fromisoformat(raw)
-    if moment.year not in YEARS:
-        raise ValueError("implausible year")
-    return moment.isoformat()
+    if not isinstance(raw, str):
+        raise ValueError("not text")
+    if len(raw) > MAX_DATE_CHARS:
+        return None
+    try:
+        moment = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return moment.isoformat() if moment.year in YEARS else None
 
 
 def parse_albums(raw: object) -> list[str] | None:
+    """Album titles, trimmed to bounded sizes; ValueError only for the wrong JSON types."""
     if raw is None:
         return None
-    if not isinstance(raw, list) or len(raw) > MAX_ALBUMS:
-        raise ValueError("not a list of albums")
-    for title in raw:
-        if not isinstance(title, str) or len(title) > MAX_ALBUM_CHARS or _without_surrogates(title) != title:
-            raise ValueError("not an album title")
-    return list(raw)
+    if not isinstance(raw, list) or not all(isinstance(title, str) for title in raw):
+        raise ValueError("not a list of album titles")
+    return [_without_surrogates(title)[:MAX_ALBUM_CHARS] for title in raw[:MAX_ALBUMS]]
 
 
 def dated_folder(capture_date: str | None) -> PurePosixPath:
@@ -180,6 +191,70 @@ def _remove_quietly(path: Path) -> None:
         log.warning("could not remove the partial backup file %s", path)
 
 
+ExclusiveRename = Callable[[Path, Path], None]
+
+
+def _native_exclusive_rename() -> ExclusiveRename | None:
+    """The kernel's rename that refuses an existing target, where ctypes can reach one."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        return None
+    if sys.platform.startswith("linux"):
+        call = getattr(libc, "renameat2", None)
+        if call is None:
+            return None
+        call.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        at_fdcwd, rename_noreplace = -100, 1
+
+        def invoke(src: bytes, dst: bytes) -> int:
+            return call(at_fdcwd, src, at_fdcwd, dst, rename_noreplace)
+    elif sys.platform == "darwin":
+        call = getattr(libc, "renamex_np", None)
+        if call is None:
+            return None
+        call.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        rename_excl = 0x4
+
+        def invoke(src: bytes, dst: bytes) -> int:
+            return call(src, dst, rename_excl)
+    else:
+        return None
+    call.restype = ctypes.c_int
+
+    def rename(src: Path, dst: Path) -> None:
+        if invoke(os.fsencode(src), os.fsencode(dst)) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), str(dst))
+
+    return rename
+
+
+_UNSUPPORTED = {errno.EINVAL, errno.ENOSYS, getattr(errno, "ENOTSUP", errno.EINVAL),
+                getattr(errno, "EOPNOTSUPP", errno.EINVAL)}
+
+
+def _posix_rename_no_replace(src: Path, dst: Path, exclusive: ExclusiveRename | None) -> None:
+    try:
+        os.link(src, dst)
+    except FileExistsError:
+        raise
+    except OSError:
+        # exFAT and FAT have no hard links. A plain rename would replace dst on POSIX, so it is never used.
+        if exclusive is None:
+            raise BackupFailed(NO_SAFE_RENAME) from None
+        try:
+            exclusive(src, dst)
+        except FileExistsError:
+            raise
+        except OSError as exc:
+            if exc.errno in _UNSUPPORTED:
+                raise BackupFailed(NO_SAFE_RENAME) from exc
+            raise
+        return
+    os.unlink(src)
+
+
 if sys.platform == "win32":
     def _rename_no_replace(src: Path, dst: Path) -> None:
         os.rename(src, dst)  # Windows refuses when dst exists.
@@ -187,18 +262,10 @@ if sys.platform == "win32":
     def _fsync_dir(folder: Path) -> None:
         pass
 else:
+    _EXCLUSIVE_RENAME = _native_exclusive_rename()
+
     def _rename_no_replace(src: Path, dst: Path) -> None:
-        try:
-            os.link(src, dst)
-        except FileExistsError:
-            raise
-        except OSError:
-            # Some drives (exFAT) have no hard links; fall back to check-then-rename.
-            if os.path.lexists(dst):
-                raise FileExistsError(errno.EEXIST, "exists", str(dst)) from None
-            os.rename(src, dst)
-            return
-        os.unlink(src)
+        _posix_rename_no_replace(src, dst, _EXCLUSIVE_RENAME)
 
     def _fsync_dir(folder: Path) -> None:
         fd = os.open(folder, os.O_RDONLY)
@@ -360,11 +427,36 @@ def check_usable(root: Path) -> None:
     try:
         with _create(probe):
             pass
+        probe.unlink()
     except OSError as exc:
         raise HelperError(f"The helper cannot write to the backup folder {root}: {exc.strerror or exc}") from exc
     finally:
+        # A probe that could not be removed (antivirus holding it, say) is swept at the next start.
         if probe.exists():
             _remove_quietly(probe)
+
+
+def _is_link(path: str) -> bool:
+    # Junctions are not symlinks to os.walk, and one pointing back up would loop forever.
+    return os.path.islink(path) or os.path.isjunction(path)
+
+
+def _walk(root: Path):
+    for current, folders, names in os.walk(root):
+        folders[:] = sorted(f for f in folders if not _is_link(os.path.join(current, f)))
+        yield Path(current), sorted(names)
+
+
+def sweep_partials(root: Path) -> int:
+    """Remove this helper's own partial files left anywhere in the backup folder by a crash."""
+    removed = 0
+    for current, names in _walk(root):
+        for name in names:
+            path = current / name
+            if PARTIAL.fullmatch(name) and not _is_link(str(path)) and path.is_file():
+                _remove_quietly(path)
+                removed += not path.exists()
+    return removed
 
 
 def _read_note(path: Path) -> dict | None:
@@ -385,15 +477,16 @@ def _read_note(path: Path) -> dict | None:
 def verify(root: Path) -> VerifyReport:
     """Re-hash every backed-up file against its note. Reads only."""
     report = VerifyReport()
-    for current, folders, names in os.walk(root):
-        folders.sort()
-        for name in sorted(names):
+    for current, names in _walk(root):
+        for name in names:
+            if os.path.splitext(name)[1].lower() in VIDEO_EXTENSIONS and _read_note(current / f"{name}.json") is None:
+                report.unnoted.append((current / name).relative_to(root).as_posix())
             if not name.endswith(".json"):
                 continue
-            note = _read_note(Path(current) / name)
+            note = _read_note(current / name)
             if note is None:
                 continue
-            video = Path(current) / name[: -len(".json")]
+            video = current / name[: -len(".json")]
             relative = video.relative_to(root).as_posix()
             if not video.is_file():
                 report.missing.append(relative)

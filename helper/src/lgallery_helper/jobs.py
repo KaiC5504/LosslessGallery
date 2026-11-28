@@ -12,13 +12,13 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from .backup import UNKNOWN as BACKUP_ERROR
-from .backup import BackupFailed, BackupFolder
+from .backup import VIDEO_EXTENSIONS, BackupFailed, BackupFolder
 from .encode import DEBUG_PRESET, EncodeReport, UnsupportedInput
 from .ffmpeg import HelperError
 
 log = logging.getLogger("lgallery_helper.jobs")
 
-ALLOWED_EXTENSIONS = (".mov", ".mp4", ".m4v")
+ALLOWED_EXTENSIONS = VIDEO_EXTENSIONS
 PRESETS = ("balanced", "smaller")
 MAX_AGE_SECONDS = 7 * 24 * 3600
 SPACE_RESERVE = 1024**3
@@ -327,7 +327,8 @@ class JobRunner:
         source = job.source_path
         if self.backup is not None:
             source = self._back_up(job, stop_if_asked)
-            if source is None:
+            # The note is written even after a delete, so the delete may have landed meanwhile.
+            if source is None or self._stopping or job.deleted:
                 return
 
         job.state = ENCODING

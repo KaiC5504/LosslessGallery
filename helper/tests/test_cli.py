@@ -423,6 +423,32 @@ def test_backup_verify_lists_a_missing_file(tmp_path, capsys):
     assert "undated/gone.mov" in out and "issing" in out
 
 
+def test_serve_sweeps_partials_left_by_a_crash_once_at_start_up(tmp_path, capsys, lan, fake_serve):
+    folder = tmp_path / "B"
+    (folder / "2026" / "2026-06").mkdir(parents=True)
+    partials = [folder / ".lgallery-partial-" f"{'a' * 32}.tmp", folder / "2026" / "2026-06" / f".lgallery-partial-{'b' * 32}.tmp"]
+    for path in partials:
+        path.write_bytes(b"half")
+    (folder / "2026" / "2026-06" / "IMG.MOV").write_bytes(b"keep")
+
+    assert cli.main(["serve", "--config-dir", str(tmp_path / "cfg"), "--backup-dir", str(folder)]) == 0
+
+    assert not any(p.exists() for p in partials)
+    assert (folder / "2026" / "2026-06" / "IMG.MOV").read_bytes() == b"keep"
+    assert "2 partial" in capsys.readouterr().out
+    assert sorted(p.name for p in folder.iterdir()) == ["2026"]
+
+
+def test_backup_verify_lists_a_video_without_a_note(tmp_path, capsys):
+    root = tmp_path / "B"
+    (root / "2026" / "2026-06").mkdir(parents=True)
+    (root / "2026" / "2026-06" / "IMG_9.MOV").write_bytes(b"crash before the note")
+    cli.config.set_backup_dir(tmp_path, root)
+    assert cli.main(["backup", "verify", "--config-dir", str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert "no note" in out and "2026/2026-06/IMG_9.MOV" in out
+
+
 def test_backup_verify_without_a_folder_is_an_error(tmp_path, capsys):
     assert cli.main(["backup", "verify", "--config-dir", str(tmp_path)]) == 1
     assert "No backup folder" in capsys.readouterr().err

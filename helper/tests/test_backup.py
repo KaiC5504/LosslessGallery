@@ -338,21 +338,188 @@ def test_capture_dates_pick_the_folder(raw, folder):
     assert backup.dated_folder(backup.parse_capture_date(raw)).as_posix() == folder
 
 
-@pytest.mark.parametrize("raw", [5, "", "yesterday", "2024-13-01", "0099-01-01", "2024-07-15T12:00:00Z" + " " * 60,
-                                 ["2024"], True])
-def test_bad_capture_dates_are_refused(raw):
+@pytest.mark.parametrize("raw", [5, ["2024"], True, {"y": 2024}])
+def test_a_capture_date_of_the_wrong_json_type_is_refused(raw):
     with pytest.raises(ValueError):
         backup.parse_capture_date(raw)
 
 
-def test_albums_are_checked():
+@pytest.mark.parametrize("raw", ["", "yesterday", "2024-13-01", "0099-01-01", "3000-01-01T00:00:00Z",
+                                 "2024-07-15T12:00:00Z" + " " * 60])
+def test_a_capture_date_that_cannot_be_used_means_undated(raw):
+    assert backup.parse_capture_date(raw) is None
+
+
+def test_albums_of_the_wrong_json_type_are_refused():
+    for bad in ["Trip", [1], [None], [["Trip"]], {"a": 1}, 3]:
+        with pytest.raises(ValueError):
+            backup.parse_albums(bad)
+
+
+def test_unusual_albums_are_trimmed_not_refused():
     assert backup.parse_albums(None) is None
     assert backup.parse_albums([]) == []
     assert backup.parse_albums(["Trip", "Été 2024"]) == ["Trip", "Été 2024"]
-    for bad in ["Trip", [1], [None], ["x" * (backup.MAX_ALBUM_CHARS + 1)], ["x"] * (backup.MAX_ALBUMS + 1),
-                ["bad\ud800"], {"a": 1}]:
-        with pytest.raises(ValueError):
-            backup.parse_albums(bad)
+    assert backup.parse_albums(["x" * (backup.MAX_ALBUM_CHARS + 50)]) == ["x" * backup.MAX_ALBUM_CHARS]
+    many = [f"a{n}" for n in range(backup.MAX_ALBUMS + 5)]
+    assert backup.parse_albums(many) == many[: backup.MAX_ALBUMS]
+    assert backup.parse_albums(["bad\ud800"]) == ["bad�"]
+
+
+def test_a_same_size_name_with_different_content_is_not_reused(folder, source):
+    target = folder.root / "2024" / "2024-07"
+    target.mkdir(parents=True)
+    twin = target / "IMG_0001.MOV"
+    twin.write_bytes(bytes(reversed(source.read_bytes())))
+    assert twin.stat().st_size == source.stat().st_size
+
+    info = store(folder, source)
+
+    assert info.relative_path == "2024/2024-07/IMG_0001-1234abcd.MOV"
+    assert twin.read_bytes() == bytes(reversed(source.read_bytes()))
+
+
+def test_a_name_that_appears_mid_backup_with_the_same_content_is_reused(folder, source, monkeypatch):
+    real = backup._rename_no_replace
+    target = folder.root / "2024" / "2024-07" / "IMG_0001.MOV"
+
+    def someone_else_got_there_first(src, dst):
+        if dst == target and not target.exists():
+            target.write_bytes(source.read_bytes())
+        return real(src, dst)
+
+    monkeypatch.setattr(backup, "_rename_no_replace", someone_else_got_there_first)
+    info = store(folder, source)
+
+    assert info.relative_path == "2024/2024-07/IMG_0001.MOV"
+    assert files_under(folder.root) == ["2024/2024-07/IMG_0001.MOV", "2024/2024-07/IMG_0001.MOV.json"]
+
+
+def test_a_name_that_appears_mid_backup_with_other_content_moves_on_and_is_untouched(folder, source, monkeypatch):
+    real = backup._rename_no_replace
+    target = folder.root / "2024" / "2024-07" / "IMG_0001.MOV"
+
+    def someone_else_got_there_first(src, dst):
+        if dst == target and not target.exists():
+            target.write_bytes(b"theirs")
+        return real(src, dst)
+
+    monkeypatch.setattr(backup, "_rename_no_replace", someone_else_got_there_first)
+    info = store(folder, source)
+
+    assert info.relative_path == "2024/2024-07/IMG_0001-1234abcd.MOV"
+    assert target.read_bytes() == b"theirs"
+    assert (folder.root / info.relative_path).read_bytes() == source.read_bytes()
+
+
+@pytest.fixture
+def no_links(monkeypatch):
+    def refuse(src, dst):
+        raise OSError(errno.EPERM, "no hard links on this drive")
+
+    monkeypatch.setattr(backup.os, "link", refuse)
+    monkeypatch.setattr(backup.os, "rename", lambda *a: pytest.fail("a replacing rename must never be used"))
+    monkeypatch.setattr(backup.os, "replace", lambda *a: pytest.fail("a replacing rename must never be used"))
+
+
+def test_without_hard_links_the_posix_path_uses_an_exclusive_rename(tmp_path, no_links):
+    src, dst = tmp_path / "a", tmp_path / "b"
+    src.write_bytes(b"new")
+    moved = []
+    backup._posix_rename_no_replace(src, dst, lambda s, d: moved.append((s, d)))
+    assert moved == [(src, dst)]
+
+
+def test_without_hard_links_an_existing_name_is_reported_as_taken(tmp_path, no_links):
+    src, dst = tmp_path / "a", tmp_path / "b"
+    src.write_bytes(b"new")
+    dst.write_bytes(b"old")
+
+    def exclusive(s, d):
+        raise OSError(errno.EEXIST, "File exists", str(d))
+
+    with pytest.raises(FileExistsError):
+        backup._posix_rename_no_replace(src, dst, exclusive)
+    assert dst.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("exclusive", [None, "unsupported"])
+def test_without_hard_links_or_an_exclusive_rename_the_backup_fails_safely(tmp_path, no_links, exclusive):
+    src, dst = tmp_path / "a", tmp_path / "b"
+    src.write_bytes(b"new")
+
+    def unsupported(s, d):
+        raise OSError(errno.EINVAL, "Invalid argument")
+
+    with pytest.raises(BackupFailed, match="replacing"):
+        backup._posix_rename_no_replace(src, dst, unsupported if exclusive else None)
+    assert not dst.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the native exclusive rename is for Linux and macOS")
+def test_the_native_exclusive_rename_refuses_an_existing_name(tmp_path):
+    rename = backup._native_exclusive_rename()
+    assert rename is not None
+    a, b, c = tmp_path / "a", tmp_path / "b", tmp_path / "c"
+    a.write_bytes(b"a")
+    b.write_bytes(b"b")
+    with pytest.raises(FileExistsError):
+        rename(a, b)
+    assert (a.read_bytes(), b.read_bytes()) == (b"a", b"b")
+    rename(a, c)
+    assert c.read_bytes() == b"a" and not a.exists()
+
+
+def _link_folder(link, target):
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def test_verify_does_not_follow_a_junction_or_link_that_loops(folder, source):
+    info = store(folder, source)
+    _link_folder(folder.root / "2024" / "loop", folder.root)
+
+    report = backup.verify(folder.root)
+
+    assert (report.checked, report.mismatched, report.missing, report.unnoted) == (1, [], [], [])
+    assert (folder.root / info.relative_path).exists()
+
+
+def test_verify_reports_a_video_without_a_note(folder, source):
+    info = store(folder, source)
+    (folder.root / (info.relative_path + ".json")).unlink()
+    (folder.root / "undated").mkdir()
+    (folder.root / "undated" / "desktop.ini").write_text("not a video")
+    (folder.root / "undated" / f".lgallery-partial-{uuid.uuid4().hex}.tmp").write_bytes(b"half")
+
+    report = backup.verify(folder.root)
+
+    assert report.unnoted == [info.relative_path]
+    assert (report.checked, report.missing, report.mismatched) == (0, [], [])
+
+
+def test_sweep_removes_only_partials_across_the_folder(folder, tmp_path):
+    root = folder.root
+    nested = root / "2024" / "2024-07"
+    nested.mkdir(parents=True)
+    partials = [root / f".lgallery-partial-{uuid.uuid4().hex}.tmp", nested / f".lgallery-partial-{uuid.uuid4().hex}.tmp"]
+    keep = [nested / "IMG.MOV", nested / ".lgallery-partial-short.tmp", root / "notes.txt"]
+    for path in partials + keep:
+        path.write_bytes(b"x")
+    outside = tmp_path / "elsewhere"
+    outside.mkdir()
+    foreign = outside / f".lgallery-partial-{uuid.uuid4().hex}.tmp"
+    foreign.write_bytes(b"not under the backup folder")
+    _link_folder(root / "linked", outside)
+
+    assert backup.sweep_partials(root) == 2
+
+    assert not any(p.exists() for p in partials)
+    assert all(p.exists() for p in keep)
+    assert foreign.exists()
 
 
 def test_verify_finds_changed_and_missing_files_and_ignores_other_json(folder, source, tmp_path):
@@ -379,7 +546,7 @@ def test_verify_finds_changed_and_missing_files_and_ignores_other_json(folder, s
 def test_verify_of_an_intact_folder_is_clean(folder, source):
     store(folder, source)
     report = backup.verify(folder.root)
-    assert (report.checked, report.mismatched, report.missing) == (1, [], [])
+    assert (report.checked, report.mismatched, report.missing, report.unnoted) == (1, [], [], [])
 
 
 def test_verify_reads_without_changing_anything(folder, source):

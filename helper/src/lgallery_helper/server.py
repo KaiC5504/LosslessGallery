@@ -158,7 +158,8 @@ async def status(request: web.Request) -> web.Response:
         "busy": ctx.runner.busy,
         "free_bytes": ctx.store.free_bytes(),
         "backup_enabled": ctx.runner.backup is not None,
-        "backup_free_bytes": _backup_free_bytes(ctx.runner.backup),
+        # A sleeping network share can take seconds to answer; uploads must not wait on it.
+        "backup_free_bytes": await asyncio.to_thread(_backup_free_bytes, ctx.runner.backup),
     })
 
 
@@ -185,21 +186,29 @@ async def create_job(request: web.Request) -> web.Response:
     except ValueError:
         raise ApiError(400, "The albums must be a list of album names.") from None
 
-    existing = ctx.store.get(job_id)
-    if existing:
+    def existing_reply() -> web.Response | None:
+        existing = ctx.store.get(job_id)
+        if existing is None:
+            return None
         if (existing.size, existing.preset, existing.ext) != (size, preset, ext):
             raise ApiError(409, "This job id was already used for a different video.", received=existing.received)
         return web.json_response({"received": existing.received})
+
+    if reply := existing_reply():
+        return reply
     if ctx.store.free_bytes() < size * 2 + jobs.SPACE_RESERVE:
         raise ApiError(507, "There is not enough free space on this PC to convert this video.")
     folder = ctx.runner.backup
     if folder is not None:
         try:
-            room = folder.free_bytes()
+            room = await asyncio.to_thread(folder.free_bytes)
         except OSError:
             raise ApiError(503, "The backup folder on this PC cannot be reached. Is its drive connected?") from None
         if room < size + jobs.SPACE_RESERVE:
             raise ApiError(507, "There is not enough free space on the backup drive of this PC to keep the original.")
+        # A repeat of this request may have created the job while the drive was being asked.
+        if reply := existing_reply():
+            return reply
     leaf = body["filename"].replace("\\", "/").rsplit("/", 1)[-1][-backup.MAX_FILENAME_CHARS:]
     try:
         job = ctx.store.create(job_id, ext, size, preset, filename=leaf, capture_date=capture_date, albums=albums)

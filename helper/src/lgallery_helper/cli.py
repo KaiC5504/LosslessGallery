@@ -207,6 +207,9 @@ def _backup_folder(args: argparse.Namespace, config_dir: Path, work: Path) -> ba
         return None
     _check_apart(folder, work)
     backup.check_usable(folder)
+    swept = backup.sweep_partials(folder)
+    if swept:
+        print(f"Removed {swept} partial file(s) an interrupted backup left in {folder}.")
     return backup.BackupFolder(folder, server.HELPER_VERSION)
 
 
@@ -233,7 +236,11 @@ def _backup(args: argparse.Namespace) -> int:
         print(f"Changed since it was backed up: {path}")
     for path in report.missing:
         print(f"Missing (its note is there, the video is not): {path}")
-    if report.mismatched or report.missing:
+    if report.unnoted:
+        print("Videos with no note beside them (an interrupted backup, or a file put there by hand):")
+        for path in report.unnoted:
+            print(f"  {path}")
+    if report.mismatched or report.missing or report.unnoted:
         return 1
     print("Every one matches its note.")
     return 0
