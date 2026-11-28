@@ -61,6 +61,8 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         NSPhotoLibraryUsageDescription: "Lossless Gallery reads your videos to convert them and, only when you confirm, removes the originals."
+        # Otherwise iOS offers to change a limited selection on its own, at the first photo access of each launch.
+        PHPhotoLibraryPreventAutomaticLimitedAccessAlert: true
         NSLocalNetworkUsageDescription: "Lossless Gallery connects only to your own computer on this Wi-Fi network to convert videos."
         NSCameraUsageDescription: "The camera is used to scan the pairing code shown by the PC helper."
         # The helper is reached by IP literal with a self-signed certificate that the app pins.
