@@ -14,9 +14,81 @@ final class PipelineSchedulerTests: XCTestCase {
     }
 
     private func next(_ jobs: [Job], held: Set<UUID> = [], pcHeld: Bool = false, ready: Set<UUID> = [],
-                      gateOpen: Bool = true, maxOnPC: Int = 3) -> PipelineStep {
+                      gateOpen: Bool = true, maxOnPC: Int = 3, pollDue: Bool = false) -> PipelineStep {
         PipelineScheduler.next(PipelineInputs(jobs: jobs, held: held, pcHeld: pcHeld, readyOnPC: ready,
-                                              phoneGateOpen: gateOpen, maxOnPC: maxOnPC))
+                                              phoneGateOpen: gateOpen, maxOnPC: maxOnPC, pollDue: pollDue))
+    }
+
+    func testADuePollComesAfterChecksAndDownloadsButBeforeUploadsAndPhoneWork() {
+        let encoding = job(.encodingOnPC)
+        let queued = job(.queued)
+        let phone = job(.queued, .phoneHEVC)
+        XCTAssertEqual(next([encoding, queued, phone], pollDue: true), .pollPC)
+        XCTAssertEqual(next([encoding, phone], pollDue: true), .pollPC)
+        let verifying = job(.verifying)
+        XCTAssertEqual(next([encoding, queued, verifying], pollDue: true), .check(verifying.id))
+        let downloading = job(.downloading)
+        XCTAssertEqual(next([encoding, queued, downloading], pollDue: true), .download(downloading.id))
+    }
+
+    func testAPollThatIsNotDueKeepsTodaysOrder() {
+        let encoding = job(.encodingOnPC)
+        let queued = job(.queued)
+        let phone = job(.queued, .phoneHEVC)
+        XCTAssertEqual(next([encoding, queued, phone]), .upload(queued.id))
+        XCTAssertEqual(next([encoding, phone]), .convertOnPhone(phone.id))
+        XCTAssertEqual(PipelineInputs(jobs: [], held: [], pcHeld: false, readyOnPC: [], phoneGateOpen: true).pollDue,
+                       false)
+    }
+
+    func testADuePollNeedsSomethingToLearn() {
+        let ready = job(.encodingOnPC)
+        let queued = job(.queued)
+        XCTAssertEqual(next([ready, queued], ready: [ready.id], pollDue: true), .download(ready.id))
+        let held = job(.encodingOnPC)
+        XCTAssertEqual(next([held, queued], held: [held.id], pollDue: true), .upload(queued.id))
+        XCTAssertEqual(next([queued], pollDue: true), .upload(queued.id))
+        XCTAssertEqual(next([held, queued], pcHeld: true, pollDue: true), .idle)
+    }
+
+    func testNoPollWhenEveryJobOnThePCIsReadyAndDownloadsWait() {
+        let first = job(.verifying)
+        let second = job(.verifying)
+        let ready = job(.encodingOnPC)
+        let jobs = [first, second, ready]
+        XCTAssertEqual(next(jobs, held: [first.id, second.id], ready: [ready.id]), .idle)
+        XCTAssertEqual(next(jobs, held: [first.id, second.id], ready: [ready.id], pollDue: true), .idle)
+        let converting = job(.encodingOnPC)
+        XCTAssertEqual(next(jobs + [converting], held: [first.id, second.id], ready: [ready.id]), .pollPC)
+    }
+
+    func testAYoungerUploadAlreadyUnderWayGoesWhenTheCapStopsAnOlderOne() {
+        let queued = job(.queued)
+        let onPC = [job(.encodingOnPC), job(.encodingOnPC)]
+        let uploading = job(.uploading)
+        // Two on the PC plus the one sending is three: the queued job may not start, the sending one may go on.
+        XCTAssertEqual(next([queued] + onPC + [uploading], held: Set(onPC.map(\.id))), .upload(uploading.id))
+    }
+
+    func testRoomOnThePCIsHeldByJobsThatHaveSentSomething() {
+        var refused = job(.uploading)
+        refused.bytesDone = 0
+        var sending = job(.uploading)
+        sending.bytesDone = 4096
+        let phoneChecking = job(.verifying, .phoneHEVC)
+        XCTAssertFalse(PipelineScheduler.othersHoldRoomOnPC([refused, phoneChecking], besides: refused.id))
+        let otherRefused = job(.uploading)
+        XCTAssertFalse(PipelineScheduler.othersHoldRoomOnPC([refused, otherRefused], besides: refused.id))
+        XCTAssertTrue(PipelineScheduler.othersHoldRoomOnPC([refused, sending], besides: refused.id))
+        XCTAssertFalse(PipelineScheduler.othersHoldRoomOnPC([sending], besides: sending.id))
+        for state in [JobState.encodingOnPC, .downloading, .verifying] {
+            let other = job(state)
+            XCTAssertTrue(PipelineScheduler.othersHoldRoomOnPC([refused, other], besides: refused.id), "\(state)")
+        }
+        for state in [JobState.queued, .committed, .failed, .cancelled] {
+            let other = job(state)
+            XCTAssertFalse(PipelineScheduler.othersHoldRoomOnPC([refused, other], besides: refused.id), "\(state)")
+        }
     }
 
     func testAVerifyingJobIsCheckedBeforeAnythingElse() {

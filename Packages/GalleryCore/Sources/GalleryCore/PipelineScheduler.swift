@@ -25,15 +25,18 @@ public struct PipelineInputs: Sendable {
     /// The heat and battery gate for conversions on the phone.
     public var phoneGateOpen: Bool
     public var maxOnPC: Int
+    /// The last poll is old enough that asking the PC again goes before sending or converting.
+    public var pollDue: Bool
 
     public init(jobs: [Job], held: Set<UUID>, pcHeld: Bool, readyOnPC: Set<UUID>, phoneGateOpen: Bool,
-                maxOnPC: Int = 3) {
+                maxOnPC: Int = 3, pollDue: Bool = false) {
         self.jobs = jobs
         self.held = held
         self.pcHeld = pcHeld
         self.readyOnPC = readyOnPC
         self.phoneGateOpen = phoneGateOpen
         self.maxOnPC = maxOnPC
+        self.pollDue = pollDue
     }
 }
 
@@ -43,12 +46,15 @@ public enum PipelineScheduler {
 
     private static let onPC: Set<JobState> = [.uploading, .encodingOnPC, .downloading]
 
-    /// Check a result, then bring one back, then send one while fewer than `maxOnPC` jobs are on
-    /// the PC, then convert on the phone, then ask the PC; oldest first within each.
+    /// Check a result, then bring one back, then ask the PC if a poll is due, then send one while
+    /// fewer than `maxOnPC` jobs are on the PC, then convert on the phone, then ask the PC; oldest
+    /// first within each. The PC is asked only about jobs whose result is not known to be ready.
     public static func next(_ inputs: PipelineInputs) -> PipelineStep {
         let live = inputs.jobs.filter { !$0.state.isTerminal }
         let free = live.filter { !inputs.held.contains($0.id) }
         let pc = free.filter { $0.route == .pcAV1 }
+        let somethingToLearn = !inputs.pcHeld
+            && pc.contains { $0.state == .encodingOnPC && !inputs.readyOnPC.contains($0.id) }
 
         if let job = free.first(where: { $0.state == .verifying }) {
             return .check(job.id)
@@ -62,12 +68,19 @@ public enum PipelineScheduler {
                }) {
                 return .download(job.id)
             }
-            if let job = pc.first(where: { $0.state == .queued || $0.state == .uploading }) {
-                // A job already sending counts once: it is the one being resumed.
-                let others = live.filter { $0.id != job.id && $0.route == .pcAV1 && onPC.contains($0.state) }.count
-                if others < inputs.maxOnPC {
-                    return .upload(job.id)
-                }
+            if inputs.pollDue, somethingToLearn {
+                return .pollPC
+            }
+            // A job already sending counts once: it is the one being resumed. So when the cap stops
+            // the oldest queued job, a younger one already sending may still go on.
+            if let job = pc.first(where: { candidate in
+                guard candidate.state == .queued || candidate.state == .uploading else { return false }
+                let others = live.filter {
+                    $0.id != candidate.id && $0.route == .pcAV1 && onPC.contains($0.state)
+                }.count
+                return others < inputs.maxOnPC
+            }) {
+                return .upload(job.id)
             }
         }
 
@@ -79,9 +92,23 @@ public enum PipelineScheduler {
             return .convertOnPhone(job.id)
         }
 
-        if !inputs.pcHeld, pc.contains(where: { $0.state == .encodingOnPC }) {
+        if somethingToLearn {
             return .pollPC
         }
         return .idle
+    }
+
+    /// Whether another PC job holds room on the helper, so a "PC is full" answer means wait. A job
+    /// still uploading counts only once the helper holds some of its bytes: one whose own create was
+    /// refused holds nothing.
+    public static func othersHoldRoomOnPC(_ jobs: [Job], besides id: UUID) -> Bool {
+        jobs.contains { job in
+            guard job.id != id, job.route == .pcAV1 else { return false }
+            switch job.state {
+            case .encodingOnPC, .downloading, .verifying: return true
+            case .uploading: return job.bytesDone > 0
+            default: return false
+            }
+        }
     }
 }
