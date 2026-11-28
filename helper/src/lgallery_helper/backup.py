@@ -77,6 +77,8 @@ class VerifyReport:
     mismatched: list[str] = field(default_factory=list)
     missing: list[str] = field(default_factory=list)
     unnoted: list[str] = field(default_factory=list)
+    bad_notes: list[str] = field(default_factory=list)
+    unlistable: list[str] = field(default_factory=list)
 
 
 def free_bytes(path: Path) -> int:
@@ -441,8 +443,8 @@ def _is_link(path: str) -> bool:
     return os.path.islink(path) or os.path.isjunction(path)
 
 
-def _walk(root: Path):
-    for current, folders, names in os.walk(root):
+def _walk(root: Path, on_error=None):
+    for current, folders, names in os.walk(root, onerror=on_error):
         folders[:] = sorted(f for f in folders if not _is_link(os.path.join(current, f)))
         yield Path(current), sorted(names)
 
@@ -474,17 +476,32 @@ def _read_note(path: Path) -> dict | None:
     return note
 
 
+def _is_video(name: str) -> bool:
+    return os.path.splitext(name)[1].lower() in VIDEO_EXTENSIONS
+
+
 def verify(root: Path) -> VerifyReport:
     """Re-hash every backed-up file against its note. Reads only."""
     report = VerifyReport()
-    for current, names in _walk(root):
+
+    def folder_failed(exc: OSError) -> None:
+        where = Path(exc.filename) if exc.filename else root
+        try:
+            report.unlistable.append(where.relative_to(root).as_posix())
+        except ValueError:
+            report.unlistable.append(str(where))
+
+    for current, names in _walk(root, folder_failed):
         for name in names:
-            if os.path.splitext(name)[1].lower() in VIDEO_EXTENSIONS and _read_note(current / f"{name}.json") is None:
+            note_path = current / f"{name}.json"
+            if _is_video(name) and not note_path.exists():
                 report.unnoted.append((current / name).relative_to(root).as_posix())
             if not name.endswith(".json"):
                 continue
             note = _read_note(current / name)
             if note is None:
+                if _is_video(name[: -len(".json")]):
+                    report.bad_notes.append((current / name).relative_to(root).as_posix())
                 continue
             video = current / name[: -len(".json")]
             relative = video.relative_to(root).as_posix()

@@ -240,7 +240,18 @@ def _backup(args: argparse.Namespace) -> int:
         print("Videos with no note beside them (an interrupted backup, or a file put there by hand):")
         for path in report.unnoted:
             print(f"  {path}")
-    if report.mismatched or report.missing or report.unnoted:
+    if report.bad_notes:
+        print("Notes that cannot be read, so whatever they describe was not checked:")
+        for path in report.bad_notes:
+            print(f"  {path}")
+    if report.unlistable:
+        print("Folders that could not be listed, so nothing inside them was checked:")
+        for path in report.unlistable:
+            print(f"  {path}")
+    if report.mismatched or report.missing or report.unnoted or report.bad_notes or report.unlistable:
+        return 1
+    if report.checked == 0:
+        print("There was nothing to check: no backed-up original has a note in this folder. Is it the right folder?")
         return 1
     print("Every one matches its note.")
     return 0

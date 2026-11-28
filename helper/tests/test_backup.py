@@ -587,3 +587,41 @@ def test_a_read_only_folder_fails_for_real(tmp_path, source):
             store(BackupFolder(root, "1"), source)
     finally:
         os.chmod(root / "2024" / "2024-07", 0o700)
+
+
+def test_verify_lists_a_folder_it_could_not_list(folder, source, monkeypatch):
+    info = store(folder, source)
+    real_walk = os.walk
+    denied = folder.root / "2024" / "locked"
+
+    def walk(top, onerror=None, **kwargs):
+        onerror(PermissionError(13, "Access is denied", str(denied)))
+        return real_walk(top, onerror=onerror, **kwargs)
+
+    monkeypatch.setattr(backup.os, "walk", walk)
+    report = backup.verify(folder.root)
+
+    assert report.unlistable == ["2024/locked"]
+    assert report.checked == 1 and report.mismatched == [] and (folder.root / info.relative_path).exists()
+
+
+def test_verify_reports_a_corrupt_note_even_when_its_video_is_gone(folder, source):
+    info = store(folder, source)
+    note = folder.root / (info.relative_path + ".json")
+    note.write_text("{ nope")
+    (folder.root / info.relative_path).unlink()
+
+    report = backup.verify(folder.root)
+
+    assert report.bad_notes == [info.relative_path + ".json"]
+    assert (report.checked, report.missing, report.unnoted) == (0, [], [])
+
+
+def test_verify_reports_a_corrupt_note_once_when_its_video_is_there(folder, source):
+    info = store(folder, source)
+    (folder.root / (info.relative_path + ".json")).write_text("{ nope")
+
+    report = backup.verify(folder.root)
+
+    assert report.bad_notes == [info.relative_path + ".json"]
+    assert report.unnoted == []

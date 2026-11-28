@@ -812,6 +812,21 @@ def test_start_up_removes_folders_that_have_no_live_state_at_once(tmp_path):
     assert store.get(live.id) is not None
 
 
+@pytest.mark.parametrize("content", ["[]", "null", "42", '"text"'])
+def test_a_state_file_that_is_not_an_object_is_treated_as_unreadable(tmp_path, content):
+    odd = tmp_path / str(uuid.uuid4())
+    odd.mkdir()
+    (odd / "state.json").write_text(content)
+    (odd / "source.mov").write_bytes(b"private bytes")
+    live = jobs.JobStore(tmp_path).create(str(uuid.uuid4()), ".mov", 5, "balanced")
+
+    store = jobs.JobStore(tmp_path)
+    store.load()
+
+    assert not odd.exists()
+    assert store.get(live.id) is not None
+
+
 def test_a_discarded_job_has_no_state_file_and_is_never_saved_again(tmp_path):
     store = jobs.JobStore(tmp_path)
     job = store.create(str(uuid.uuid4()), ".mov", 5, "balanced")

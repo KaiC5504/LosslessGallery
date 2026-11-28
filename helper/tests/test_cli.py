@@ -452,3 +452,34 @@ def test_backup_verify_lists_a_video_without_a_note(tmp_path, capsys):
 def test_backup_verify_without_a_folder_is_an_error(tmp_path, capsys):
     assert cli.main(["backup", "verify", "--config-dir", str(tmp_path)]) == 1
     assert "No backup folder" in capsys.readouterr().err
+
+
+def test_backup_verify_of_an_empty_folder_says_there_was_nothing_to_check(tmp_path, capsys):
+    root = tmp_path / "B"
+    root.mkdir()
+    cli.config.set_backup_dir(tmp_path, root)
+    assert cli.main(["backup", "verify", "--config-dir", str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert "nothing to check" in out and "Every one matches" not in out
+
+
+def test_backup_verify_lists_a_corrupt_note_whose_video_is_gone(tmp_path, capsys):
+    root = tmp_path / "B"
+    (root / "undated").mkdir(parents=True)
+    (root / "undated" / "gone.mov.json").write_text("{ nope")
+    cli.config.set_backup_dir(tmp_path, root)
+    assert cli.main(["backup", "verify", "--config-dir", str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert "undated/gone.mov.json" in out and "Every one matches" not in out
+
+
+def test_backup_verify_lists_a_folder_it_could_not_list(tmp_path, capsys, monkeypatch):
+    root = tmp_path / "B"
+    root.mkdir()
+    cli.config.set_backup_dir(tmp_path, root)
+    monkeypatch.setattr(
+        cli.backup, "verify", lambda folder: cli.backup.VerifyReport(checked=3, unlistable=["2024/locked"])
+    )
+    assert cli.main(["backup", "verify", "--config-dir", str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert "2024/locked" in out and "Every one matches" not in out

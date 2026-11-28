@@ -161,6 +161,8 @@ class JobStore:
             return
         try:
             raw = json.loads(state_file.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                raise ValueError("state.json is not an object")
             known = {f.name for f in fields(Job)} - {"dir", "deleted"}
             job = Job(dir=folder, **{k: v for k, v in raw.items() if k in known})
         except (OSError, ValueError, TypeError):
