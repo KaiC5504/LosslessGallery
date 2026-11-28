@@ -1,0 +1,57 @@
+import Combine
+import Foundation
+import GalleryCore
+import GalleryStore
+
+@MainActor
+final class AppEnvironment: ObservableObject {
+    let layout: VaultLayout
+    let database: GalleryDatabase
+    let photos: PhotoLibrary
+    let vault: VaultWriter
+
+    init() throws {
+        let folders = try AppFolders.prepare()
+        let layout = VaultLayout(root: folders.vault)
+        let database = try GalleryDatabase(url: folders.database)
+        self.layout = layout
+        self.database = database
+        photos = PhotoLibrary()
+        vault = VaultWriter(layout: layout, database: database, stagingRoot: folders.staging)
+    }
+}
+
+/// The vault is the owner's data and the backup is copying it by hand; the index and staging
+/// can be rebuilt or thrown away. None of the three belongs in an iCloud or computer backup.
+struct AppFolders {
+    let vault: URL
+    let staging: URL
+    let database: URL
+
+    static func prepare() throws -> AppFolders {
+        let fileManager = FileManager.default
+        let documents = try fileManager.url(for: .documentDirectory, in: .userDomainMask,
+                                            appropriateFor: nil, create: true)
+        let support = try fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                          appropriateFor: nil, create: true)
+        let index = support.appendingPathComponent("Index", isDirectory: true)
+        let folders = AppFolders(
+            vault: documents.appendingPathComponent("Vault", isDirectory: true),
+            staging: support.appendingPathComponent("Staging", isDirectory: true),
+            database: index.appendingPathComponent("gallery.sqlite"))
+        try makeDirectoryExcludedFromBackup(folders.vault)
+        try makeDirectoryExcludedFromBackup(folders.staging)
+        try makeDirectoryExcludedFromBackup(index)
+        return folders
+    }
+
+    /// Creates the folder if it is missing (the owner can delete it in Files) and marks it, which
+    /// covers everything inside it.
+    static func makeDirectoryExcludedFromBackup(_ folder: URL) throws {
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var url = folder
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try url.setResourceValues(values)
+    }
+}

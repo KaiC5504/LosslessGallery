@@ -60,6 +60,7 @@ targets:
         # Together these show Documents (the vault) in the Files app.
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
+        NSPhotoLibraryUsageDescription: "Lossless Gallery reads your videos to convert them and, only when you confirm, removes the originals."
         UILaunchScreen: {}
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

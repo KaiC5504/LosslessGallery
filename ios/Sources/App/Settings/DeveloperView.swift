@@ -1,0 +1,179 @@
+import SwiftUI
+import Photos
+import GalleryCore
+import GalleryStore
+
+/// Device-test actions, present in every Phase 1 build.
+struct DeveloperView: View {
+    @EnvironmentObject private var environment: AppEnvironment
+    @State private var running: String?
+    @State private var result: String?
+
+    var body: some View {
+        List {
+            Section {
+                Button("Import smallest video untouched") {
+                    let videos = environment.photos.videos
+                    let database = environment.database
+                    let vault = environment.vault
+                    run("Importing…") {
+                        try await DeveloperActions.importSmallest(of: videos, database: database, vault: vault)
+                    }
+                }
+                Button("Re-hash vault and compare") {
+                    let layout = environment.layout
+                    run("Hashing…") {
+                        try await DeveloperActions.rehash(layout: layout)
+                    }
+                }
+                Button("Remove debug imports", role: .destructive) {
+                    let database = environment.database
+                    let vault = environment.vault
+                    run("Removing…") {
+                        try await DeveloperActions.removeDebugImports(database: database, vault: vault)
+                    }
+                }
+            }
+            .disabled(running != nil)
+
+            if let running {
+                Section {
+                    HStack(spacing: 12) {
+                        ProgressView()
+                        Text(running)
+                    }
+                }
+            }
+            if let result {
+                Section("Result") {
+                    Text(result)
+                        .font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .navigationTitle("Developer")
+    }
+
+    private func run(_ label: String, _ action: @escaping () async throws -> String) {
+        running = label
+        result = nil
+        Task {
+            do {
+                result = try await action()
+            } catch {
+                result = error.localizedDescription
+            }
+            running = nil
+        }
+    }
+}
+
+/// Off the main actor: these read whole files.
+private enum DeveloperActions {
+    /// The phone is nearly full, so the smallest video is the one most likely to fit.
+    static func importSmallest(of videos: [PHAsset], database: GalleryDatabase,
+                               vault: VaultWriter) async throws -> String {
+        let imported = Set(try database.items().compactMap(\.sidecar.photosLocalIdentifier))
+        let candidates = videos
+            .filter { !imported.contains($0.localIdentifier) }
+            .compactMap { asset -> (asset: PHAsset, size: Int64)? in
+                guard let resource = OriginalReader.resource(for: asset, role: .original),
+                      let size = OriginalReader.fileSize(of: resource) else { return nil }
+                return (asset, size)
+            }
+            .sorted { $0.size < $1.size }
+
+        var notOnDevice = 0
+        var special = 0
+        var unreadable = 0
+        for candidate in candidates {
+            try Task.checkCancellation()
+            let inventory: (subtypes: Set<String>, tracks: TrackInventory)
+            do {
+                inventory = try await OriginalReader.inventory(of: candidate.asset)
+            } catch OriginalReadError.notOnDevice {
+                notOnDevice += 1
+                continue
+            } catch {
+                unreadable += 1
+                continue
+            }
+            guard ConvertibilityRule.evaluate(subtypes: inventory.subtypes, tracks: inventory.tracks)
+                    == .convertible else {
+                special += 1
+                continue
+            }
+            let sidecar = try await vault.importUntouched(asset: candidate.asset)
+            var lines = describe(sidecar)
+            if notOnDevice + special + unreadable > 0 {
+                lines.append("Skipped smaller ones: \(notOnDevice) only in iCloud, \(special) staying in Photos, "
+                             + "\(unreadable) unreadable.")
+            }
+            return lines.joined(separator: "\n")
+        }
+        return """
+            Nothing imported: no convertible video on this iPhone that is not in the vault yet.
+            \(videos.count) videos, \(imported.count) already imported, \(notOnDevice) only in iCloud, \
+            \(special) staying in Photos, \(unreadable) unreadable.
+            """
+    }
+
+    static func rehash(layout: VaultLayout) async throws -> String {
+        let report = try VaultScanner.scan(layout: layout)
+        var matched = 0
+        var problems: [String] = []
+        for entry in report.sidecars {
+            let folder = entry.relativePath.lastIndex(of: "/").map { String(entry.relativePath[...$0]) } ?? ""
+            for rendition in entry.sidecar.renditions {
+                try Task.checkCancellation()
+                let path = folder + rendition.masterFilename
+                let url = layout.root.appendingPathComponent(path)
+                // Missing masters are already in the scanner's report.
+                guard FileManager.default.fileExists(atPath: url.path) else { continue }
+                if try SHA256Stream.hashFile(at: url) == rendition.masterSHA256 {
+                    matched += 1
+                } else {
+                    problems.append("hash differs: \(path)")
+                }
+                if rendition.level == .untouched, rendition.originalSHA256 != rendition.masterSHA256 {
+                    problems.append("untouched but original and master hashes differ: \(path)")
+                }
+            }
+        }
+        problems += report.missingMasters.map { "missing master: \($0)" }
+        problems += report.sizeMismatches.map { "size differs: \($0)" }
+        problems += report.unreadableSidecars.map { "unreadable sidecar: \($0)" }
+        problems += report.orphanFiles.map { "not in any sidecar: \($0)" }
+
+        let summary = "\(report.sidecars.count) items, \(matched) masters match."
+        return problems.isEmpty
+            ? "Match. \(summary)"
+            : "MISMATCH. \(summary)\n" + problems.joined(separator: "\n")
+    }
+
+    static func removeDebugImports(database: GalleryDatabase, vault: VaultWriter) async throws -> String {
+        let debug = try database.items().filter { record in
+            record.sidecar.renditions.allSatisfy { $0.level == .untouched }
+        }
+        for record in debug {
+            try Task.checkCancellation()
+            try vault.remove(itemID: record.sidecar.itemID)
+        }
+        let left = try database.items().count
+        return "Removed \(debug.count) untouched items. \(left) items left in the vault."
+    }
+
+    private static func describe(_ sidecar: Sidecar) -> [String] {
+        guard let rendition = sidecar.renditions.first(where: { $0.role == .original }) else {
+            return ["Imported \(sidecar.originalFilename)."]
+        }
+        let size = ByteCountFormatter.string(fromByteCount: rendition.masterSize, countStyle: .file)
+        return [
+            "Imported \(sidecar.originalFilename) (\(size), \(rendition.codec), "
+                + "\(rendition.pixelWidth)×\(rendition.pixelHeight), \(rendition.frameCount) frames)",
+            "as \(rendition.masterFilename)",
+            "SHA-256 \(rendition.masterSHA256)",
+        ]
+    }
+}
