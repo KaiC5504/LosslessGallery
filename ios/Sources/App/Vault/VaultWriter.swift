@@ -178,14 +178,11 @@ final class VaultWriter: Sendable {
         }
         let fileManager = FileManager.default
         let sidecarURL = layout.root.appendingPathComponent(record.sidecarRelativePath)
-        let folder = sidecarURL.deletingLastPathComponent()
         for rendition in record.sidecar.renditions {
-            // Sidecars can be edited in Files; a name must not reach outside its folder.
-            let name = rendition.masterFilename
-            guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else {
-                throw VaultWriterError.outsideVault(name)
+            guard let master = layout.masterURL(named: rendition.masterFilename,
+                                                besideSidecarAt: record.sidecarRelativePath) else {
+                throw VaultWriterError.outsideVault(rendition.masterFilename)
             }
-            let master = folder.appendingPathComponent(name)
             if fileManager.fileExists(atPath: master.path) {
                 try fileManager.removeItem(at: master)
             }

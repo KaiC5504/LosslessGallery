@@ -26,6 +26,14 @@ struct DeveloperView: View {
                         try await DeveloperActions.rehash(layout: layout)
                     }
                 }
+                Button("Clear thumbnail cache") {
+                    do {
+                        try environment.thumbnails.clearCache()
+                        result = "Thumbnail cache cleared."
+                    } catch {
+                        result = error.localizedDescription
+                    }
+                }
                 Button("Remove debug imports", role: .destructive) {
                     let database = environment.database
                     let vault = environment.vault

@@ -9,16 +9,21 @@ final class AppEnvironment: ObservableObject {
     let database: GalleryDatabase
     let photos: PhotoLibrary
     let vault: VaultWriter
+    let thumbnails: ThumbnailProvider
+    let library: LibraryModel
 
     init() throws {
         let folders = try AppFolders.prepare()
         let layout = VaultLayout(root: folders.vault)
         let database = try GalleryDatabase(url: folders.database)
+        let photos = PhotoLibrary()
         self.layout = layout
         self.database = database
-        photos = PhotoLibrary()
+        self.photos = photos
         vault = VaultWriter(layout: layout, database: database, stagingRoot: folders.staging,
                             importStaging: folders.importStaging)
+        thumbnails = ThumbnailProvider(folder: folders.thumbnails)
+        library = LibraryModel(photos: photos, database: database, layout: layout)
     }
 }
 
@@ -31,6 +36,8 @@ struct AppFolders {
     /// Staging is not: it can hold resumable downloads and a master set aside mid-replace.
     let importStaging: URL
     let database: URL
+    /// Created on first write: the system may empty Caches at any time.
+    let thumbnails: URL
 
     static func prepare() throws -> AppFolders {
         let fileManager = FileManager.default
@@ -38,13 +45,16 @@ struct AppFolders {
                                             appropriateFor: nil, create: true)
         let support = try fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                           appropriateFor: nil, create: true)
+        let caches = try fileManager.url(for: .cachesDirectory, in: .userDomainMask,
+                                         appropriateFor: nil, create: true)
         let index = support.appendingPathComponent("Index", isDirectory: true)
         let staging = support.appendingPathComponent("Staging", isDirectory: true)
         let folders = AppFolders(
             vault: documents.appendingPathComponent("Vault", isDirectory: true),
             staging: staging,
             importStaging: staging.appendingPathComponent("import", isDirectory: true),
-            database: index.appendingPathComponent("gallery.sqlite"))
+            database: index.appendingPathComponent("gallery.sqlite"),
+            thumbnails: caches.appendingPathComponent("Thumbnails", isDirectory: true))
         try makeDirectoryExcludedFromBackup(folders.vault)
         try makeDirectoryExcludedFromBackup(folders.staging)
         try makeDirectoryExcludedFromBackup(index)

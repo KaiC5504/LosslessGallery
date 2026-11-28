@@ -9,19 +9,7 @@ struct RootView: View {
     var body: some View {
         Group {
             if onboardingComplete {
-                NavigationStack {
-                    LibraryStatusView(photos: environment.photos)
-                        .navigationTitle("Lossless Gallery")
-                        .toolbar {
-                            ToolbarItem(placement: .topBarTrailing) {
-                                NavigationLink {
-                                    SettingsView()
-                                } label: {
-                                    Label("Settings", systemImage: "gearshape")
-                                }
-                            }
-                        }
-                }
+                MainTabs()
             } else {
                 OnboardingView(photos: environment.photos) {
                     onboardingComplete = true
@@ -36,20 +24,59 @@ struct RootView: View {
     }
 }
 
-private struct LibraryStatusView: View {
+private struct MainTabs: View {
+    @EnvironmentObject private var environment: AppEnvironment
+
+    var body: some View {
+        TabView {
+            Tab("Library", systemImage: "square.grid.3x3") {
+                NavigationStack {
+                    LibraryTab(photos: environment.photos, library: environment.library,
+                               thumbnails: environment.thumbnails)
+                }
+            }
+            Tab("Activity", systemImage: "arrow.triangle.2.circlepath") {
+                NavigationStack {
+                    PlaceholderView(text: "No conversions yet.")
+                        .navigationTitle("Activity")
+                }
+            }
+            Tab("Storage", systemImage: "internaldrive") {
+                NavigationStack {
+                    PlaceholderView(text: "Nothing converted yet.")
+                        .navigationTitle("Storage")
+                }
+            }
+            Tab("Settings", systemImage: "gearshape") {
+                NavigationStack {
+                    SettingsView()
+                }
+            }
+        }
+    }
+}
+
+private struct LibraryTab: View {
     @ObservedObject var photos: PhotoLibrary
+    let library: LibraryModel
+    let thumbnails: ThumbnailProvider
 
     var body: some View {
         if photos.status == .authorized {
-            VStack(spacing: 8) {
-                Text("\(photos.videos.count) videos in Photos")
-                    .font(.title2)
-                Text("Build \(SettingsView.build)")
-                    .font(.footnote.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
+            LibraryGridView(model: library, thumbnails: thumbnails)
         } else {
             PhotosAccessView(photos: photos)
+                .navigationTitle("Library")
         }
+    }
+}
+
+private struct PlaceholderView: View {
+    let text: String
+
+    var body: some View {
+        Text(text)
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
