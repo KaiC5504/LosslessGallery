@@ -51,6 +51,7 @@ final class VaultWriter: Sendable {
     private let database: GalleryDatabase
     private let stagingRoot: URL
     private let importStaging: URL
+    private let sidecarLock = NSLock()
 
     init(layout: VaultLayout, database: GalleryDatabase, stagingRoot: URL, importStaging: URL) {
         self.layout = layout
@@ -143,20 +144,27 @@ final class VaultWriter: Sendable {
                 frameCount: verification.decodedFrameCount,
                 verification: verification)
 
-            let previous = try database.item(photosLocalIdentifier: asset.localIdentifier)
-            let sidecar: Sidecar
-            if let previous {
-                sidecar = previous.sidecar
-            } else {
+            // Reading the metadata awaits, so it happens before the lock; the item is looked up
+            // again under the lock, where `markOriginalDeleted` cannot change it in between.
+            var fresh: Sidecar?
+            if try database.item(photosLocalIdentifier: asset.localIdentifier) == nil {
                 guard let resource = OriginalReader.resource(for: asset, role: .original) else {
                     throw OriginalReadError.noResource
                 }
                 let original = try await OriginalReader.avAsset(for: asset, role: .original)
-                sidecar = try await AssetMetadata.read(asset: asset, resource: resource, avAsset: original)
+                fresh = try await AssetMetadata.read(asset: asset, resource: resource, avAsset: original)
                     .sidecar(itemID: UUID(), photosLocalIdentifier: asset.localIdentifier)
             }
-            return try install(staged: stagedFile, sha256: sha256, fileExtension: fileExtension,
-                               rendition: rendition, into: sidecar, previous: previous)
+            return try serialized {
+                let previous = try database.item(photosLocalIdentifier: asset.localIdentifier)
+                guard let sidecar = previous?.sidecar ?? fresh else {
+                    throw CocoaError(.fileNoSuchFile, userInfo: [
+                        NSLocalizedDescriptionKey: "This item left the vault while its converted file was being saved.",
+                    ])
+                }
+                return try install(staged: stagedFile, sha256: sha256, fileExtension: fileExtension,
+                                   rendition: rendition, into: sidecar, previous: previous)
+            }
         } catch {
             try? FileManager.default.removeItem(at: stagedFile)
             throw error
@@ -198,17 +206,28 @@ final class VaultWriter: Sendable {
     /// record of truth already has it and a rebuild brings the index level. Masters are never
     /// touched.
     func markOriginalDeleted(itemID: UUID, at date: Date) throws {
-        guard let record = try database.items().first(where: { $0.sidecar.itemID == itemID }) else {
-            throw CocoaError(.fileNoSuchFile,
-                             userInfo: [NSLocalizedDescriptionKey: "This item is no longer in the vault index."])
+        try serialized {
+            guard let record = try database.items().first(where: { $0.sidecar.itemID == itemID }) else {
+                throw CocoaError(.fileNoSuchFile,
+                                 userInfo: [NSLocalizedDescriptionKey: "This item is no longer in the vault index."])
+            }
+            var sidecar = record.sidecar
+            for index in sidecar.renditions.indices where sidecar.renditions[index].originalDeletedAt == nil {
+                sidecar.renditions[index].originalDeletedAt = date
+            }
+            let sidecarURL = layout.root.appendingPathComponent(record.sidecarRelativePath)
+            try SidecarCodec.encode(sidecar).write(to: sidecarURL, options: .atomic)
+            try database.upsert(sidecar, sidecarRelativePath: record.sidecarRelativePath)
         }
-        var sidecar = record.sidecar
-        for index in sidecar.renditions.indices where sidecar.renditions[index].originalDeletedAt == nil {
-            sidecar.renditions[index].originalDeletedAt = date
-        }
-        let sidecarURL = layout.root.appendingPathComponent(record.sidecarRelativePath)
-        try SidecarCodec.encode(sidecar).write(to: sidecarURL, options: .atomic)
-        try database.upsert(sidecar, sidecarRelativePath: record.sidecarRelativePath)
+    }
+
+    /// Both `commit` and `markOriginalDeleted` read a sidecar, change it and write it back; run
+    /// unguarded, one would overwrite the other. Synchronous, so the lock is never held across
+    /// a suspension.
+    private func serialized<T>(_ body: () throws -> T) rethrows -> T {
+        sidecarLock.lock()
+        defer { sidecarLock.unlock() }
+        return try body()
     }
 
     private func install(staged: URL, sha256: String, fileExtension: String, rendition: Rendition,

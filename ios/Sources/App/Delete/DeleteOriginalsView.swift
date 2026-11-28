@@ -275,6 +275,10 @@ private final class DeleteOriginalsModel: ObservableObject {
                 selection.formIntersection(eligible.map(\.id))
                 loadError = nil
             case .failure(let error):
+                // A stale list would keep the Delete button live for items nobody re-read.
+                eligible = []
+                blocked = []
+                selection = []
                 loadError = "The vault index could not be read: \(error.localizedDescription)"
             }
             loaded = true
@@ -315,11 +319,15 @@ private final class DeleteOriginalsModel: ObservableObject {
                 self?.report(done: done, total: total, run: run)
             }
         }
+        let names = Dictionary(eligible.map { ($0.id, $0.sidecar.originalFilename) },
+                               uniquingKeysWith: { first, _ in first })
         let check = Task.detached(priority: .userInitiated) { () throws -> DeletionEvaluation in
             let checked = try DeletionChecks.checkMasters(of: ids, database: database, layout: layout,
                                                           progress: progress)
             try Task.checkCancellation()
-            return try DeletionChecks.evaluate(checked, database: database)
+            let found = Set(checked.map(\.record.sidecar.itemID))
+            let missing = ids.subtracting(found).map { names[$0] ?? $0.uuidString }.sorted()
+            return try DeletionChecks.evaluate(checked, missing: missing, database: database)
         }
         checkTask = check
         Task {
@@ -371,15 +379,16 @@ private final class DeleteOriginalsModel: ObservableObject {
             return
         }
 
+        // Counted before recording, so the total survives the app being killed mid-way: every
+        // survivor is in Recently Deleted whether or not the vault manages to note it.
+        let freed = survivors.reduce(Int64(0)) { $0 + DeletionChecks.photosBytes(of: $1.record.sidecar) }
+        AppSettings.pendingReclaimBytes += freed
+
         phase = .recording
         let deletedAt = Date()
         let failures = await Task.detached(priority: .userInitiated) {
             DeletionChecks.recordDeleted(survivors, vault: vault, at: deletedAt)
         }.value
-        // Photos deleted every survivor whether or not the vault could note it, so all of them
-        // are waiting in Recently Deleted.
-        let freed = survivors.reduce(Int64(0)) { $0 + DeletionChecks.photosBytes(of: $1.record.sidecar) }
-        AppSettings.pendingReclaimBytes += freed
         end(DeletionOutcome(deleted: survivors.count, kept: evaluation.kept, recordFailures: failures))
     }
 
@@ -500,9 +509,42 @@ private enum DeletionChecks {
         sidecar.renditions.reduce(0) { $0 + $1.masterSize }
     }
 
+    /// Deleting the asset removes its original and its edit together. These checks apply on top
+    /// of GalleryCore's rule and do not rely on it knowing them.
+    static func appBlockReason(_ sidecar: Sidecar, asset: PHAsset, converting: Set<String>) -> String? {
+        guard let original = sidecar.renditions.first(where: { $0.role == .original }) else {
+            return "original has not been converted"
+        }
+        if converting.contains(asset.localIdentifier) {
+            return "a conversion is in progress"
+        }
+        guard let resource = OriginalReader.resource(for: asset, role: .original),
+              let size = OriginalReader.fileSize(of: resource), size == original.originalSize else {
+            return "original does not match the converted file"
+        }
+        return nil
+    }
+
+    static func eligibility(of sidecar: Sidecar, asset: PHAsset?, facts: DeletionFacts,
+                            converting: Set<String>) -> Eligibility {
+        let rule = DeletionEligibility.evaluate(sidecar, facts: facts)
+        guard rule == .eligible else { return rule }
+        guard let asset else { return .blocked("original is no longer in Photos") }
+        if let reason = appBlockReason(sidecar, asset: asset, converting: converting) {
+            return .blocked(reason)
+        }
+        return .eligible
+    }
+
+    static func convertingIdentifiers(database: GalleryDatabase) throws -> Set<String> {
+        let live = Set(JobState.allCases.filter { !$0.isTerminal })
+        return Set(try database.jobs(in: live).map(\.photosLocalIdentifier))
+    }
+
     /// Items whose original is no longer in Photos are left out: there is nothing to delete.
     static func candidates(database: GalleryDatabase, layout: VaultLayout) throws -> [DeletionCandidate] {
         let records = try database.items().filter { isConverted($0.sidecar) }
+        let converting = try convertingIdentifiers(database: database)
         let assets = fetchAssets(records.compactMap(\.sidecar.photosLocalIdentifier))
         return records.compactMap { record -> DeletionCandidate? in
             guard let identifier = record.sidecar.photosLocalIdentifier,
@@ -531,7 +573,8 @@ private enum DeletionChecks {
                                                 rendition: playable, master: playableMaster)
             }
             return DeletionCandidate(record: record, asset: asset,
-                                     eligibility: DeletionEligibility.evaluate(record.sidecar, facts: facts),
+                                     eligibility: eligibility(of: record.sidecar, asset: asset, facts: facts,
+                                                              converting: converting),
                                      compare: compare)
         }
     }
@@ -582,12 +625,14 @@ private enum DeletionChecks {
 
     /// The last word before Photos is asked. The sidecar must be the one that was hashed, and the
     /// asset is fetched again so an edit made during the check still blocks.
-    static func evaluate(_ checked: [DeletionCheckedItem], database: GalleryDatabase) throws -> DeletionEvaluation {
+    static func evaluate(_ checked: [DeletionCheckedItem], missing: [String],
+                         database: GalleryDatabase) throws -> DeletionEvaluation {
         let current = Dictionary(try database.items().map { ($0.sidecar.itemID, $0) },
                                  uniquingKeysWith: { first, _ in first })
+        let converting = try convertingIdentifiers(database: database)
         let assets = fetchAssets(checked.compactMap(\.record.sidecar.photosLocalIdentifier))
         var survivors: [DeletionSurvivor] = []
-        var kept: [DeletionKeptItem] = []
+        var kept = missing.map { DeletionKeptItem(name: $0, reason: "no longer in the vault index") }
         var claimed: Set<String> = []
         for item in checked {
             let sidecar = item.record.sidecar
@@ -609,7 +654,7 @@ private enum DeletionChecks {
             let facts = DeletionFacts(assetExists: asset != nil, assetModifiedAt: asset?.modificationDate,
                                       assetHasEdit: asset.map(hasEdit) ?? false, masterExists: exists,
                                       masterHashMatches: item.hashMatches)
-            switch DeletionEligibility.evaluate(sidecar, facts: facts) {
+            switch eligibility(of: sidecar, asset: asset, facts: facts, converting: converting) {
             case .blocked(let reason):
                 kept.append(DeletionKeptItem(name: name, reason: reason))
             case .eligible:
