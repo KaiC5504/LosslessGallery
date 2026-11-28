@@ -1,3 +1,4 @@
+import Photos
 import SwiftUI
 import UIKit
 import GalleryCore
@@ -6,6 +7,12 @@ struct LibraryGridView: View {
     @ObservedObject var model: LibraryModel
     @ObservedObject var thumbnails: ThumbnailProvider
     @Environment(\.displayScale) private var displayScale
+
+    @State private var selecting = false
+    @State private var selection: Set<String> = []
+    @State private var opened: OpenedEntry?
+    @State private var convertAssets: [PHAsset] = []
+    @State private var showingConvert = false
 
     private static let spacing: CGFloat = 2
     private let columns = Array(repeating: GridItem(.flexible(), spacing: LibraryGridView.spacing), count: 3)
@@ -27,7 +34,30 @@ struct LibraryGridView: View {
                 grid
             }
         }
-        .navigationTitle("Library")
+        .navigationTitle(selecting ? selectionTitle : "Library")
+        .toolbar {
+            if selecting {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Cancel") { endSelection() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Convert…") {
+                        convertAssets = selectedAssets
+                        showingConvert = true
+                    }
+                    .disabled(selectedAssets.isEmpty)
+                }
+            }
+        }
+        .navigationDestination(item: $opened) { opened in
+            ItemDetailView(entry: opened.entry, model: model)
+        }
+        .sheet(isPresented: $showingConvert) {
+            ConvertSheet(assets: convertAssets) {
+                endSelection()
+            }
+        }
+        .sensoryFeedback(.selection, trigger: selection)
     }
 
     private var grid: some View {
@@ -46,14 +76,23 @@ struct LibraryGridView: View {
                     } else {
                         LazyVGrid(columns: columns, spacing: Self.spacing) {
                             ForEach(model.entries) { entry in
-                                NavigationLink {
-                                    ItemDetailView(entry: entry, model: model)
-                                } label: {
-                                    LibraryCell(entry: entry, source: model.thumbnailSource(for: entry),
-                                                thumbnails: thumbnails, pixelSize: pixelSize,
-                                                generation: thumbnails.generation)
-                                }
-                                .buttonStyle(.plain)
+                                let selectable = asset(for: entry) != nil
+                                let selected = selection.contains(entry.id)
+                                LibraryCell(entry: entry, source: model.thumbnailSource(for: entry),
+                                            thumbnails: thumbnails, pixelSize: pixelSize,
+                                            generation: thumbnails.generation)
+                                    .overlay(alignment: .topLeading) {
+                                        if selecting, selectable {
+                                            SelectionMark(selected: selected)
+                                        }
+                                    }
+                                    .opacity(selecting && !selectable ? 0.4 : 1)
+                                    // A NavigationLink would still open the item when a long press ends.
+                                    .onTapGesture { tap(entry) }
+                                    .onLongPressGesture(minimumDuration: 0.4) { startSelection(with: entry) }
+                                    .accessibilityAddTraits(.isButton)
+                                    .accessibilityAddTraits(selected ? .isSelected : [])
+                                    .accessibilityAction(named: "Select") { startSelection(with: entry) }
                             }
                         }
                     }
@@ -62,12 +101,83 @@ struct LibraryGridView: View {
         }
     }
 
+    private var selectedAssets: [PHAsset] {
+        model.entries.filter { selection.contains($0.id) }.compactMap(asset(for:))
+    }
+
+    private var selectionTitle: String {
+        let count = selectedAssets.count
+        return count == 0 ? "Select Videos" : "\(count) Selected"
+    }
+
+    /// Only a video still in Photos can be converted; a vault-only item has nothing to send.
+    private func asset(for entry: LibraryEntry) -> PHAsset? {
+        switch entry {
+        case .inPhotos(let photo):
+            return model.asset(localIdentifier: photo.localIdentifier)
+        case .converted(let sidecar, let originalStillInPhotos):
+            guard originalStillInPhotos, let identifier = sidecar.photosLocalIdentifier else { return nil }
+            return model.asset(localIdentifier: identifier)
+        }
+    }
+
+    private func tap(_ entry: LibraryEntry) {
+        guard selecting else {
+            opened = OpenedEntry(entry: entry)
+            return
+        }
+        guard asset(for: entry) != nil else { return }
+        if selection.contains(entry.id) {
+            selection.remove(entry.id)
+        } else {
+            selection.insert(entry.id)
+        }
+    }
+
+    private func startSelection(with entry: LibraryEntry) {
+        guard asset(for: entry) != nil else { return }
+        selecting = true
+        selection.insert(entry.id)
+    }
+
+    private func endSelection() {
+        selecting = false
+        selection = []
+    }
+
     private var emptyMessage: String {
         switch model.filter {
         case .all: return "No videos yet."
         case .inPhotos: return "No unconverted videos in Photos."
         case .converted: return "Nothing converted yet."
         }
+    }
+}
+
+/// Equal by id, so the pushed screen keeps the entry it was opened with while the library updates.
+private struct OpenedEntry: Hashable {
+    let entry: LibraryEntry
+
+    static func == (lhs: OpenedEntry, rhs: OpenedEntry) -> Bool {
+        lhs.entry.id == rhs.entry.id
+    }
+
+    func hash(into hasher: inout Hasher) {
+        hasher.combine(entry.id)
+    }
+}
+
+private struct SelectionMark: View {
+    let selected: Bool
+
+    var body: some View {
+        Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+            .font(.title3)
+            .symbolRenderingMode(.palette)
+            .foregroundStyle(.white, selected ? Color.accentColor : Color.black.opacity(0.25))
+            .shadow(radius: 2)
+            .padding(5)
+            .accessibilityHidden(true)
     }
 }
 

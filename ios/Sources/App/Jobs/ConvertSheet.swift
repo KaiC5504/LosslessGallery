@@ -1,0 +1,188 @@
+import CoreMedia
+import Photos
+import SwiftUI
+import VideoToolbox
+import GalleryCore
+
+struct ConvertSheet: View {
+    /// AV1 results are only worth keeping if this iPhone can play them back in hardware.
+    private static let av1Playable = VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)
+
+    private let assets: [PHAsset]
+    private let onQueued: () -> Void
+
+    @EnvironmentObject private var environment: AppEnvironment
+    @Environment(\.dismiss) private var dismiss
+    @State private var route: JobRoute = .phoneHEVC
+    @State private var preset = AppSettings.defaultPreset
+    @State private var choseDefault = false
+    @State private var queueing = false
+    @State private var skipped: [SkippedVideo]?
+    @State private var problem: String?
+
+    /// `onQueued` runs once the jobs are in the queue, before any skipped videos are listed.
+    init(assets: [PHAsset], onQueued: @escaping () -> Void = {}) {
+        self.assets = assets
+        self.onQueued = onQueued
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                if let skipped {
+                    result(skipped)
+                } else {
+                    choices
+                }
+            }
+            .navigationTitle(skipped == nil ? "Convert \(countText)" : "Added to Activity")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { toolbarItems }
+        }
+        .interactiveDismissDisabled(queueing)
+        .onAppear(perform: chooseDefaultRoute)
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarItems: some ToolbarContent {
+        if skipped == nil {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("Cancel") { dismiss() }
+                    .disabled(queueing)
+            }
+            ToolbarItem(placement: .confirmationAction) {
+                if queueing {
+                    ProgressView()
+                } else {
+                    Button("Convert") { start() }
+                        .disabled(assets.isEmpty)
+                }
+            }
+        } else {
+            ToolbarItem(placement: .confirmationAction) {
+                Button("Done") { dismiss() }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var choices: some View {
+        Section {
+            if canUsePC {
+                Picker("Where", selection: $route) {
+                    Text("On my PC (AV1)").tag(JobRoute.pcAV1)
+                    Text("On this phone (HEVC)").tag(JobRoute.phoneHEVC)
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+            } else {
+                Text("On this phone (HEVC)")
+            }
+        } header: {
+            Text("Where")
+        } footer: {
+            Text(routeFooter)
+        }
+
+        if route == .pcAV1 {
+            Section {
+                Picker("Preset", selection: $preset) {
+                    Text("Balanced").tag("balanced")
+                    Text("Smaller").tag("smaller")
+                }
+                .pickerStyle(.segmented)
+            } header: {
+                Text("Preset")
+            } footer: {
+                Text("Smaller saves more space. Either way each result is checked against its original on this iPhone before it goes into the vault.")
+            }
+        }
+
+        if let problem {
+            Section {
+                Text(problem)
+                    .foregroundStyle(.red)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func result(_ skipped: [SkippedVideo]) -> some View {
+        Section {
+            ForEach(skipped) { video in
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(video.filename)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text(Self.sentence(video.reason))
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Skipped")
+        } footer: {
+            Text("Skipped videos stay in Photos as they are. Everything else is in Activity.")
+        }
+    }
+
+    private var countText: String {
+        assets.count == 1 ? "1 Video" : "\(assets.count) Videos"
+    }
+
+    private var pcName: String? {
+        environment.pairing.pairing?.name
+    }
+
+    private var canUsePC: Bool {
+        Self.av1Playable && pcName != nil
+    }
+
+    private var routeFooter: String {
+        if !Self.av1Playable {
+            return "This iPhone can't play AV1. Use HEVC on this phone."
+        }
+        guard let pcName else {
+            return "Pair with your PC in Settings to convert to AV1 there."
+        }
+        if route == .pcAV1 {
+            return "Sent to \(pcName) over your Wi-Fi and checked on this iPhone when it comes back. The originals stay in Photos."
+        }
+        return "Uses this iPhone's own encoder. It pauses while the phone is too warm, in Low Power Mode or below 20% battery. The originals stay in Photos."
+    }
+
+    private func chooseDefaultRoute() {
+        guard !choseDefault else { return }
+        choseDefault = true
+        route = canUsePC && AppSettings.defaultRoute == .pcAV1 ? .pcAV1 : .phoneHEVC
+    }
+
+    private func start() {
+        queueing = true
+        problem = nil
+        let runner = environment.jobRunner
+        let assets = self.assets
+        let route = self.route
+        // The phone's encoder has one setting; the preset is the PC's.
+        let preset = route == .pcAV1 ? self.preset : "balanced"
+        Task {
+            do {
+                let skipped = try await runner.enqueue(assets: assets, route: route, preset: preset)
+                queueing = false
+                onQueued()
+                if skipped.isEmpty {
+                    dismiss()
+                } else {
+                    self.skipped = skipped
+                }
+            } catch {
+                queueing = false
+                problem = "Nothing was added: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private static func sentence(_ reason: String) -> String {
+        reason.prefix(1).uppercased() + reason.dropFirst()
+    }
+}

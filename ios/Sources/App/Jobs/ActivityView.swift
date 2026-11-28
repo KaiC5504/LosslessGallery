@@ -1,0 +1,215 @@
+import Photos
+import SwiftUI
+import UIKit
+import GalleryCore
+
+struct ActivityView: View {
+    @EnvironmentObject private var environment: AppEnvironment
+
+    init() {}
+
+    var body: some View {
+        ActivityList(feed: environment.jobFeed, runner: environment.jobRunner, library: environment.library,
+                     thumbnails: environment.thumbnails)
+            .navigationTitle("Activity")
+    }
+}
+
+private struct ActivityList: View {
+    @ObservedObject var feed: JobFeed
+    let runner: JobRunner
+    let library: LibraryModel
+    let thumbnails: ThumbnailProvider
+
+    private static let finishedShown = 100
+
+    var body: some View {
+        if feed.jobs.isEmpty {
+            ContentUnavailableView {
+                Label("No conversions yet", systemImage: "arrow.triangle.2.circlepath")
+            } description: {
+                Text("In the Library, touch and hold a video to select it, then tap Convert.")
+            }
+        } else {
+            List {
+                if feed.isPaused {
+                    Section {
+                        Button("Resume") {
+                            Task { await runner.resumeAll() }
+                        }
+                    } header: {
+                        Text("Paused")
+                    } footer: {
+                        Text("Each job carries on from where it stopped.")
+                    }
+                }
+                let active = feed.jobs.filter { !$0.state.isTerminal }
+                if !active.isEmpty {
+                    Section("In progress") {
+                        ForEach(active) { job in
+                            row(job)
+                        }
+                    }
+                }
+                let finished = feed.jobs.filter(\.state.isTerminal)
+                    .sorted { $0.updatedAt > $1.updatedAt }
+                    .prefix(Self.finishedShown)
+                if !finished.isEmpty {
+                    Section("Finished") {
+                        ForEach(Array(finished)) { job in
+                            row(job)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func row(_ job: Job) -> some View {
+        JobRow(job: job, activity: feed.activity[job.id], isRunning: feed.runningID == job.id,
+               runner: runner, library: library, thumbnails: thumbnails)
+    }
+}
+
+private struct JobRow: View {
+    let job: Job
+    let activity: JobActivity?
+    let isRunning: Bool
+    let runner: JobRunner
+    let library: LibraryModel
+    let thumbnails: ThumbnailProvider
+
+    @Environment(\.displayScale) private var displayScale
+    @State private var filename: String?
+    @State private var image: UIImage?
+
+    private static let side: CGFloat = 52
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 12) {
+            preview
+            VStack(alignment: .leading, spacing: 4) {
+                Text(title)
+                    .font(.body.weight(.medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text(JobWording.state(job.state))
+                    .font(.subheadline)
+                    .foregroundStyle(stateColor)
+                if isRunning {
+                    if let fraction = activity?.fraction {
+                        ProgressView(value: fraction)
+                    } else {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+                if let bytes = bytesText {
+                    Text(bytes)
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                if !job.state.isTerminal, let note = activity?.note {
+                    Text(note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                if job.state == .failed, let error = job.lastError {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                }
+                actions
+            }
+        }
+        .padding(.vertical, 2)
+        .task(id: job.photosLocalIdentifier) {
+            await load()
+        }
+    }
+
+    private var preview: some View {
+        RoundedRectangle(cornerRadius: 8)
+            .fill(Color(uiColor: .secondarySystemFill))
+            .frame(width: Self.side, height: Self.side)
+            .overlay {
+                if let image {
+                    Image(uiImage: image)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(systemName: "video")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .accessibilityHidden(true)
+    }
+
+    @ViewBuilder
+    private var actions: some View {
+        if job.state == .failed || job.state == .cancelled {
+            Button("Retry") {
+                let id = job.id
+                Task { await runner.retry(id) }
+            }
+            .buttonStyle(.borderless)
+            .font(.subheadline.weight(.semibold))
+            .padding(.top, 2)
+        } else if !job.state.isTerminal {
+            Button("Cancel", role: .destructive) {
+                let id = job.id
+                Task { await runner.cancel(id) }
+            }
+            .buttonStyle(.borderless)
+            .font(.subheadline)
+            .padding(.top, 2)
+        }
+    }
+
+    private var title: String {
+        let name = filename ?? "Video"
+        return job.role == .edited ? "\(name) (edited)" : name
+    }
+
+    private var stateColor: Color {
+        switch job.state {
+        case .failed: return .red
+        case .committed: return .green
+        default: return .secondary
+        }
+    }
+
+    private var bytesText: String? {
+        guard job.state == .uploading || job.state == .downloading, job.bytesTotal > 0 else { return nil }
+        let done = ByteCountFormatter.string(fromByteCount: min(job.bytesDone, job.bytesTotal), countStyle: .file)
+        let total = ByteCountFormatter.string(fromByteCount: job.bytesTotal, countStyle: .file)
+        return "\(done) of \(total)"
+    }
+
+    private func load() async {
+        guard let asset = library.asset(localIdentifier: job.photosLocalIdentifier) else { return }
+        filename = OriginalReader.resource(for: asset, role: .original)?.originalFilename
+        let pixels = CGSize(width: Self.side * displayScale, height: Self.side * displayScale)
+        for await next in thumbnails.photoThumbnails(for: asset, pixelSize: pixels) {
+            image = next
+        }
+    }
+}
+
+private enum JobWording {
+    static func state(_ state: JobState) -> String {
+        switch state {
+        case .queued: return "Waiting to start"
+        case .uploading: return "Sending to your PC"
+        case .encodingOnPC: return "Converting to AV1 on your PC"
+        case .downloading: return "Bringing the result back"
+        case .convertingOnPhone: return "Converting to HEVC on this iPhone"
+        case .verifying: return "Checking the result"
+        case .committed: return "Converted and in the vault"
+        case .failed: return "Not converted. The original is untouched."
+        case .cancelled: return "Cancelled. The original is untouched."
+        }
+    }
+}
