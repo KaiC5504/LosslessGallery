@@ -32,6 +32,16 @@ enum OriginalReader {
         return (resource.value(forKey: "fileSize") as? NSNumber)?.int64Value
     }
 
+    /// What the queue and the library's seal judge "already converted" by.
+    static func photosVersion(of asset: PHAsset) -> PhotosVersion {
+        let original = resource(for: asset, role: .original)
+        let edited = resource(for: asset, role: .edited)
+        var sizes: [RenditionRole: Int64] = [:]
+        sizes[.original] = original.flatMap(fileSize(of:))
+        sizes[.edited] = edited.flatMap(fileSize(of:))
+        return PhotosVersion(hasEdit: edited != nil, sizes: sizes)
+    }
+
     static func chunks(of r: PHAssetResource, chunkSize: Int = 4 << 20) -> AsyncThrowingStream<Data, Error> {
         precondition(chunkSize > 0)
         let consumer = PumpConsumer(ChunkPump(resource: r, chunkSize: chunkSize))

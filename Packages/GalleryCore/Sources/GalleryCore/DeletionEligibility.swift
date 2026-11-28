@@ -1,22 +1,52 @@
 import Foundation
 
+/// How the resource Photos holds now for a role compares with the one its renditions were made from.
+public enum PhotosResourceMatch: Equatable, Sendable {
+    case same
+    case different
+    case unknown
+
+    /// `renditions` are the item's renditions of one role; each must have been made from these bytes.
+    public static func content(sha256: String?, renditions: [Rendition]) -> PhotosResourceMatch {
+        guard let sha256, !renditions.isEmpty else { return .unknown }
+        let current = sha256.lowercased()
+        return renditions.allSatisfy { $0.originalSHA256.lowercased() == current } ? .same : .different
+    }
+
+    /// Cheap and one-sided: a different size proves a change, the same size proves nothing.
+    public static func size(_ bytes: Int64?, renditions: [Rendition]) -> PhotosResourceMatch {
+        guard let bytes, !renditions.isEmpty else { return .unknown }
+        return renditions.allSatisfy { $0.originalSize == bytes } ? .same : .different
+    }
+}
+
+public enum DeletionStage: Sendable {
+    /// Offering items: only a resource known to differ blocks, since the last check reads each in full.
+    case listing
+    /// Right before Photos is asked: every resource must be shown to hold the bytes converted.
+    case beforeDelete
+}
+
 public struct DeletionFacts: Sendable {
+    public var stage: DeletionStage
     public var assetExists: Bool
-    public var assetModifiedAt: Date?
     public var assetHasEdit: Bool
+    public var photosResources: [RenditionRole: PhotosResourceMatch]
     public var masterExists: [RenditionRole: Bool]
     public var masterHashMatches: [RenditionRole: Bool]
 
     public init(
+        stage: DeletionStage,
         assetExists: Bool,
-        assetModifiedAt: Date?,
         assetHasEdit: Bool,
+        photosResources: [RenditionRole: PhotosResourceMatch],
         masterExists: [RenditionRole: Bool],
         masterHashMatches: [RenditionRole: Bool]
     ) {
+        self.stage = stage
         self.assetExists = assetExists
-        self.assetModifiedAt = assetModifiedAt
         self.assetHasEdit = assetHasEdit
+        self.photosResources = photosResources
         self.masterExists = masterExists
         self.masterHashMatches = masterHashMatches
     }
@@ -30,8 +60,10 @@ public enum Eligibility: Equatable, Sendable {
 
 public enum DeletionEligibility {
     /// Anything the facts do not vouch for blocks: a role missing from `masterExists` or
-    /// `masterHashMatches` counts as missing or damaged, and an unknown modification date as
-    /// changed. Deleting the asset also deletes its unedited original, so a copy of that must exist.
+    /// `masterHashMatches` counts as missing or damaged, and one missing from `photosResources` as
+    /// unknown, which blocks before deleting. Photos' modification date is not used: iOS moves it
+    /// with no change to the video. Deleting the asset also deletes its unedited original, so a
+    /// copy of that must exist.
     public static func evaluate(_ s: Sidecar, facts: DeletionFacts) -> Eligibility {
         if s.trashedAt != nil {
             return .blocked("in Recently Deleted")
@@ -48,12 +80,12 @@ public enum DeletionEligibility {
         if s.renditions.contains(where: { !isVerified($0) }) {
             return .blocked("not verified")
         }
-        guard let modified = facts.assetModifiedAt,
-              !s.renditions.contains(where: { rendition in
-                  guard let verifiedAt = rendition.verification?.verifiedAt else { return false }
-                  return modified > verifiedAt
-              }) else {
-            return .blocked("changed in Photos since it was verified")
+        let resources = s.renditions.map { facts.photosResources[$0.role] ?? .unknown }
+        if resources.contains(.different) {
+            return .blocked("changed in Photos since it was converted — convert it again")
+        }
+        if facts.stage == .beforeDelete, resources.contains(.unknown) {
+            return .blocked("its original could not be read from Photos")
         }
         if s.renditions.contains(where: { facts.masterExists[$0.role] != true }) {
             return .blocked("converted file is missing")

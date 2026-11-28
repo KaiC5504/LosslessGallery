@@ -38,9 +38,9 @@ private struct FoundSize: Sendable {
     let bytes: Int64?
 }
 
-private struct KnownEdit {
+private struct KnownVersion {
     let modified: Date?
-    let hasEdit: Bool
+    let version: PhotosVersion
 }
 
 /// Every video once, from Photos and from the vault index, kept current as either changes.
@@ -83,9 +83,9 @@ final class LibraryModel: ObservableObject {
     private var sidecars: [Sidecar] = []
     /// The item each Photos video converts into, an untrashed one when there are two.
     private var sidecarsByPhoto: [String: Sidecar] = [:]
-    /// Reading an asset's resources is too slow to repeat per tile and render; an edit always
-    /// changes the modification date.
-    private var knownEdits: [String: KnownEdit] = [:]
+    /// Reading an asset's resources is too slow to repeat per tile and render. Any change to them
+    /// moves the modification date; iOS also moves it on its own, which only costs a fresh read.
+    private var knownVersions: [String: KnownVersion] = [:]
     /// `entries` without the filter, which album counts and covers ignore.
     private var allEntries: [LibraryEntry] = []
     private var photosSubscription: AnyCancellable?
@@ -149,13 +149,13 @@ final class LibraryModel: ObservableObject {
     private func photosVersion(of asset: PHAsset) -> PhotosVersion {
         let id = asset.localIdentifier
         let modified = asset.modificationDate
-        if let known = knownEdits[id], known.modified == modified {
-            return PhotosVersion(hasEdit: known.hasEdit, modifiedAt: modified)
+        if let known = knownVersions[id], known.modified == modified {
+            return known.version
         }
-        // The same test the queue uses to decide whether an edited video is converted too.
-        let hasEdit = OriginalReader.resource(for: asset, role: .edited) != nil
-        knownEdits[id] = KnownEdit(modified: modified, hasEdit: hasEdit)
-        return PhotosVersion(hasEdit: hasEdit, modifiedAt: modified)
+        // The same reading the queue judges by.
+        let version = OriginalReader.photosVersion(of: asset)
+        knownVersions[id] = KnownVersion(modified: modified, version: version)
+        return version
     }
 
     func playableMaster(of sidecar: Sidecar) -> (url: URL, rendition: Rendition)? {
@@ -255,7 +255,7 @@ final class LibraryModel: ObservableObject {
         }
         assets = byID
         knownSizes = knownSizes.filter { byID[$0.key] != nil }
-        knownEdits = knownEdits.filter { byID[$0.key] != nil }
+        knownVersions = knownVersions.filter { byID[$0.key] != nil }
         for id in changed {
             knownSizes[id] = nil
         }

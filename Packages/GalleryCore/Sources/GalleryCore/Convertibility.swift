@@ -74,11 +74,12 @@ public enum ConvertibilityRule {
 public struct PhotosVersion: Equatable, Sendable {
     /// Photos has an edited video besides the original.
     public var hasEdit: Bool
-    public var modifiedAt: Date?
+    /// The byte size of each resource Photos holds now; a role missing here has an unknown size.
+    public var sizes: [RenditionRole: Int64]
 
-    public init(hasEdit: Bool, modifiedAt: Date?) {
+    public init(hasEdit: Bool, sizes: [RenditionRole: Int64]) {
         self.hasEdit = hasEdit
-        self.modifiedAt = modifiedAt
+        self.sizes = sizes
     }
 
     /// The renditions a conversion of this video makes, the original first.
@@ -91,20 +92,22 @@ public struct PhotosVersion: Equatable, Sendable {
 /// copy in the vault, so the queue, the Convert sheet and the grid's seal all ask this.
 public enum ConversionCoverage {
     /// The vault holds a conversion of `role` (not a copy stored untouched) that passed its check
-    /// no earlier than the video last changed in Photos, the date rule deletion uses. An unknown
-    /// modification date counts as changed. A trashed item counts as not converted: converting
-    /// it again is how the owner keeps it.
-    public static func isConverted(_ role: RenditionRole, in sidecar: Sidecar?, modifiedAt: Date?) -> Bool {
-        guard let sidecar, sidecar.trashedAt == nil, let modifiedAt else { return false }
+    /// and was made from a resource the size of the one Photos holds now. An unknown current size
+    /// counts as the same, so missing information never queues hours of converting again; deleting
+    /// reads the original in full anyway. Photos' modification date is not used: iOS moves it with
+    /// no change to the video. A trashed item counts as not converted: converting it again is how
+    /// the owner keeps it.
+    public static func isConverted(_ role: RenditionRole, in sidecar: Sidecar?, currentSize: Int64?) -> Bool {
+        guard let sidecar, sidecar.trashedAt == nil else { return false }
         return sidecar.renditions.contains { rendition in
-            guard rendition.role == role, let verification = rendition.verification else { return false }
-            return isConversion(rendition) && verification.verifiedAt >= modifiedAt
+            guard rendition.role == role, isConversion(rendition) else { return false }
+            return currentSize.map { $0 == rendition.originalSize } ?? true
         }
     }
 
     /// The renditions Photos has now that the vault holds no current conversion of, original first.
     public static func rolesToConvert(sidecar: Sidecar?, photos: PhotosVersion) -> [RenditionRole] {
-        photos.roles.filter { !isConverted($0, in: sidecar, modifiedAt: photos.modifiedAt) }
+        photos.roles.filter { !isConverted($0, in: sidecar, currentSize: photos.sizes[$0]) }
     }
 
     /// Every current rendition is converted. With the video gone from Photos (`photos` nil) the

@@ -115,8 +115,14 @@ final class ConversionCoverageTests: XCTestCase {
         return made
     }
 
-    private func photos(edited: Bool = false, modifiedSecondsBeforeCheck: TimeInterval = 600) -> PhotosVersion {
-        PhotosVersion(hasEdit: edited, modifiedAt: verifiedAt.addingTimeInterval(-modifiedSecondsBeforeCheck))
+    private let convertedFromSize = Fixtures.rendition().originalSize
+
+    /// Photos holds, by default, the very resources the fixtures were converted from.
+    private func photos(edited: Bool = false, sizes: [RenditionRole: Int64]? = nil) -> PhotosVersion {
+        let same: [RenditionRole: Int64] = edited
+            ? [.original: convertedFromSize, .edited: convertedFromSize]
+            : [.original: convertedFromSize]
+        return PhotosVersion(hasEdit: edited, sizes: sizes ?? same)
     }
 
     func testNothingInTheVaultNeedsEveryRendition() {
@@ -149,21 +155,32 @@ final class ConversionCoverageTests: XCTestCase {
         XCTAssertTrue(ConversionCoverage.isFullyConverted(s, photos: photos(edited: true)))
     }
 
-    func testAChangeInPhotosAfterTheCheckNeedsConvertingAgain() {
-        let s = sidecar([rendition(.original)])
-        let changed = photos(modifiedSecondsBeforeCheck: -1)
-        XCTAssertEqual(ConversionCoverage.rolesToConvert(sidecar: s, photos: changed), [.original])
-        XCTAssertFalse(ConversionCoverage.isFullyConverted(s, photos: changed))
+    // Photos moves an asset's modification date on its own, so the date of the check says nothing.
+    func testAConversionCheckedLongAgoStaysConverted() {
+        let s = sidecar([rendition(.original, verifiedAt: Fixtures.captureDate),
+                         rendition(.edited, verifiedAt: Fixtures.captureDate)])
+        XCTAssertTrue(ConversionCoverage.isFullyConverted(s, photos: photos(edited: true)))
     }
 
-    func testAChangeAtTheSameSecondAsTheCheckStillCounts() {
-        let s = sidecar([rendition(.original)])
-        XCTAssertTrue(ConversionCoverage.isFullyConverted(s, photos: photos(modifiedSecondsBeforeCheck: 0)))
+    func testADifferentSizeInPhotosNeedsThatRoleConvertedAgain() {
+        let s = sidecar([rendition(.original), rendition(.edited)])
+        let originalChanged = photos(edited: true, sizes: [.original: convertedFromSize + 1, .edited: convertedFromSize])
+        XCTAssertEqual(ConversionCoverage.rolesToConvert(sidecar: s, photos: originalChanged), [.original])
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(s, photos: originalChanged))
+
+        let editChanged = photos(edited: true, sizes: [.original: convertedFromSize, .edited: convertedFromSize - 1])
+        XCTAssertEqual(ConversionCoverage.rolesToConvert(sidecar: s, photos: editChanged), [.edited])
     }
 
-    func testUnknownModificationDateCountsAsChanged() {
+    func testAnUnknownSizeKeepsTheConversion() {
+        let s = sidecar([rendition(.original), rendition(.edited)])
+        XCTAssertTrue(ConversionCoverage.isFullyConverted(s, photos: photos(edited: true, sizes: [:])))
+        XCTAssertTrue(ConversionCoverage.isFullyConverted(s, photos: photos(edited: true, sizes: [.edited: convertedFromSize])))
+    }
+
+    func testAnEditWithoutAnEditedRenditionIsQueuedWhateverTheSizes() {
         let s = sidecar([rendition(.original)])
-        XCTAssertFalse(ConversionCoverage.isFullyConverted(s, photos: PhotosVersion(hasEdit: false, modifiedAt: nil)))
+        XCTAssertEqual(ConversionCoverage.rolesToConvert(sidecar: s, photos: photos(edited: true, sizes: [:])), [.edited])
     }
 
     func testFailedOrUncheckedConversionDoesNotCount() {

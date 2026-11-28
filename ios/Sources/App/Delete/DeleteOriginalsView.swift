@@ -7,9 +7,9 @@ import GalleryCore
 import GalleryStore
 
 /// The only place in the app that deletes originals from Photos. The list is a preview: when
-/// the owner asks to delete, every selected item is checked again from live state (Photos, the
-/// index, each master read in full against its hash), and only what still passes goes to
-/// Photos, which asks the owner to confirm. Vault masters are only ever read here.
+/// the owner asks to delete, every selected item is checked again from live state (the index,
+/// each master and each original in Photos read in full against its hash), and only what still
+/// passes goes to Photos, which asks the owner to confirm. Vault masters are only ever read here.
 struct DeleteOriginalsView: View {
     @EnvironmentObject private var environment: AppEnvironment
 
@@ -103,7 +103,7 @@ private struct DeleteOriginalsScreen: View {
         case .checking(let done, let total):
             Section {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Checking the converted files")
+                    Text("Reading the converted files and the originals")
                     ProgressView(value: Double(done), total: Double(max(total, 1)))
                     Text("\(DeleteFormat.bytes(done)) of \(DeleteFormat.bytes(total))")
                         .font(.footnote)
@@ -162,8 +162,8 @@ private struct DeleteOriginalsScreen: View {
             } header: {
                 Text("Ready to delete")
             } footer: {
-                Text("Before Photos asks you to confirm, each selected video is checked again: "
-                     + "its original in Photos, and every converted file read in full against its SHA-256.")
+                Text("Before Photos asks you to confirm, each selected video is checked again: its original "
+                     + "in Photos and every converted file are read in full against their SHA-256.")
             }
             .disabled(model.isRunning)
         }
@@ -361,9 +361,9 @@ private final class DeleteOriginalsModel: ObservableObject {
         }
         let names = Dictionary((eligible + blocked).map { ($0.id, $0.sidecar.originalFilename) },
                                uniquingKeysWith: { first, _ in first })
-        let check = Task.detached(priority: .userInitiated) { () throws -> DeletionEvaluation in
-            let checked = try DeletionChecks.checkMasters(of: ids, database: database, layout: layout,
-                                                          progress: progress)
+        let check = Task.detached(priority: .userInitiated) { () async throws -> DeletionEvaluation in
+            let checked = try await DeletionChecks.checkFiles(of: ids, database: database, layout: layout,
+                                                              progress: progress)
             try Task.checkCancellation()
             let found = Set(checked.map(\.record.sidecar.itemID))
             let missing = ids.subtracting(found).map { names[$0] ?? $0.uuidString }.sorted()
@@ -531,6 +531,16 @@ private struct DeletionCheckedItem: Sendable {
     /// In the order of the sidecar's renditions; nil where the name would leave the folder.
     let masterURLs: [URL?]
     let hashMatches: [RenditionRole: Bool]
+    /// Each role's resource in Photos, read in full and compared by SHA-256.
+    let originals: [RenditionRole: PhotosResourceMatch]
+}
+
+private struct OriginalToRead {
+    let role: RenditionRole
+    let renditions: [Rendition]
+    let resource: PHAssetResource?
+    /// For progress only.
+    let size: Int64
 }
 
 private struct DeletionEvaluation: Sendable {
@@ -681,9 +691,9 @@ private enum DeletionChecks {
                     playableMaster = url
                 }
             }
-            let facts = DeletionFacts(assetExists: true, assetModifiedAt: asset.modificationDate,
-                                      assetHasEdit: hasEdit(asset), masterExists: exists,
-                                      masterHashMatches: sizeMatches)
+            let facts = DeletionFacts(stage: .listing, assetExists: true, assetHasEdit: hasEdit(asset),
+                                      photosResources: resourcesBySize(of: record.sidecar, asset: asset),
+                                      masterExists: exists, masterHashMatches: sizeMatches)
             var compare: DeletionCompareTarget?
             if let playable, let playableMaster {
                 compare = DeletionCompareTarget(itemID: record.sidecar.itemID, asset: asset,
@@ -696,22 +706,34 @@ private enum DeletionChecks {
         }
     }
 
-    /// Reads the index afresh and hashes every master of the chosen items. A master that cannot
-    /// be read counts as not matching.
-    static func checkMasters(of itemIDs: Set<UUID>, database: GalleryDatabase, layout: VaultLayout,
-                             progress: (Int64, Int64) -> Void) throws -> [DeletionCheckedItem] {
+    /// Reads the index afresh, hashes every master of the chosen items, and then every Photos
+    /// resource they were made from. A master that cannot be read counts as not matching, an
+    /// original that cannot be read as unknown, which blocks.
+    static func checkFiles(of itemIDs: Set<UUID>, database: GalleryDatabase, layout: VaultLayout,
+                           progress: (Int64, Int64) -> Void) async throws -> [DeletionCheckedItem] {
         let records = try database.items().filter { itemIDs.contains($0.sidecar.itemID) }
         let urls = records.map { record in
             record.sidecar.renditions.map { masterURL(of: $0, in: record, layout: layout) }
         }
-        let total = urls.joined().reduce(Int64(0)) { sum, url in
+        let assets = fetchAssets(records.compactMap(\.sidecar.photosLocalIdentifier))
+        let originals = records.map { record -> [OriginalToRead] in
+            guard let asset = record.sidecar.photosLocalIdentifier.flatMap({ assets[$0] }) else { return [] }
+            return roles(of: record.sidecar).map { role in
+                let renditions = record.sidecar.renditions.filter { $0.role == role }
+                let resource = OriginalReader.resource(for: asset, role: role)
+                let size = resource.flatMap(OriginalReader.fileSize(of:)) ?? renditions.first?.originalSize ?? 0
+                return OriginalToRead(role: role, renditions: renditions, resource: resource, size: size)
+            }
+        }
+        let masterBytes = urls.joined().reduce(Int64(0)) { sum, url in
             sum + (url.flatMap(fileSize(at:)) ?? 0)
         }
+        let total = originals.joined().reduce(masterBytes) { $0 + $1.size }
         var done: Int64 = 0
         var reported: Int64 = 0
         progress(0, total)
 
-        var checked: [DeletionCheckedItem] = []
+        var masterMatches: [[RenditionRole: Bool]] = []
         for (record, masterURLs) in zip(records, urls) {
             var matches: [RenditionRole: Bool] = [:]
             for (rendition, url) in zip(record.sidecar.renditions, masterURLs) {
@@ -734,10 +756,59 @@ private enum DeletionChecks {
                 }
                 matches[rendition.role] = (matches[rendition.role] ?? true) && matched
             }
-            checked.append(DeletionCheckedItem(record: record, masterURLs: masterURLs, hashMatches: matches))
+            masterMatches.append(matches)
+        }
+
+        var checked: [DeletionCheckedItem] = []
+        for ((record, masterURLs), (matches, toRead)) in zip(zip(records, urls), zip(masterMatches, originals)) {
+            var found: [RenditionRole: PhotosResourceMatch] = [:]
+            for original in toRead {
+                // The resource it was made from has gone, as when an edit is reverted in Photos.
+                guard let resource = original.resource else {
+                    found[original.role] = .different
+                    continue
+                }
+                do {
+                    let digest = try await originalSHA256(of: resource) { count in
+                        done += Int64(count)
+                        if done - reported >= progressStep {
+                            reported = done
+                            progress(done, total)
+                        }
+                    }
+                    found[original.role] = PhotosResourceMatch.content(sha256: digest, renditions: original.renditions)
+                } catch {
+                    if error is CancellationError || Task.isCancelled {
+                        throw CancellationError()
+                    }
+                    found[original.role] = .unknown
+                }
+            }
+            checked.append(DeletionCheckedItem(record: record, masterURLs: masterURLs, hashMatches: matches,
+                                               originals: found))
         }
         progress(done, total)
         return checked
+    }
+
+    static func roles(of sidecar: Sidecar) -> [RenditionRole] {
+        var seen: Set<RenditionRole> = []
+        return sidecar.renditions.map(\.role).filter { seen.insert($0).inserted }
+    }
+
+    /// The list's stand-in for reading every original: a size that differs from the one converted
+    /// proves a change, and the same size waits for the full read before deleting.
+    static func resourcesBySize(of sidecar: Sidecar, asset: PHAsset) -> [RenditionRole: PhotosResourceMatch] {
+        var found: [RenditionRole: PhotosResourceMatch] = [:]
+        for role in roles(of: sidecar) {
+            guard let resource = OriginalReader.resource(for: asset, role: role) else {
+                found[role] = .different
+                continue
+            }
+            found[role] = PhotosResourceMatch.size(OriginalReader.fileSize(of: resource),
+                                                   renditions: sidecar.renditions.filter { $0.role == role })
+        }
+        return found
     }
 
     /// The last word before Photos is asked. The sidecar must be the one that was hashed, its file
@@ -774,9 +845,16 @@ private enum DeletionChecks {
                 let found = url.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
                 exists[rendition.role] = (exists[rendition.role] ?? true) && found
             }
-            let facts = DeletionFacts(assetExists: asset != nil, assetModifiedAt: asset?.modificationDate,
-                                      assetHasEdit: asset.map(hasEdit) ?? false, masterExists: exists,
-                                      masterHashMatches: item.hashMatches)
+            // The originals were read before this fetch, so a size that has moved since still blocks.
+            var resources = item.originals
+            if let asset {
+                for (role, now) in resourcesBySize(of: sidecar, asset: asset) where now == .different {
+                    resources[role] = .different
+                }
+            }
+            let facts = DeletionFacts(stage: .beforeDelete, assetExists: asset != nil,
+                                      assetHasEdit: asset.map(hasEdit) ?? false, photosResources: resources,
+                                      masterExists: exists, masterHashMatches: item.hashMatches)
             switch eligibility(of: sidecar, asset: asset, facts: facts, converting: converting) {
             case .blocked(let reason):
                 kept.append(DeletionKeptItem(name: name, reason: reason))
@@ -902,6 +980,19 @@ private enum DeletionChecks {
             guard count > 0 else { break }
             onChunk(count)
         }
+        return stream.finalizeHex()
+    }
+
+    /// Through the same local-only reader the conversion used, so an original in iCloud fails
+    /// instead of downloading.
+    private static func originalSHA256(of resource: PHAssetResource, onChunk: (Int) -> Void) async throws -> String {
+        var stream = SHA256Stream()
+        for try await piece in OriginalReader.chunks(of: resource) {
+            try Task.checkCancellation()
+            stream.update(piece)
+            onChunk(piece.count)
+        }
+        try Task.checkCancellation()
         return stream.finalizeHex()
     }
 }

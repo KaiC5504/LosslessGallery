@@ -214,8 +214,7 @@ actor JobRunner {
         do {
             for asset in assets {
                 let filename = OriginalReader.resource(for: asset, role: .original)?.originalFilename ?? "Video"
-                let photos = PhotosVersion(hasEdit: OriginalReader.resource(for: asset, role: .edited) != nil,
-                                           modifiedAt: asset.modificationDate)
+                let photos = OriginalReader.photosVersion(of: asset)
                 let sidecar = try database.item(photosLocalIdentifier: asset.localIdentifier)?.sidecar
                 let roles = ConversionCoverage.rolesToConvert(sidecar: sidecar, photos: photos)
                 if roles.isEmpty {
