@@ -64,6 +64,18 @@ final class VaultLayoutTests: XCTestCase {
                         .deletingLastPathComponent().path, folder.path)
     }
 
+    func testMasterNamedInASidecarLivesBesideIt() {
+        XCTAssertEqual(layout.masterURL(named: "IMG_1188-3f2a9c1e.mp4",
+                                        besideSidecarAt: "2026/2026-06/IMG_1188-3f2a9c1e.json")?.path,
+                       root.appendingPathComponent("2026/2026-06/IMG_1188-3f2a9c1e.mp4").path)
+    }
+
+    func testMasterNameCannotReachOutsideItsFolder() {
+        for name in ["", ".", "..", "../x.mp4", "a/b.mp4"] {
+            XCTAssertNil(layout.masterURL(named: name, besideSidecarAt: "2026/2026-06/a.json"), name)
+        }
+    }
+
     func testUndatedSidecarLivesInUndated() {
         let s = Fixtures.sidecar(captureDate: nil)
         XCTAssertEqual(layout.sidecarURL(for: s).deletingLastPathComponent().lastPathComponent, "undated")

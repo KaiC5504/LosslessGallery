@@ -50,6 +50,16 @@ public struct VaultLayout: Sendable {
             .appendingPathExtension(fileExtension)
     }
 
+    /// Where a rendition's master is, given the sidecar's path relative to the root. Sidecars
+    /// can be edited in Files, so a name that would reach outside the folder gives nil.
+    public func masterURL(named masterFilename: String, besideSidecarAt sidecarRelativePath: String) -> URL? {
+        let name = masterFilename
+        guard !name.isEmpty, !name.contains("/"), name != ".", name != ".." else { return nil }
+        return root.appendingPathComponent(sidecarRelativePath)
+            .deletingLastPathComponent()
+            .appendingPathComponent(name)
+    }
+
     private static let maxStemLength = 60
 
     private static func sanitized(_ c: Character) -> Character {
