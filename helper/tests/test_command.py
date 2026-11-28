@@ -1,3 +1,5 @@
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -170,3 +172,62 @@ def test_svtav1_samples_share_the_thread_budget():
     cmd = sample_command(TOOLS, make_info(), SRC, (0.0, 3.0), [(Path("a.mp4"), 29), (Path("b.mp4"), 26)], "libsvtav1", 8)
     assert [after(g, "-svtav1-params") for g in outputs(cmd)] == ["lp=4", "lp=4"]
     assert "-hwaccel" not in cmd
+
+
+@pytest.mark.parametrize("encoder", ["libsvtav1", "av1_nvenc", "av1_qsv", "av1_amf"])
+def test_the_encoder_keeps_the_originals_frame_times(encoder):
+    cmd = build_command(TOOLS, make_info(), SRC, DST, encoder, 28, 8)
+    assert after(cmd, "-enc_time_base") == "demux"
+    sample = sample_command(TOOLS, make_info(), SRC, (0.0, 3.0), [(Path("a.mp4"), 28)], encoder, 8)
+    assert after(sample, "-enc_time_base") == "demux"
+
+
+FFMPEG, FFPROBE = shutil.which("ffmpeg"), shutil.which("ffprobe")
+
+
+def _decode_paths() -> list[tuple[str, bool]]:
+    from lgallery_helper.ffmpeg import Tools as RealTools, _lists_encoder, _test_encode
+
+    if FFMPEG is None or FFPROBE is None:
+        return []
+    tools = RealTools(Path(FFMPEG), Path(FFPROBE))
+    paths = [("libsvtav1", False)] if _lists_encoder(tools, "libsvtav1") else []
+    if _test_encode(tools, "av1_nvenc"):
+        paths += [("av1_nvenc", True), ("av1_nvenc", False)]
+    return paths
+
+
+def _frame_times(path: Path) -> list[float]:
+    out = subprocess.run(
+        [FFPROBE, "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=best_effort_timestamp_time",
+         "-of", "csv=p=0", str(path)], capture_output=True, text=True, check=True,
+    ).stdout
+    return [float(t.strip(",")) for t in out.split()]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("encoder,gpu_decode", _decode_paths())
+def test_a_real_encode_keeps_every_frame_time_of_a_variable_frame_timing_original(tmp_path, encoder, gpu_decode):
+    from lgallery_helper.encode import _run_encode
+    from lgallery_helper.ffmpeg import find_tools, probe
+
+    # Frame gaps of 20 to 40 ms in a microsecond timebase, like a real iPhone original: on the
+    # encoder's default 1/frame-rate grid most frames moved by several milliseconds.
+    src, dst = tmp_path / "vfr.mp4", tmp_path / "out.mp4"
+    subprocess.run(
+        [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+         "testsrc2=size=640x360:rate=30:duration=4",
+         "-vf", "settb=1/1000000,setpts='(N/30+if(eq(mod(N,3),1),-0.0133,0)+if(eq(mod(N,7),4),0.007,0))/TB'",
+         "-fps_mode", "passthrough", "-enc_time_base", "1/1000000", "-c:v", "libx264", "-bf", "2",
+         "-pix_fmt", "yuv420p", "-video_track_timescale", "1000000", str(src)],
+        check=True,
+    )
+    source = _frame_times(src)
+    gaps = [b - a for a, b in zip(source, source[1:])]
+    assert min(gaps) < 0.025 and max(gaps) > 0.04, "the generated original should have uneven frame timing"
+
+    tools = find_tools()
+    _run_encode(build_command(tools, probe(src), src, dst, encoder, 30, 4, gpu_decode=gpu_decode), 4, {}, None)
+    result = _frame_times(dst)
+    assert len(result) == len(source)
+    assert max(abs(a - b) for a, b in zip(result, source)) < 0.001

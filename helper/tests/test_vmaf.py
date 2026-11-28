@@ -203,9 +203,9 @@ def test_a_real_video_with_variable_frame_timing_is_scored_frame_for_frame(tmp_p
     ref, dist = tmp_path / "ref.mov", tmp_path / "dist.mp4"
     run = lambda *a: subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *a], check=True)
     run("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=6",
-        "-vf", "setpts='(N+if(eq(mod(N,3),1),-0.4,0)+if(eq(mod(N,5),2),0.25,0))/30/TB'",
-        "-fps_mode", "passthrough", "-c:v", "libx264", "-bf", "2", "-pix_fmt", "yuv420p",
-        "-video_track_timescale", "1000", str(ref))
+        "-vf", "settb=1/1000000,setpts='(N/30+if(eq(mod(N,3),1),-0.0133,0)+if(eq(mod(N,7),4),0.007,0))/TB'",
+        "-fps_mode", "passthrough", "-enc_time_base", "1/1000000", "-c:v", "libx264", "-bf", "2",
+        "-pix_fmt", "yuv420p", "-video_track_timescale", "1000000", str(ref))
     run("-i", str(ref), "-c:v", "libx264", "-crf", "16", "-fps_mode", "passthrough",
         "-video_track_timescale", "60", str(dist))
     result = vmaf.score(find_tools(), dist, ref, threads=2, subsample=1)

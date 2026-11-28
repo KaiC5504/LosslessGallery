@@ -134,7 +134,9 @@ def _video_args(
         cmd += ["-vf", "scale_cuda=format=p010le"]
     else:
         cmd += ["-pix_fmt", "yuv420p10le" if encoder == "libsvtav1" else "p010le"]
-    cmd += ["-g", "300", "-fps_mode", "passthrough"]
+    # Without enc_time_base the encoder works on a 1/frame-rate grid, which moves every frame of
+    # a variable-frame-timing original by up to half a frame; the phone checks each frame's time.
+    cmd += ["-g", "300", "-fps_mode", "passthrough", "-enc_time_base", "demux"]
     for flag, value in (
         ("-color_primaries", info.color_primaries),
         ("-color_trc", info.color_trc),
