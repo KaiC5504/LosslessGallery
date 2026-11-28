@@ -12,6 +12,20 @@ public enum RenditionRole: String, Codable, Equatable, Sendable {
     case original, edited
 }
 
+/// Proof that the PC holds a byte-identical copy of the original video.
+public struct OriginalBackup: Codable, Equatable, Sendable {
+    public var pcName: String
+    /// Lowercase hex of the original.
+    public var sha256: String
+    public var backedUpAt: Date
+
+    public init(pcName: String, sha256: String, backedUpAt: Date) {
+        self.pcName = pcName
+        self.sha256 = sha256
+        self.backedUpAt = backedUpAt
+    }
+}
+
 public struct Sidecar: Codable, Equatable, Sendable {
     public static let currentSchema = 1
 
@@ -27,6 +41,9 @@ public struct Sidecar: Codable, Equatable, Sendable {
     public var isFavorite: Bool
     public var mediaKind: MediaKind
     public var renditions: [Rendition]
+    /// Titles of the Photos albums the original was in when it was last seen there.
+    public var albums: [String]?
+    public var trashedAt: Date?
 
     public init(
         schemaVersion: Int = Sidecar.currentSchema,
@@ -40,7 +57,9 @@ public struct Sidecar: Codable, Equatable, Sendable {
         cameraModel: String? = nil,
         isFavorite: Bool = false,
         mediaKind: MediaKind,
-        renditions: [Rendition]
+        renditions: [Rendition],
+        albums: [String]? = nil,
+        trashedAt: Date? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.itemID = itemID
@@ -54,6 +73,8 @@ public struct Sidecar: Codable, Equatable, Sendable {
         self.isFavorite = isFavorite
         self.mediaKind = mediaKind
         self.renditions = renditions
+        self.albums = albums
+        self.trashedAt = trashedAt
     }
 }
 
@@ -75,6 +96,7 @@ public struct Rendition: Codable, Equatable, Sendable {
     public var frameCount: Int
     public var originalDeletedAt: Date?
     public var verification: VerificationRecord?
+    public var originalBackup: OriginalBackup?
 
     public init(
         role: RenditionRole,
@@ -90,7 +112,8 @@ public struct Rendition: Codable, Equatable, Sendable {
         durationSeconds: Double,
         frameCount: Int,
         originalDeletedAt: Date? = nil,
-        verification: VerificationRecord? = nil
+        verification: VerificationRecord? = nil,
+        originalBackup: OriginalBackup? = nil
     ) {
         self.role = role
         self.masterFilename = masterFilename
@@ -106,6 +129,7 @@ public struct Rendition: Codable, Equatable, Sendable {
         self.frameCount = frameCount
         self.originalDeletedAt = originalDeletedAt
         self.verification = verification
+        self.originalBackup = originalBackup
     }
 }
 

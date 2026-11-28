@@ -67,6 +67,40 @@ final class LibraryMergeTests: XCTestCase {
         XCTAssertEqual(LibraryEntry.converted(s, originalStillInPhotos: false).durationSeconds, 60.5)
     }
 
+    func testTrashedSidecarIsLeftOut() {
+        var trashed = sidecar(1, photosID: nil, date: Fixtures.captureDate)
+        trashed.trashedAt = Fixtures.captureDate
+        let kept = sidecar(2, photosID: nil, date: Fixtures.captureDate - day)
+        for filter in LibraryFilter.allCases {
+            let entries = LibraryMerge.merge(photos: [], vault: [trashed, kept], filter: filter)
+            XCTAssertFalse(entries.contains(.converted(trashed, originalStillInPhotos: false)), "\(filter)")
+        }
+        XCTAssertEqual(LibraryMerge.merge(photos: [], vault: [trashed, kept], filter: .all),
+                       [.converted(kept, originalStillInPhotos: false)])
+    }
+
+    func testTrashedItemWhoseOriginalIsStillInPhotosShowsAsInPhotos() {
+        var trashed = sidecar(1, photosID: "P1", date: Fixtures.captureDate)
+        trashed.trashedAt = Fixtures.captureDate
+        let ref = photo("P1", Fixtures.captureDate)
+        XCTAssertEqual(LibraryMerge.merge(photos: [ref], vault: [trashed], filter: .all), [.inPhotos(ref)])
+        XCTAssertEqual(LibraryMerge.merge(photos: [ref], vault: [trashed], filter: .inPhotos), [.inPhotos(ref)])
+        XCTAssertEqual(LibraryMerge.merge(photos: [ref], vault: [trashed], filter: .converted), [])
+    }
+
+    func testByteSizeOfEachKindOfEntry() {
+        let sized = PhotoRef(localIdentifier: "P1", captureDate: nil, durationSeconds: 1, byteSize: 7_000)
+        XCTAssertEqual(LibraryEntry.inPhotos(sized).byteSize, 7_000)
+        XCTAssertNil(LibraryEntry.inPhotos(photo("P2", nil)).byteSize)
+
+        let both = Fixtures.sidecar(renditions: [
+            Fixtures.rendition(role: .original, masterSize: 1_000),
+            Fixtures.rendition(role: .edited, masterSize: 250),
+        ])
+        XCTAssertEqual(LibraryEntry.converted(both, originalStillInPhotos: true).byteSize, 1_250)
+        XCTAssertNil(LibraryEntry.converted(Fixtures.sidecar(renditions: []), originalStillInPhotos: true).byteSize)
+    }
+
     func testPlayableRenditionPrefersEdited() {
         let original = Fixtures.rendition(role: .original, masterFilename: "a.mov")
         let edited = Fixtures.rendition(role: .edited, masterFilename: "a.edited.mp4")

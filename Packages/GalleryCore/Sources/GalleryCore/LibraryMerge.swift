@@ -5,11 +5,13 @@ public struct PhotoRef: Equatable, Sendable {
     public var localIdentifier: String
     public var captureDate: Date?
     public var durationSeconds: Double
+    public var byteSize: Int64?
 
-    public init(localIdentifier: String, captureDate: Date?, durationSeconds: Double) {
+    public init(localIdentifier: String, captureDate: Date?, durationSeconds: Double, byteSize: Int64? = nil) {
         self.localIdentifier = localIdentifier
         self.captureDate = captureDate
         self.durationSeconds = durationSeconds
+        self.byteSize = byteSize
     }
 }
 
@@ -37,6 +39,15 @@ public enum LibraryEntry: Equatable, Identifiable, Sendable {
         case .converted(let sidecar, _): return sidecar.playableRendition?.durationSeconds ?? 0
         }
     }
+
+    /// For a converted item, what its masters take on this phone.
+    public var byteSize: Int64? {
+        switch self {
+        case .inPhotos(let photo): return photo.byteSize
+        case .converted(let sidecar, _):
+            return sidecar.renditions.isEmpty ? nil : sidecar.renditions.reduce(0) { $0 + $1.masterSize }
+        }
+    }
 }
 
 public enum LibraryFilter: CaseIterable, Equatable, Sendable {
@@ -45,8 +56,10 @@ public enum LibraryFilter: CaseIterable, Equatable, Sendable {
 
 public enum LibraryMerge {
     /// Every video once: an asset that is in the vault shows as its vault item. Newest first,
-    /// undated last, ties by id so the order never shuffles between updates.
-    public static func merge(photos: [PhotoRef], vault: [Sidecar], filter: LibraryFilter) -> [LibraryEntry] {
+    /// undated last, ties by id so the order never shuffles between updates. A trashed item is
+    /// not listed; if its original is still in Photos, that shows as an ordinary Photos video.
+    public static func merge(photos: [PhotoRef], vault allVault: [Sidecar], filter: LibraryFilter) -> [LibraryEntry] {
+        let vault = allVault.filter { $0.trashedAt == nil }
         let inPhotos = Set(photos.map(\.localIdentifier))
         let claimed = Set(vault.compactMap(\.photosLocalIdentifier))
 
@@ -63,7 +76,7 @@ public enum LibraryMerge {
         return entries.sorted(by: isOrderedBefore)
     }
 
-    private static func isOrderedBefore(_ a: LibraryEntry, _ b: LibraryEntry) -> Bool {
+    static func isOrderedBefore(_ a: LibraryEntry, _ b: LibraryEntry) -> Bool {
         switch (a.captureDate, b.captureDate) {
         case let (x?, y?) where x != y: return x > y
         case (.some, nil): return true
