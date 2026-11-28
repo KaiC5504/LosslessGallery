@@ -74,7 +74,7 @@ private struct StorageDashboard: View {
         }
         .confirmationDialog("Rebuild the index?", isPresented: $confirmingRebuild, titleVisibility: .visible,
                             presenting: rebuildPlan) { _ in
-            Button("Rebuild index", role: .destructive) {
+            Button("Rebuild index") {
                 rebuild()
             }
         } message: { plan in
@@ -170,8 +170,8 @@ private struct StorageDashboard: View {
             Text("Vault health")
         } footer: {
             Text("Check vault reads every file and compares it with the checksum saved when it was stored. "
-                 + "Rebuild index makes the library list again from the sidecar files. Neither changes a "
-                 + "file in the vault.")
+                 + "Rebuild index refreshes the library list from the sidecar files and removes nothing. "
+                 + "Neither changes a file in the vault.")
         }
     }
 
@@ -194,33 +194,22 @@ private struct StorageDashboard: View {
             return "Checked \(Self.count(check.fileCount, "file", "files")) on \(when)."
                 + (clean ? " Every file matches." : "")
         case .rebuild:
-            let kept = check.keptFromIndex > 0
-                ? " \(Self.count(check.keptFromIndex, "item", "items")) kept from the old index." : ""
-            return "Index rebuilt from \(Self.count(check.itemCount, "sidecar", "sidecars")) on \(when)." + kept
+            return "Index refreshed from \(Self.count(check.itemCount, "sidecar", "sidecars")) on \(when)."
         }
     }
 
     private static func rebuildMessage(_ plan: RebuildPlan) -> String {
-        var lines = ["The library list is made again from the \(count(plan.sidecarCount, "sidecar file", "sidecar files")) "
-                     + "in the vault."]
-        if !plan.indexReadable {
-            lines.append("The old index could not be read, so only items with a readable sidecar will be listed.")
-        } else if plan.keptFromIndex > 0 {
-            lines.append("\(count(plan.keptFromIndex, "item has", "items have")) no readable sidecar and will be "
-                         + "kept from the old index as they are.")
-        }
-        lines.append("No file in the vault is changed.")
-        return lines.joined(separator: " ")
+        let source = plan.sidecarCount == 1 ? "its sidecar file" : "their sidecar files"
+        return "\(count(plan.sidecarCount, "item", "items")) will be refreshed from \(source) in the vault. "
+            + "Nothing is removed from the library, and no file in the vault is changed."
     }
 
     private func planRebuild() {
         Task {
-            do {
-                rebuildPlan = try await health.planRebuild()
-                confirmingRebuild = true
-            } catch {
-                rebuildError = error.localizedDescription
-            }
+            // Nil means busy, or a scan failure that is now in the problems banner.
+            guard let plan = await health.planRebuild() else { return }
+            rebuildPlan = plan
+            confirmingRebuild = true
         }
     }
 

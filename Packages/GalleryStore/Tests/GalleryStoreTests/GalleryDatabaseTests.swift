@@ -35,6 +35,13 @@ final class GalleryDatabaseTests: XCTestCase {
             ])
     }
 
+    /// Stores fine, but this version's `SidecarCodec.decode` refuses it.
+    private func fromNewerApp(_ n: Int) -> Sidecar {
+        var future = sidecar(n, captured: nil)
+        future.schemaVersion = Sidecar.currentSchema + 1
+        return future
+    }
+
     private func job(_ n: Int, route: JobRoute = .pcAV1, state: JobState = .queued,
                      created: String = "2026-06-27T12:00:00Z") -> Job {
         Job(id: uuid(n), photosLocalIdentifier: "photos-\(n)", role: .original, route: route,
@@ -103,6 +110,66 @@ final class GalleryDatabaseTests: XCTestCase {
         try db.upsert(sidecar(1, captured: nil), sidecarRelativePath: "a.json")
         try db.rebuildIndex(from: [])
         XCTAssertEqual(try db.items(), [])
+    }
+
+    func testMergeIndexKeepsUnscannedRowsUpdatesScannedOnesAndAddsNewOnes() throws {
+        try db.upsert(sidecar(1, captured: "2026-06-01T10:00:00Z"), sidecarRelativePath: "kept.json")
+        try db.upsert(sidecar(2, captured: "2026-06-02T10:00:00Z"), sidecarRelativePath: "old.json")
+        try db.enqueue(job(1))
+
+        try db.mergeIndex(from: [
+            ScannedSidecar(relativePath: "new.json",
+                           sidecar: sidecar(2, captured: "2026-06-02T10:00:00Z", favorite: true)),
+            ScannedSidecar(relativePath: "added.json", sidecar: sidecar(3, captured: "2026-06-03T10:00:00Z")),
+        ])
+
+        let items = try db.items()
+        XCTAssertEqual(items.map(\.sidecar.itemID), [uuid(3), uuid(2), uuid(1)])
+        XCTAssertEqual(items.map(\.sidecarRelativePath), ["added.json", "new.json", "kept.json"])
+        XCTAssertEqual(items.map(\.sidecar.isFavorite), [false, true, false])
+        XCTAssertEqual(try db.jobs().count, 1)
+    }
+
+    func testMergeIndexFromNothingChangesNothing() throws {
+        try db.upsert(sidecar(1, captured: nil), sidecarRelativePath: "a.json")
+        try db.mergeIndex(from: [])
+        XCTAssertEqual(try db.items().map(\.sidecar.itemID), [uuid(1)])
+    }
+
+    func testUndecodableRowIsSkippedCountedAndSurvivesAMerge() throws {
+        try db.upsert(sidecar(1, captured: "2026-06-01T10:00:00Z"), sidecarRelativePath: "a.json")
+        try db.upsert(fromNewerApp(2), sidecarRelativePath: "b.json")
+
+        XCTAssertEqual(try db.items().map(\.sidecar.itemID), [uuid(1)])
+        XCTAssertEqual(try db.undecodableItemCount(), 1)
+
+        try db.mergeIndex(from: [ScannedSidecar(relativePath: "c.json", sidecar: sidecar(3, captured: nil))])
+
+        XCTAssertEqual(try db.items().map(\.sidecar.itemID), [uuid(1), uuid(3)])
+        XCTAssertEqual(try db.undecodableItemCount(), 1)
+    }
+
+    func testUndecodableCountIsZeroWhenEveryRowDecodes() throws {
+        try db.upsert(sidecar(1, captured: nil), sidecarRelativePath: "a.json")
+        XCTAssertEqual(try db.undecodableItemCount(), 0)
+    }
+
+    func testLookingUpAnUndecodableRowByPhotosIdentifierThrows() throws {
+        try db.upsert(fromNewerApp(2), sidecarRelativePath: "b.json")
+        XCTAssertThrowsError(try db.item(photosLocalIdentifier: "photos-2"))
+    }
+
+    func testObserveItemsSkipsUndecodableRows() async throws {
+        let db = try XCTUnwrap(self.db)
+        try db.upsert(fromNewerApp(2), sidecarRelativePath: "b.json")
+        try db.upsert(sidecar(1, captured: nil), sidecarRelativePath: "a.json")
+
+        // A failing observation ends the stream, so this returns nil instead of hanging.
+        let stream = db.observeItems()
+        var iterator = stream.makeAsyncIterator()
+        let first = await iterator.next()
+
+        XCTAssertEqual(first?.map(\.sidecar.itemID), [uuid(1)])
     }
 
     func testDeleteRemovesOnlyThatItem() throws {

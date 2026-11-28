@@ -53,16 +53,39 @@ public final class GalleryDatabase: Sendable {
         }
     }
 
+    /// Adds or refreshes a row for every scanned sidecar and removes nothing, so a row whose
+    /// sidecar is gone or unreadable keeps the only remaining copy of its metadata.
+    public func mergeIndex(from scanned: [ScannedSidecar]) throws {
+        try writer.write { db in
+            for entry in scanned {
+                try Self.upsert(entry.sidecar, sidecarRelativePath: entry.relativePath, in: db)
+            }
+        }
+    }
+
+    /// Rows `items()` leaves out because their stored sidecar cannot be decoded, for example one
+    /// written by a newer version of the app.
+    public func undecodableItemCount() throws -> Int {
+        try writer.read { db in
+            let rows = try Row.fetchAll(db, sql: "SELECT sidecarJSON, sidecarRelativePath FROM item")
+            return rows.filter { (try? Self.itemRecord(from: $0)) == nil }.count
+        }
+    }
+
     public func delete(itemID: UUID) throws {
         try writer.write { db in
             try db.execute(sql: "DELETE FROM item WHERE id = ?", arguments: [itemID.uuidString])
         }
     }
 
+    /// Skips rows whose stored sidecar cannot be decoded (see `undecodableItemCount()`), so one bad
+    /// row does not hide the rest of the library.
     public func items() throws -> [ItemRecord] {
-        try writer.read { db in try Self.fetchItems(db) }
+        try writer.read { db in try Self.fetchItems(db, skippingUndecodable: true) }
     }
 
+    /// Unlike `items()`, an undecodable match throws: reporting "not found" would let the caller
+    /// create a second item for the same asset.
     public func item(photosLocalIdentifier: String) throws -> ItemRecord? {
         try writer.read { db in
             try Self.fetchItems(db, where: "photosLocalIdentifier = ?",
@@ -70,8 +93,11 @@ public final class GalleryDatabase: Sendable {
         }
     }
 
+    /// Skips undecodable rows the same way `items()` does.
     public func observeItems() -> AsyncStream<[ItemRecord]> {
-        let observation = ValueObservation.tracking { db in try GalleryDatabase.fetchItems(db) }
+        let observation = ValueObservation.tracking { db in
+            try GalleryDatabase.fetchItems(db, skippingUndecodable: true)
+        }
         let writer = self.writer
         return AsyncStream { continuation in
             let task = Task {
@@ -205,13 +231,17 @@ extension GalleryDatabase {
     private static func fetchItems(
         _ db: Database,
         where condition: String = "1",
-        arguments: StatementArguments = StatementArguments()
+        arguments: StatementArguments = StatementArguments(),
+        skippingUndecodable: Bool = false
     ) throws -> [ItemRecord] {
         let rows = try Row.fetchAll(db, sql: """
             SELECT sidecarJSON, sidecarRelativePath FROM item
             WHERE \(condition)
             ORDER BY captureDate IS NULL, captureDate DESC, id
             """, arguments: arguments)
+        if skippingUndecodable {
+            return rows.compactMap { try? itemRecord(from: $0) }
+        }
         return try rows.map(itemRecord(from:))
     }
 

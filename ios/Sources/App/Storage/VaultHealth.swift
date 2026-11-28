@@ -18,16 +18,12 @@ struct VaultCheckOutcome: Equatable {
     var finishedAt: Date
     var itemCount: Int
     var fileCount: Int
-    /// After a rebuild: rows carried over from the old index because no readable sidecar exists.
-    var keptFromIndex = 0
 }
 
 /// What `rebuildIndex` would do, for the confirmation.
 struct RebuildPlan: Equatable {
+    /// Readable sidecars in the vault: each one's row is added or refreshed.
     var sidecarCount: Int
-    var keptFromIndex: Int
-    /// False when the old index could not be read, so nothing from it can be kept.
-    var indexReadable: Bool
 }
 
 enum VaultHealthError: LocalizedError {
@@ -109,55 +105,38 @@ final class VaultHealth: ObservableObject {
                                       itemCount: found.report.sidecars.count, fileCount: hashed.checkedCount)
     }
 
-    /// Scans (publishing the result like `scan`) and says what a rebuild would keep.
-    func planRebuild() async throws -> RebuildPlan {
-        guard activity == nil else { throw VaultHealthError.busy }
-        activity = VaultHealthActivity(title: "Scanning the vault…")
-        defer { activity = nil }
-        let layout = self.layout
-        let database = self.database
-        let found = try await Task.detached(priority: .userInitiated) { () throws -> ScanFindings in
-            try VaultCheck.scan(layout, comparingWith: database)
-        }.value
-        problems = found.problems
-        lastCheck = VaultCheckOutcome(kind: .scan, finishedAt: Date(),
-                                      itemCount: found.report.sidecars.count, fileCount: found.fileCount)
-        return RebuildPlan(sidecarCount: found.report.sidecars.count,
-                           keptFromIndex: VaultCheck.rowsWithoutSidecar(found).count,
-                           indexReadable: found.indexed != nil)
+    /// Scans, publishing the result exactly as `scan` does, and says what a rebuild would do. Nil
+    /// when another operation is running or the vault could not be read (then in `problems`).
+    func planRebuild() async -> RebuildPlan? {
+        guard activity == nil else { return nil }
+        await scan()
+        guard let lastCheck else { return nil }
+        return RebuildPlan(sidecarCount: lastCheck.itemCount)
     }
 
-    /// Replaces the index with what the sidecars in the vault say. A row whose sidecar is missing
-    /// or unreadable is kept as it was: its stored copy is the only one left of that metadata.
+    /// Adds or refreshes the index row of every readable sidecar in the vault and removes nothing:
+    /// a row whose sidecar is gone or unreadable holds the only copy left of that metadata.
     func rebuildIndex() async throws {
         guard activity == nil else { throw VaultHealthError.busy }
         activity = VaultHealthActivity(title: "Rebuilding the index…")
         defer { activity = nil }
         let layout = self.layout
         let database = self.database
-        let (found, kept) = try await Task.detached(priority: .userInitiated) { () throws -> (ScanFindings, Int) in
+        let found = try await Task.detached(priority: .userInitiated) { () throws -> ScanFindings in
             let found = try VaultCheck.scan(layout, comparingWith: database)
-            let kept = VaultCheck.rowsWithoutSidecar(found)
-            try database.rebuildIndex(from: found.report.sidecars + kept)
-            return (found, kept.count)
+            try database.mergeIndex(from: found.report.sidecars)
+            return found
         }.value
-        // The kept rows still lack a sidecar, so their sentences stay true; one saying the old
-        // index was unreadable does not, now that it has been rewritten.
-        problems = found.indexed == nil ? found.fileProblems : found.problems
+        // Nothing was removed, so what the scan said about the index before the merge still holds.
+        problems = found.problems
         lastCheck = VaultCheckOutcome(kind: .rebuild, finishedAt: Date(),
-                                      itemCount: found.report.sidecars.count, fileCount: found.fileCount,
-                                      keptFromIndex: kept)
+                                      itemCount: found.report.sidecars.count, fileCount: found.fileCount)
     }
 }
 
 private struct ScanFindings: Sendable {
     var report: VaultScanReport
-    var fileProblems: [String]
-    var indexProblems: [String]
-    /// Nil when there was no index to compare with, or it could not be read.
-    var indexed: [ItemRecord]?
-
-    var problems: [String] { fileProblems + indexProblems }
+    var problems: [String]
 
     var fileCount: Int {
         report.sidecars.reduce(0) { $0 + $1.sidecar.renditions.count }
@@ -176,29 +155,26 @@ private enum VaultCheck {
     static func scan(_ layout: VaultLayout, comparingWith database: GalleryDatabase?) throws -> ScanFindings {
         // Read before the files, so an item committed during the scan cannot look orphaned.
         let indexed: Result<[ItemRecord], Error>? = database.map { index in Result { try index.items() } }
+        let undecodable = database.flatMap { index in try? index.undecodableItemCount() } ?? 0
         let report = try VaultScanner.scan(layout: layout)
-        var found = ScanFindings(report: report, fileProblems: fileProblems(in: report, layout: layout),
-                                 indexProblems: [], indexed: nil)
+        var problems = fileProblems(in: report, layout: layout)
         switch indexed {
         case .success(let records)?:
-            found.indexed = records
-            found.indexProblems = indexProblems(records, report: report)
+            problems += indexProblems(records, report: report)
         case .failure(let error)?:
-            found.indexProblems = ["The library index could not be read, so it was not compared with the "
-                                   + "vault. Rebuild index can make it again. \(error.localizedDescription)"]
+            problems.append("The library index could not be read, so it was not compared with the vault. "
+                            + error.localizedDescription)
         case nil:
             break
         }
-        return found
-    }
-
-    /// Index rows with no readable sidecar in the vault, in the form `rebuildIndex(from:)` takes, so
-    /// a rebuild writes them back unchanged instead of dropping them.
-    static func rowsWithoutSidecar(_ found: ScanFindings) -> [ScannedSidecar] {
-        let onDisk = Set(found.report.sidecars.map(\.sidecar.itemID))
-        return (found.indexed ?? [])
-            .filter { !onDisk.contains($0.sidecar.itemID) }
-            .map { ScannedSidecar(relativePath: $0.sidecarRelativePath, sidecar: $0.sidecar) }
+        if undecodable == 1 {
+            problems.append("1 entry in the library index cannot be read by this version of the app, so it is "
+                            + "not shown. It is kept as it is.")
+        } else if undecodable > 1 {
+            problems.append("\(undecodable) entries in the library index cannot be read by this version of the "
+                            + "app, so they are not shown. They are kept as they are.")
+        }
+        return ScanFindings(report: report, problems: problems)
     }
 
     static func hashMasters(in report: VaultScanReport, layout: VaultLayout,
