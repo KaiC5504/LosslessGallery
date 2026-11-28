@@ -83,7 +83,7 @@ final class AppEnvironment: ObservableObject {
                 purgeProblem = error.localizedDescription
             }
             // After the purge, so the scan cannot catch one half done and report its files missing.
-            await health.scan()
+            await health.scan(through: vault)
             await Task.detached(priority: .utility) {
                 // Trashed items are in the index too, so Recently Deleted keeps its pictures.
                 guard let records = try? database.items() else { return }
