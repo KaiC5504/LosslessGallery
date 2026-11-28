@@ -39,6 +39,14 @@ EVERYWHERE = [(f"{name} = true", re.compile(rf"\b{name}\s*=\s*true\b")) for name
 PINNED_SESSION = LOCAL_LINK / "PinnedSession.swift"
 REQUIRED_IN_PINNED_SESSION = [(f"{name} = false", re.compile(rf"\b{name}\s*=\s*false\b")) for name in _INTERFACES]
 
+# Only PinnedSession may make a session; one made anywhere else would skip its opt-outs and pin.
+SESSION_MAKERS = [
+    ("URLSession(", re.compile(r"\bURLSession\s*\(")),
+    ("URLSession.init", re.compile(r"\bURLSession\s*\.\s*init\b")),
+    ("URLSession.shared", re.compile(r"\bURLSession\s*\.\s*shared\b")),
+    ("URLSessionConfiguration", re.compile(r"URLSessionConfiguration")),
+]
+
 
 @dataclass(frozen=True)
 class Violation:
@@ -60,9 +68,15 @@ def _swift_files(root: Path):
 
 def find_violations(root: Path) -> list[Violation]:
     link = root / LOCAL_LINK
+    pinned = root / PINNED_SESSION
     found: list[Violation] = []
     for path in _swift_files(root):
-        rules = EVERYWHERE if path.is_relative_to(link) else OUTSIDE_LOCAL_LINK + EVERYWHERE
+        if path == pinned:
+            rules = EVERYWHERE
+        elif path.is_relative_to(link):
+            rules = EVERYWHERE + SESSION_MAKERS
+        else:
+            rules = OUTSIDE_LOCAL_LINK + EVERYWHERE
         text = path.read_text(encoding="utf-8", errors="replace")
         for number, line in enumerate(text.splitlines(), start=1):
             found += [Violation(path, number, token) for token, pattern in rules
@@ -73,7 +87,10 @@ def find_violations(root: Path) -> list[Violation]:
 def _missing_opt_outs(root: Path) -> list[Violation]:
     path = root / PINNED_SESSION
     if not path.is_file():
-        return []
+        # Otherwise renaming or deleting the file would pass the check by leaving nothing to look at.
+        link = root / LOCAL_LINK
+        has_link_code = link.is_dir() and any(link.rglob("*.swift"))
+        return [Violation(path, 0, f"missing {PINNED_SESSION.name}")] if has_link_code else []
     code = [line.split("//", 1)[0] for line in path.read_text(encoding="utf-8", errors="replace").splitlines()]
     return [Violation(path, 0, f"missing {token}") for token, pattern in REQUIRED_IN_PINNED_SESSION
             if not any(pattern.search(line) for line in code)]
@@ -87,7 +104,7 @@ def main() -> int:
     if violations:
         print(f"{len(violations)} networking violation(s). Only {LOCAL_LINK.as_posix()}/ may "
               "use networking APIs, nothing may opt in to cellular, expensive or constrained networks, "
-              f"and {PINNED_SESSION.as_posix()} must opt out of all three.")
+              f"and only {PINNED_SESSION.as_posix()} may make a URLSession, which must opt out of all three.")
         return 1
     print("No networking APIs outside LocalLink.")
     return 0
