@@ -1,0 +1,216 @@
+import hashlib
+import hmac
+import json
+import re
+import sys
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+
+from lgallery_helper import pairing
+
+
+def load(info):
+    return x509.load_pem_x509_certificate(info.cert_path.read_bytes())
+
+
+def test_certificate_is_self_signed_p256_for_the_host_and_its_addresses(tmp_path):
+    info = pairing.ensure_certificate(tmp_path, "OFFICE-PC", ["192.168.1.20", "10.0.0.7"])
+    cert = load(info)
+
+    assert isinstance(cert.public_key(), ec.EllipticCurvePublicKey)
+    assert cert.public_key().curve.name == "secp256r1"
+    assert isinstance(cert.signature_hash_algorithm, hashes.SHA256)
+    assert cert.subject == cert.issuer
+    assert cert.subject.get_attributes_for_oid(x509.NameOID.COMMON_NAME)[0].value == "OFFICE-PC"
+    assert (cert.not_valid_after_utc - cert.not_valid_before_utc).days >= 3650
+
+    san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert san.get_values_for_type(x509.DNSName) == ["OFFICE-PC"]
+    assert sorted(str(a) for a in san.get_values_for_type(x509.IPAddress)) == ["10.0.0.7", "192.168.1.20"]
+
+
+def test_fingerprint_is_the_lowercase_sha256_of_the_der(tmp_path):
+    info = pairing.ensure_certificate(tmp_path, "pc", ["192.168.1.20"])
+    der = load(info).public_bytes(serialization.Encoding.DER)
+    assert info.fingerprint == hashlib.sha256(der).hexdigest()
+    assert re.fullmatch(r"[0-9a-f]{64}", info.fingerprint)
+
+
+def test_the_certificate_is_kept_across_runs_even_if_the_address_changes(tmp_path):
+    first = pairing.ensure_certificate(tmp_path, "pc", ["192.168.1.20"])
+    second = pairing.ensure_certificate(tmp_path, "pc", ["192.168.1.99"])
+    assert second.fingerprint == first.fingerprint
+
+
+def test_an_unreadable_certificate_is_replaced(tmp_path):
+    first = pairing.ensure_certificate(tmp_path, "pc", ["192.168.1.20"])
+    first.cert_path.write_text("not a certificate")
+    assert pairing.ensure_certificate(tmp_path, "pc", ["192.168.1.20"]).fingerprint != first.fingerprint
+
+
+def test_an_expired_certificate_is_replaced(tmp_path):
+    expired = pairing.ensure_certificate(
+        tmp_path, "pc", ["192.168.1.20"], now=datetime.now(UTC) - timedelta(days=4000)
+    )
+    renewed = pairing.ensure_certificate(tmp_path, "pc", ["192.168.1.20"])
+    assert renewed.fingerprint != expired.fingerprint
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX permission bits")
+def test_the_private_key_is_readable_by_the_user_only(tmp_path):
+    info = pairing.ensure_certificate(tmp_path, "pc", ["192.168.1.20"])
+    assert info.key_path.stat().st_mode & 0o077 == 0
+
+
+def test_tokens_are_64_hex_characters_and_never_repeat():
+    tokens = {pairing.new_token() for _ in range(50)}
+    assert len(tokens) == 50
+    assert all(re.fullmatch(r"[0-9a-f]{64}", t) for t in tokens)
+
+
+def test_a_device_token_is_stored_only_as_a_hash(tmp_path):
+    store = pairing.DeviceStore(tmp_path / "devices.json")
+    token = pairing.new_token()
+    store.add("Kai's iPhone", token)
+
+    raw = (tmp_path / "devices.json").read_text()
+    assert token not in raw
+    entry = json.loads(raw)[0]
+    assert entry["token_sha256"] == hashlib.sha256(token.encode()).hexdigest()
+    assert entry["name"] == "Kai's iPhone"
+    assert datetime.fromisoformat(entry["created"]).tzinfo is not None
+
+
+def test_verify_accepts_the_token_and_nothing_else(tmp_path):
+    store = pairing.DeviceStore(tmp_path / "devices.json")
+    token = pairing.new_token()
+    store.add("iPhone", token)
+    assert store.verify(token) == "iPhone"
+    assert store.verify(pairing.new_token()) is None
+    assert store.verify("") is None
+
+
+def test_tokens_are_compared_in_constant_time(tmp_path, monkeypatch):
+    calls = []
+    real = hmac.compare_digest
+    monkeypatch.setattr(pairing.hmac, "compare_digest", lambda a, b: calls.append(1) or real(a, b))
+    store = pairing.DeviceStore(tmp_path / "devices.json")
+    token = pairing.new_token()
+    store.add("iPhone", token)
+    store.verify(token)
+    assert calls
+
+
+def test_pairing_the_same_name_again_replaces_the_old_token(tmp_path):
+    store = pairing.DeviceStore(tmp_path / "devices.json")
+    old, new = pairing.new_token(), pairing.new_token()
+    store.add("iPhone", old)
+    store.add("iPhone", new)
+    assert store.verify(old) is None
+    assert store.verify(new) == "iPhone"
+    assert [d.name for d in store.devices()] == ["iPhone"]
+
+
+def test_removing_a_device_revokes_its_token_and_other_stores_see_it(tmp_path):
+    path = tmp_path / "devices.json"
+    server_side, cli_side = pairing.DeviceStore(path), pairing.DeviceStore(path)
+    token = pairing.new_token()
+    server_side.add("iPhone", token)
+    assert cli_side.remove("iPhone") is True
+    assert cli_side.remove("iPhone") is False
+    assert server_side.verify(token) is None
+    assert not server_side.devices()
+
+
+@pytest.mark.parametrize("damage", ["{ nope", "{}", "[1, {}, null]", '[{"name": "x"}]'])
+def test_a_missing_or_damaged_device_file_means_nobody_is_paired(tmp_path, damage):
+    path = tmp_path / "devices.json"
+    assert pairing.DeviceStore(path).devices() == []
+    path.write_text(damage)
+    store = pairing.DeviceStore(path)
+    assert store.devices() == []
+    assert store.verify("anything") is None
+
+
+def test_a_damaged_code_file_means_no_codes(tmp_path):
+    path = tmp_path / "codes.json"
+    path.write_text("[1, 2]")
+    codes = pairing.PairingCodes(path, Clock())
+    assert codes.consume("0" * 32) is False
+    assert re.fullmatch(r"[0-9a-f]{32}", codes.issue())
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1_000_000.0
+
+    def __call__(self):
+        return self.now
+
+
+def test_a_code_is_32_hex_characters_and_works_once(tmp_path):
+    codes = pairing.PairingCodes(tmp_path / "codes.json", Clock())
+    code = codes.issue()
+    assert re.fullmatch(r"[0-9a-f]{32}", code)
+    assert codes.consume(code) is True
+    assert codes.consume(code) is False
+
+
+def test_a_code_dies_after_ten_minutes(tmp_path):
+    clock = Clock()
+    codes = pairing.PairingCodes(tmp_path / "codes.json", clock)
+    fresh, stale = codes.issue(), codes.issue()
+    clock.now += 9 * 60
+    assert codes.consume(fresh) is True
+    clock.now += 2 * 60
+    assert codes.consume(stale) is False
+
+
+def test_an_unknown_code_is_refused(tmp_path):
+    codes = pairing.PairingCodes(tmp_path / "codes.json", Clock())
+    codes.issue()
+    assert codes.consume("0" * 32) is False
+    assert codes.consume("") is False
+
+
+def test_codes_are_shared_between_processes_through_the_file_and_stored_hashed(tmp_path):
+    path = tmp_path / "codes.json"
+    clock = Clock()
+    code = pairing.PairingCodes(path, clock).issue()
+    assert code not in path.read_text()
+    assert pairing.PairingCodes(path, clock).consume(code) is True
+    assert pairing.PairingCodes(path, clock).consume(code) is False
+
+
+def test_expired_codes_are_dropped_from_the_file(tmp_path):
+    path = tmp_path / "codes.json"
+    clock = Clock()
+    codes = pairing.PairingCodes(path, clock)
+    codes.issue()
+    clock.now += 11 * 60
+    codes.issue()
+    assert len(json.loads(path.read_text())) == 1
+
+
+def test_the_qr_payload_has_exactly_the_fields_the_phone_reads():
+    text = pairing.pairing_payload("192.168.1.20", 47815, "ab" * 32, "cd" * 16, "OFFICE-PC")
+    assert json.loads(text) == {
+        "v": 1, "host": "192.168.1.20", "port": 47815, "fp": "ab" * 32, "code": "cd" * 16, "name": "OFFICE-PC",
+    }
+    assert " " not in text
+
+
+def test_the_qr_renders_as_text_a_terminal_can_show():
+    art = pairing.qr_text(pairing.pairing_payload("192.168.1.20", 47815, "ab" * 32, "cd" * 16, "pc"))
+    assert art.count("\n") > 10
+    assert set(art) <= {"\xa0", "\n", "▀", "▄", "█"}
+
+
+def test_the_config_folder_follows_the_platform(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert pairing.config_dir() == tmp_path / "LosslessGallery" / "helper"
