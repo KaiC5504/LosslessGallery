@@ -1,0 +1,175 @@
+import XCTest
+import GalleryCore
+
+final class HelperAPITests: XCTestCase {
+    func testUploadPlan() {
+        XCTAssertEqual(UploadPlan.nextRange(received: 0, total: 10, chunkSize: 4), 0..<4)
+        XCTAssertEqual(UploadPlan.nextRange(received: 4, total: 10, chunkSize: 4), 4..<8)
+        XCTAssertEqual(UploadPlan.nextRange(received: 8, total: 10, chunkSize: 4), 8..<10)
+        XCTAssertNil(UploadPlan.nextRange(received: 10, total: 10, chunkSize: 4))
+        XCTAssertNil(UploadPlan.nextRange(received: 11, total: 10, chunkSize: 4))
+        XCTAssertNil(UploadPlan.nextRange(received: -1, total: 10, chunkSize: 4))
+        XCTAssertNil(UploadPlan.nextRange(received: 0, total: 10, chunkSize: 0))
+    }
+
+    func testDecodesStatus() throws {
+        let data = Data("""
+            {"helper_version":"0.1.0","encoders":["av1_nvenc","libsvtav1"],"busy":false,"free_bytes":187598389248}
+            """.utf8)
+        let status = try HelperAPI.makeDecoder().decode(HelperStatus.self, from: data)
+        XCTAssertEqual(status, HelperStatus(helperVersion: "0.1.0", encoders: ["av1_nvenc", "libsvtav1"],
+                                            busy: false, freeBytes: 187_598_389_248))
+    }
+
+    func testDecodesADoneJob() throws {
+        let data = Data("""
+            {"state":"done","received":89397,"progress":1.0,"result_size":121420,"result_sha256":"2f51","encoder":"libsvtav1",\
+            "quality":26,"met_target":true,"vmaf_mean":98.7851637,"vmaf_p1":96.247124,"error":null}
+            """.utf8)
+        let job = try HelperAPI.makeDecoder().decode(RemoteJobStatus.self, from: data)
+        XCTAssertEqual(job.state, "done")
+        XCTAssertEqual(job.received, 89397)
+        XCTAssertEqual(job.progress, 1.0)
+        XCTAssertEqual(job.resultSize, 121420)
+        XCTAssertEqual(job.resultSha256, "2f51")
+        XCTAssertEqual(job.encoder, "libsvtav1")
+        XCTAssertEqual(job.quality, 26)
+        XCTAssertEqual(job.metTarget, true)
+        XCTAssertEqual(job.vmafMean, 98.7851637)
+        XCTAssertEqual(job.vmafP1, 96.247124)
+        XCTAssertNil(job.error)
+        XCTAssertTrue(job.isDone)
+        XCTAssertFalse(job.isUnsupported)
+    }
+
+    func testDecodesAnEncodingJobWithNulls() throws {
+        let data = Data("""
+            {"state":"encoding","received":89397,"progress":0,"result_size":null,"result_sha256":null,"encoder":null,\
+            "quality":null,"met_target":null,"vmaf_mean":null,"vmaf_p1":null,"error":null}
+            """.utf8)
+        let job = try HelperAPI.makeDecoder().decode(RemoteJobStatus.self, from: data)
+        XCTAssertEqual(job.state, "encoding")
+        XCTAssertEqual(job.progress, 0)
+        XCTAssertNil(job.resultSize)
+        XCTAssertFalse(job.isFinished)
+    }
+
+    func testUnsupportedFailure() throws {
+        let data = Data("""
+            {"state":"failed","received":1,"progress":0.0,"result_size":null,"result_sha256":null,"encoder":null,\
+            "quality":null,"met_target":null,"vmaf_mean":null,"vmaf_p1":null,"error":"unsupported: This video is vp9."}
+            """.utf8)
+        let job = try HelperAPI.makeDecoder().decode(RemoteJobStatus.self, from: data)
+        XCTAssertTrue(job.isUnsupported)
+        XCTAssertTrue(job.isFinished)
+    }
+
+    func testRequestsAreSnakeCase() throws {
+        let encoder = HelperAPI.makeEncoder()
+        let pair = try JSONSerialization.jsonObject(
+            with: encoder.encode(HelperAPI.PairRequest(code: "c", deviceName: "Kai's iPhone"))) as? [String: String]
+        XCTAssertEqual(pair, ["code": "c", "device_name": "Kai's iPhone"])
+
+        let id = UUID(uuidString: "7B1E0000-0000-4000-8000-000000000001")!
+        let create = try JSONSerialization.jsonObject(
+            with: encoder.encode(HelperAPI.CreateJobRequest(jobID: id, filename: "IMG_0001.MOV", size: 89397,
+                                                            preset: "balanced"))) as? [String: Any]
+        XCTAssertEqual(create?["job_id"] as? String, id.uuidString)
+        XCTAssertEqual(create?["filename"] as? String, "IMG_0001.MOV")
+        XCTAssertEqual((create?["size"] as? NSNumber)?.int64Value, 89397)
+        XCTAssertEqual(create?["preset"] as? String, "balanced")
+        XCTAssertEqual(create?.count, 4)
+
+        let complete = try JSONSerialization.jsonObject(
+            with: encoder.encode(HelperAPI.CompleteRequest(sha256: "ab"))) as? [String: String]
+        XCTAssertEqual(complete, ["sha256": "ab"])
+    }
+
+    func testDecodesPairAndReceivedReplies() throws {
+        let decoder = HelperAPI.makeDecoder()
+        let pair = try decoder.decode(HelperAPI.PairReply.self, from: Data("""
+            {"token":"abc","helper_name":"OFFICE-PC","helper_version":"0.1.0"}
+            """.utf8))
+        XCTAssertEqual(pair.token, "abc")
+        XCTAssertEqual(pair.helperName, "OFFICE-PC")
+        XCTAssertEqual(pair.helperVersion, "0.1.0")
+        XCTAssertEqual(try decoder.decode(HelperAPI.ReceivedReply.self, from: Data(#"{"received":44698}"#.utf8)).received,
+                       44698)
+    }
+
+    private func body(_ text: String) -> Data { Data(text.utf8) }
+
+    func testStatusCodeMapping() {
+        let notPaired = body(#"{"error":"This device is not paired with the helper."}"#)
+        for route in HelperAPI.Route.allCases {
+            XCTAssertEqual(HelperAPI.error(for: route, status: 401, body: notPaired), .unauthorized, "\(route)")
+        }
+        let badCode = body(#"{"error":"That pairing code is wrong, used or expired."}"#)
+        XCTAssertEqual(HelperAPI.error(for: .pair, status: 403, body: badCode), .pairingRefused)
+        XCTAssertEqual(HelperAPI.error(for: .status, status: 403,
+                                       body: body(#"{"error":"The helper only answers devices on your own network."}"#)),
+                       .server("The helper only answers devices on your own network."))
+
+        let noJob = body(#"{"error":"The helper has no such job."}"#)
+        for route in [HelperAPI.Route.upload, .complete, .jobStatus, .result, .deleteJob] {
+            XCTAssertEqual(HelperAPI.error(for: route, status: 404, body: noJob), .unknownJob, "\(route)")
+        }
+        XCTAssertEqual(HelperAPI.error(for: .status, status: 404, body: body(#"{"error":"There is nothing at this address."}"#)),
+                       .server("There is nothing at this address."))
+
+        let offset = body(#"{"error":"The offset is not where the helper's copy ends.","received":44698}"#)
+        XCTAssertEqual(HelperAPI.error(for: .upload, status: 409, body: offset), .conflict(received: 44698))
+        let hash = body(#"{"error":"The received video does not match its hash. Send it again.","received":0}"#)
+        XCTAssertEqual(HelperAPI.error(for: .complete, status: 409, body: hash), .conflict(received: 0))
+
+        XCTAssertEqual(HelperAPI.error(for: .result, status: 409, body: body(#"{"error":"The converted video is not ready."}"#)),
+                       .notReady)
+        // A 409 without "received" must never be read as an offset.
+        XCTAssertEqual(HelperAPI.error(for: .createJob, status: 409, body: body(#"{"error":"This job id is already in use."}"#)),
+                       .server("This job id is already in use."))
+        XCTAssertEqual(HelperAPI.error(for: .createJob, status: 409,
+                                       body: body(#"{"error":"This job id was already used for a different video.","received":5}"#)),
+                       .server("This job id was already used for a different video."))
+        XCTAssertEqual(HelperAPI.error(for: .upload, status: 409, body: body(#"{"error":"Odd."}"#)), .server("Odd."))
+        XCTAssertEqual(HelperAPI.error(for: .upload, status: 409, body: body(#"{"received":-1}"#)),
+                       .server("The helper answered with status 409."))
+
+        XCTAssertEqual(HelperAPI.error(for: .createJob, status: 507,
+                                       body: body(#"{"error":"There is not enough free space on this PC to convert this video."}"#)),
+                       .pcOutOfSpace)
+        XCTAssertEqual(HelperAPI.error(for: .result, status: 416, body: Data()), .badRange)
+        XCTAssertEqual(HelperAPI.error(for: .status, status: 500, body: body("<html>")),
+                       .server("The helper answered with status 500."))
+        XCTAssertEqual(HelperAPI.error(for: .status, status: 302, body: Data()),
+                       .server("The helper answered with status 302."))
+    }
+
+    func testServerMessagesAreShortenedAndFlattened() {
+        let long = String(repeating: "a", count: 1000)
+        guard case .server(let message) = HelperAPI.error(for: .status, status: 400,
+                                                          body: body("{\"error\":\"\(long)\\nmore\"}")) else {
+            return XCTFail("expected .server")
+        }
+        XCTAssertLessThanOrEqual(message.count, 301)
+        XCTAssertFalse(message.contains("\n"))
+    }
+
+    func testContentRangeStart() {
+        XCTAssertEqual(HelperAPI.contentRangeStart("bytes 2-5/121420"), 2)
+        XCTAssertEqual(HelperAPI.contentRangeStart("bytes 0-31/121420"), 0)
+        XCTAssertNil(HelperAPI.contentRangeStart("bytes */121420"))
+        XCTAssertNil(HelperAPI.contentRangeStart("items 2-5/10"))
+        XCTAssertNil(HelperAPI.contentRangeStart(nil))
+    }
+
+    func testErrorWording() {
+        XCTAssertEqual(HelperError.unreachable.message(pcName: "OFFICE-PC"),
+                       "Can't reach OFFICE-PC. Check that the helper is running on the same Wi-Fi, or scan its code again.")
+        XCTAssertEqual(HelperError.untrusted.message(pcName: "OFFICE-PC"),
+                       "This is not the PC you paired with. Scan its code again.")
+        XCTAssertEqual(HelperError.server("Odd.").message(pcName: "OFFICE-PC"), "OFFICE-PC said: Odd.")
+        XCTAssertTrue(HelperError.unreachable.isTransient)
+        XCTAssertFalse(HelperError.untrusted.isTransient)
+        XCTAssertFalse(HelperError.conflict(received: 0).isTransient)
+    }
+}

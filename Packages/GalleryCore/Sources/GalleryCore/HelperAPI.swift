@@ -1,0 +1,203 @@
+import Foundation
+
+public struct HelperStatus: Codable, Equatable, Sendable {
+    public var helperVersion: String
+    public var encoders: [String]
+    public var busy: Bool
+    public var freeBytes: Int64
+
+    public init(helperVersion: String, encoders: [String], busy: Bool, freeBytes: Int64) {
+        self.helperVersion = helperVersion
+        self.encoders = encoders
+        self.busy = busy
+        self.freeBytes = freeBytes
+    }
+}
+
+public struct RemoteJobStatus: Codable, Equatable, Sendable {
+    /// receiving, queued, encoding, scoring, done or failed.
+    public var state: String
+    public var received: Int64
+    public var progress: Double
+    public var resultSize: Int64?
+    public var resultSha256: String?
+    public var encoder: String?
+    public var quality: Int?
+    public var metTarget: Bool?
+    public var vmafMean: Double?
+    public var vmafP1: Double?
+    public var error: String?
+
+    public var isDone: Bool { state == "done" }
+    public var isFinished: Bool { state == "done" || state == "failed" }
+    /// The PC cannot convert this video at all, as opposed to failing this time.
+    public var isUnsupported: Bool { state == "failed" && (error ?? "").hasPrefix("unsupported:") }
+}
+
+public enum UploadPlan {
+    public static func nextRange(received: Int64, total: Int64, chunkSize: Int64) -> Range<Int64>? {
+        guard chunkSize > 0, received >= 0, received < total else { return nil }
+        return received..<min(received + chunkSize, total)
+    }
+}
+
+public enum HelperError: Error, Equatable, Sendable {
+    /// No answer: the PC is off, the helper is stopped, Wi-Fi is down or the request timed out.
+    case unreachable
+    /// The certificate is not the one the phone paired with.
+    case untrusted
+    /// The helper no longer knows this phone's token.
+    case unauthorized
+    /// The pairing code is wrong, used or expired.
+    case pairingRefused
+    case unknownJob
+    /// The helper holds `received` bytes of the upload, not what the phone sent.
+    case conflict(received: Int64)
+    /// The converted video is not ready to download.
+    case notReady
+    case pcOutOfSpace
+    case badRange
+    /// The downloaded file does not match the size or hash the helper reported.
+    case resultMismatch
+    case server(String)
+
+    public var isTransient: Bool { self == .unreachable }
+
+    public func message(pcName: String) -> String {
+        switch self {
+        case .unreachable:
+            return "Can't reach \(pcName). Check that the helper is running on the same Wi-Fi, or scan its code again."
+        case .untrusted:
+            return "This is not the PC you paired with. Scan its code again."
+        case .unauthorized:
+            return "\(pcName) no longer knows this iPhone. Forget this PC in Settings and pair again."
+        case .pairingRefused:
+            return "That pairing code is wrong, used or expired. Show a new one with `lgallery-helper pair`."
+        case .unknownJob:
+            return "\(pcName) no longer has this job."
+        case .conflict:
+            return "\(pcName) holds a different part of the upload than this iPhone sent."
+        case .notReady:
+            return "\(pcName) has not finished converting this video."
+        case .pcOutOfSpace:
+            return "\(pcName) is out of disk space."
+        case .badRange:
+            return "\(pcName) could not resume the download."
+        case .resultMismatch:
+            return "The converted video from \(pcName) arrived damaged, so it was deleted."
+        case .server(let text):
+            return "\(pcName) said: \(text)"
+        }
+    }
+}
+
+extension HelperError: LocalizedError {
+    public var errorDescription: String? { message(pcName: "the PC") }
+}
+
+/// The helper's wire format: snake_case JSON, errors as {"error": "..."}.
+public enum HelperAPI {
+    public enum Route: CaseIterable, Sendable {
+        case pair, status, createJob, upload, complete, jobStatus, result, deleteJob
+    }
+
+    public static func makeDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return decoder
+    }
+
+    public static func makeEncoder() -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        return encoder
+    }
+
+    public struct PairRequest: Encodable, Sendable {
+        public var code: String
+        public var deviceName: String
+
+        public init(code: String, deviceName: String) {
+            self.code = code
+            self.deviceName = deviceName
+        }
+    }
+
+    public struct PairReply: Decodable, Sendable {
+        public var token: String
+        public var helperName: String
+        public var helperVersion: String
+    }
+
+    public struct CreateJobRequest: Encodable, Sendable {
+        public var jobId: String
+        public var filename: String
+        public var size: Int64
+        public var preset: String
+
+        public init(jobID: UUID, filename: String, size: Int64, preset: String) {
+            jobId = jobID.uuidString
+            self.filename = filename
+            self.size = size
+            self.preset = preset
+        }
+    }
+
+    public struct ReceivedReply: Decodable, Sendable {
+        public var received: Int64
+    }
+
+    public struct CompleteRequest: Encodable, Sendable {
+        public var sha256: String
+
+        public init(sha256: String) {
+            self.sha256 = sha256
+        }
+    }
+
+    private struct ErrorReply: Decodable {
+        var error: String?
+        var received: Int64?
+    }
+
+    /// Maps a non-success answer. A 409 is an offset only on the upload routes and only when it
+    /// carries "received"; elsewhere it means something else and must not move the upload.
+    public static func error(for route: Route, status: Int, body: Data) -> HelperError {
+        let reply = try? makeDecoder().decode(ErrorReply.self, from: body)
+        let text = reply?.error.map(shortened) ?? "The helper answered with status \(status)."
+        switch status {
+        case 401:
+            return .unauthorized
+        case 403 where route == .pair:
+            return .pairingRefused
+        case 404 where [.upload, .complete, .jobStatus, .result, .deleteJob].contains(route):
+            return .unknownJob
+        case 409 where route == .upload || route == .complete:
+            if let received = reply?.received, received >= 0 {
+                return .conflict(received: received)
+            }
+            return .server(text)
+        case 409 where route == .result:
+            return .notReady
+        case 416:
+            return .badRange
+        case 507:
+            return .pcOutOfSpace
+        default:
+            return .server(text)
+        }
+    }
+
+    /// The first byte of a "bytes first-last/total" Content-Range.
+    public static func contentRangeStart(_ header: String?) -> Int64? {
+        guard let header, header.hasPrefix("bytes ") else { return nil }
+        let range = header.dropFirst("bytes ".count).prefix { $0 != "/" }
+        guard let dash = range.firstIndex(of: "-") else { return nil }
+        return Int64(range[..<dash])
+    }
+
+    private static func shortened(_ text: String) -> String {
+        let flat = text.components(separatedBy: .newlines).joined(separator: " ")
+        return flat.count > 300 ? String(flat.prefix(300)) + "…" : flat
+    }
+}
