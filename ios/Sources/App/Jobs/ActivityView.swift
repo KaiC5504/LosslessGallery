@@ -109,7 +109,7 @@ private struct JobRow: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                if !job.state.isTerminal, let note = activity?.note {
+                if job.state != .committed, let note = activity?.note {
                     Text(note)
                         .font(.caption)
                         .foregroundStyle(.secondary)

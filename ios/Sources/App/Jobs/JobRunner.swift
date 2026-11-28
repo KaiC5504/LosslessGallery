@@ -21,9 +21,14 @@ enum JobRunnerError: LocalizedError {
     case originalChanged
     case resultMissing
     case sizeChanged(expected: Int64, read: Int64)
+    /// `enqueue` stopped part way; the first `added` jobs are in the queue and running.
+    case partlyQueued(added: Int, reason: String)
 
     var errorDescription: String? {
         switch self {
+        case .partlyQueued(let added, let reason):
+            let queued = added == 1 ? "1 video was" : "\(added) videos were"
+            return "\(queued) added to Activity, then adding stopped: \(reason)"
         case .notInPhotos:
             return "This video is no longer in Photos."
         case .notEnoughSpace(let needed):
@@ -57,6 +62,7 @@ actor JobRunner {
     private static let batchPrefix = "com.kaichuan.losslessgallery.batch."
     private static let batchTitle = "Converting videos"
     private static let liveStates = Set(JobState.allCases.filter { !$0.isTerminal })
+    private static let phonePreset = "phone"
     /// What the helper writes into a job whose work it lost (helper/src/lgallery_helper/jobs.py).
     /// It answers 404 only once a job is deleted, so these mean a lost job too.
     private static let helperLostWork: Set<String> = [
@@ -92,6 +98,7 @@ actor JobRunner {
     private let staging: URL
     private let jobsFolder: URL
 
+    private var launching = false
     private var launched = false
     private var loop: Task<Void, Never>?
     private var loopToken = 0
@@ -124,6 +131,7 @@ actor JobRunner {
 
     private var batch: Batch?
     private var batchSubtitle: String?
+    private var pendingDeletes: [UUID: Task<Void, Never>] = [:]
 
     /// `staging` is the app's Staging folder; each job's files go in `staging/jobs/<job id>/`.
     init(database: GalleryDatabase, finisher: ConversionFinisher, pairing: PairingStore, feed: JobFeed,
@@ -138,8 +146,8 @@ actor JobRunner {
 
     /// Call once at start-up. Safe to call again.
     func launch() async {
-        guard !launched else { return }
-        launched = true
+        guard !launching else { return }
+        launching = true
         try? FileManager.default.createDirectory(at: jobsFolder, withIntermediateDirectories: true)
         inForeground = await SystemSignals.isInForeground()
         await SystemSignals.observe(self)
@@ -149,6 +157,8 @@ actor JobRunner {
             Self.log.error("Could not recover interrupted jobs: \(error.localizedDescription, privacy: .public)")
         }
         removeOrphanedStaging()
+        // Only now may the loop start: before recovery it would pick up states from the last run.
+        launched = true
         if inForeground {
             await resumeAll()
         } else {
@@ -159,42 +169,57 @@ actor JobRunner {
     }
 
     /// Skips special videos and renditions that already have a live job; an edited video gets two
-    /// jobs, the original first.
+    /// jobs, the original first. If it stops part way, what was added still runs and the error is
+    /// `JobRunnerError.partlyQueued`.
     func enqueue(assets: [PHAsset], route: JobRoute, preset: String) async throws -> [SkippedVideo] {
+        // The phone's encoder has one setting; no PC preset name is stored for it.
+        let storedPreset = route == .phoneHEVC ? Self.phonePreset : preset
         var skipped: [SkippedVideo] = []
         var added = 0
-        for asset in assets {
-            let filename = OriginalReader.resource(for: asset, role: .original)?.originalFilename ?? "Video"
-            let roles: [RenditionRole] = OriginalReader.resource(for: asset, role: .edited) == nil
-                ? [.original] : [.original, .edited]
-            for role in roles {
-                let id = "\(asset.localIdentifier)|\(role.rawValue)"
-                let label = role == .edited ? "\(filename) (edited)" : filename
-                if try hasLiveJob(asset.localIdentifier, role) {
-                    skipped.append(SkippedVideo(id: id, filename: label, reason: "already in the queue"))
-                    continue
+        var stoppedBy: Error?
+        do {
+            for asset in assets {
+                let filename = OriginalReader.resource(for: asset, role: .original)?.originalFilename ?? "Video"
+                let roles: [RenditionRole] = OriginalReader.resource(for: asset, role: .edited) == nil
+                    ? [.original] : [.original, .edited]
+                for role in roles {
+                    let id = "\(asset.localIdentifier)|\(role.rawValue)"
+                    let label = role == .edited ? "\(filename) (edited)" : filename
+                    if try hasLiveJob(asset.localIdentifier, role) {
+                        skipped.append(SkippedVideo(id: id, filename: label, reason: "already in the queue"))
+                        continue
+                    }
+                    if let reason = await Self.reasonToSkip(asset, role: role) {
+                        skipped.append(SkippedVideo(id: id, filename: label, reason: reason))
+                        continue
+                    }
+                    // Checked again: another enqueue may have added it while this one read the video.
+                    guard try !hasLiveJob(asset.localIdentifier, role) else {
+                        skipped.append(SkippedVideo(id: id, filename: label, reason: "already in the queue"))
+                        continue
+                    }
+                    let size = OriginalReader.resource(for: asset, role: role)
+                        .flatMap(OriginalReader.fileSize(of:)) ?? 0
+                    let now = Date()
+                    try database.enqueue(Job(id: UUID(), photosLocalIdentifier: asset.localIdentifier, role: role,
+                                             route: route, preset: storedPreset, bytesTotal: size,
+                                             createdAt: now, updatedAt: now))
+                    added += 1
                 }
-                if let reason = await Self.reasonToSkip(asset, role: role) {
-                    skipped.append(SkippedVideo(id: id, filename: label, reason: reason))
-                    continue
-                }
-                // Checked again: another enqueue may have added it while this one read the video.
-                guard try !hasLiveJob(asset.localIdentifier, role) else {
-                    skipped.append(SkippedVideo(id: id, filename: label, reason: "already in the queue"))
-                    continue
-                }
-                let size = OriginalReader.resource(for: asset, role: role).flatMap(OriginalReader.fileSize(of:)) ?? 0
-                let now = Date()
-                try database.enqueue(Job(id: UUID(), photosLocalIdentifier: asset.localIdentifier, role: role,
-                                         route: route, preset: preset, bytesTotal: size,
-                                         createdAt: now, updatedAt: now))
-                added += 1
             }
+        } catch {
+            stoppedBy = error
         }
         refreshJobs()
         publish()
         if added > 0 {
             ownerAskedForWork()
+        }
+        if let stoppedBy {
+            guard added > 0 else { throw stoppedBy }
+            throw JobRunnerError.partlyQueued(added: added,
+                                              reason: (stoppedBy as? LocalizedError)?.errorDescription
+                                                  ?? stoppedBy.localizedDescription)
         }
         return skipped
     }
@@ -220,8 +245,19 @@ actor JobRunner {
         }
     }
 
+    /// Refused, with a note on the job, while another live job exists for the same asset and role.
     func retry(_ id: UUID) async {
+        // The helper reuses the job id; a DELETE still on its way would hit the new upload.
+        if let pending = pendingDeletes.removeValue(forKey: id) {
+            await pending.value
+        }
         do {
+            let job = try stored(id)
+            if job.state.isTerminal, try hasLiveJob(job.photosLocalIdentifier, job.role) {
+                setNote(id, "Not retried: this video is already in the queue again.")
+                publish()
+                return
+            }
             _ = try database.apply(.retry, toJob: id)
         } catch {
             refreshJobs()
@@ -260,6 +296,8 @@ actor JobRunner {
             return
         }
         guard case .pause(let reason) = await currentGate() else { return }
+        // The conversion may have finished, and a PC job started, while the gate was read.
+        guard let current = running, current == id, converting.contains(current) else { return }
         let stopped = await stopLoop()
         requeueIfConverting(stopped)
         if let stopped {
@@ -606,9 +644,9 @@ actor JobRunner {
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: staged.path) else {
             // The app may have stopped between the commit and recording it.
-            guard isInVault(job, sha256: original.sha256) else { throw JobRunnerError.resultMissing }
+            guard isInVault(job, codec: codec, sha256: original.sha256) else { throw JobRunnerError.resultMissing }
             try transition(.verificationPassed, job.id)
-            await wrapUp(job)
+            wrapUp(job)
             return
         }
         // The finisher consumes the file it is handed, even when it is stopped half way. A second
@@ -648,7 +686,7 @@ actor JobRunner {
         switch outcome {
         case .committed:
             try transition(.verificationPassed, job.id)
-            await wrapUp(job)
+            wrapUp(job)
         case .rejected(let record):
             // A check cut short by a cancel or by the lock screen says nothing about the result.
             if Task.isCancelled { throw CancellationError() }
@@ -657,7 +695,7 @@ actor JobRunner {
                 return
             }
             try transition(.verificationFailed(record.failureReason ?? "The result did not pass the check."), job.id)
-            await wrapUp(job)
+            wrapUp(job)
         }
     }
 
@@ -676,11 +714,15 @@ actor JobRunner {
         return read
     }
 
-    private func isInVault(_ job: Job, sha256: String) -> Bool {
+    /// Whether this job's own result is in the vault: its route's codec, its original, and checked
+    /// after the job was created, so an earlier conversion of the same video does not count.
+    private func isInVault(_ job: Job, codec: String, sha256: String) -> Bool {
         guard let record = try? database.item(photosLocalIdentifier: job.photosLocalIdentifier) else { return false }
         return record.sidecar.renditions.contains { rendition in
-            rendition.role == job.role && rendition.level == .looksIdentical
-                && rendition.originalSHA256 == sha256 && rendition.verification?.passed == true
+            guard let verification = rendition.verification else { return false }
+            return rendition.role == job.role && rendition.level == .looksIdentical && rendition.codec == codec
+                && rendition.originalSHA256 == sha256 && verification.passed
+                && verification.verifiedAt >= job.createdAt
         }
     }
 
@@ -708,9 +750,14 @@ actor JobRunner {
             }
             return
         }
+        var outOfSpace = error is ResultDownloadError
         if case JobRunnerError.notEnoughSpace = error {
+            outOfSpace = true
+        }
+        if outOfSpace {
             // The helper keeps the result, so a retry after freeing space only downloads it.
-            await fail(job, error.localizedDescription, keepHelperJob: true)
+            await fail(job, (error as? LocalizedError)?.errorDescription ?? error.localizedDescription,
+                       keepHelperJob: true)
             return
         }
         Self.log.error("Job \(id.uuidString, privacy: .public) failed: \(String(describing: error), privacy: .public)")
@@ -726,7 +773,7 @@ actor JobRunner {
         forget(job.id)
         removeStaging(job.id)
         if job.route == .pcAV1, !keepHelperJob {
-            await discardOnHelper(job.id)
+            discardOnHelper(job.id)
         }
         refreshJobs()
         publish()
@@ -767,18 +814,18 @@ actor JobRunner {
         forget(id)
         removeStaging(id)
         if cancelled.route == .pcAV1 {
-            await discardOnHelper(id)
+            discardOnHelper(id)
         }
         refreshJobs()
         publish()
         updateBatchProgress()
     }
 
-    private func wrapUp(_ job: Job) async {
+    private func wrapUp(_ job: Job) {
         forget(job.id)
         removeStaging(job.id)
         if job.route == .pcAV1 {
-            await discardOnHelper(job.id)
+            discardOnHelper(job.id)
         }
         refreshJobs()
         publish()
@@ -792,10 +839,13 @@ actor JobRunner {
         _ = try? transition(.interrupted, id)
     }
 
-    /// Not waited for: the helper removes jobs older than a week by itself if this never arrives.
-    private func discardOnHelper(_ id: UUID) async {
-        guard let client = await pairing.client() else { return }
-        Task.detached {
+    /// Not waited for here, but `retry` waits for it before the id is used again; it is recorded
+    /// before this returns, with no suspension after the terminal state was written. The helper
+    /// removes jobs older than a week by itself if this never arrives.
+    private func discardOnHelper(_ id: UUID) {
+        let pairing = self.pairing
+        pendingDeletes[id] = Task.detached {
+            guard let client = await pairing.client() else { return }
             try? await client.deleteJob(id)
         }
     }
@@ -1082,7 +1132,10 @@ actor JobRunner {
     }
 
     private func freeBytes() -> Int64? {
-        let values = try? staging.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        // Resource values are cached on the URL, and nothing clears the cache on the actor's threads.
+        var folder = URL(fileURLWithPath: staging.path, isDirectory: true)
+        folder.removeAllCachedResourceValues()
+        let values = try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
         return values?.volumeAvailableCapacityForImportantUsage
     }
 

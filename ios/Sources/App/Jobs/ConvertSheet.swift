@@ -163,8 +163,8 @@ struct ConvertSheet: View {
         let runner = environment.jobRunner
         let assets = self.assets
         let route = self.route
-        // The phone's encoder has one setting; the preset is the PC's.
-        let preset = route == .pcAV1 ? self.preset : "balanced"
+        // The runner stores its own preset name for phone jobs; this one is only the PC's.
+        let preset = self.preset
         Task {
             do {
                 let skipped = try await runner.enqueue(assets: assets, route: route, preset: preset)
@@ -174,6 +174,15 @@ struct ConvertSheet: View {
                     dismiss()
                 } else {
                     self.skipped = skipped
+                }
+            } catch let error as JobRunnerError {
+                queueing = false
+                if case .partlyQueued = error {
+                    // Converting again skips what is already queued.
+                    onQueued()
+                    problem = error.localizedDescription
+                } else {
+                    problem = "Nothing was added: \(error.localizedDescription)"
                 }
             } catch {
                 queueing = false
