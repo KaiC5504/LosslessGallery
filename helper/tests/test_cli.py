@@ -48,6 +48,44 @@ def test_unknown_preset_is_rejected():
         cli.main(["encode", "in.mp4", "out.mp4", "--preset", "tiny"])
 
 
+def test_debug_bad_is_refused_without_the_flag_like_an_unknown_preset(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "encode_to_target", lambda *a, **k: pytest.fail("must not encode"))
+    with pytest.raises(SystemExit) as unknown:
+        cli.main(["encode", "in.mp4", "out.mp4", "--preset", "tiny"])
+    unknown_text = capsys.readouterr().err.splitlines()[-1]
+    with pytest.raises(SystemExit) as refused:
+        cli.main(["encode", "in.mp4", "out.mp4", "--preset", "debug-bad"])
+    refused_text = capsys.readouterr().err.splitlines()[-1]
+    assert refused.value.code == unknown.value.code == 2
+    assert refused_text == unknown_text.replace("'tiny'", "'debug-bad'")
+
+
+def test_debug_bad_is_accepted_with_the_flag(monkeypatch, capsys):
+    seen = {}
+
+    def fake_encode(src, dst, preset, encoder, full_speed, on_progress, allow_debug_presets=False):
+        seen.update(preset=preset, allow=allow_debug_presets)
+        return EncodeReport("libsvtav1", 58, 1, None, 1000, 90, 2.5, None, None)
+
+    monkeypatch.setattr(cli, "encode_to_target", fake_encode)
+    assert cli.main(["encode", "in.mp4", "out.mp4", "--preset", "debug-bad", "--allow-debug-presets"]) == 0
+    assert seen == {"preset": "debug-bad", "allow": True}
+    report = json.loads(capsys.readouterr().out)
+    assert (report["quality"], report["met_target"], report["vmaf_mean"]) == (58, None, None)
+
+
+def test_the_flag_alone_leaves_the_default_preset_alone(monkeypatch):
+    seen = {}
+
+    def fake_encode(src, dst, preset, encoder, full_speed, on_progress, allow_debug_presets=False):
+        seen.update(preset=preset)
+        return EncodeReport("libsvtav1", 26, 1, True, 1000, 90, 2.5, 97.5, 95.0)
+
+    monkeypatch.setattr(cli, "encode_to_target", fake_encode)
+    cli.main(["encode", "in.mp4", "out.mp4", "--allow-debug-presets"])
+    assert seen == {"preset": "balanced"}
+
+
 @pytest.fixture
 def lan(monkeypatch):
     monkeypatch.setattr(cli.netcheck, "lan_addresses", lambda: ["192.168.1.20", "10.0.0.4"])
@@ -182,6 +220,40 @@ def test_serve_passes_speed_encoder_and_work_folder_through(tmp_path, monkeypatc
                     "full_speed": True}
     assert fake_serve["port"] == 5001
     assert fake_serve["addresses"] == ["127.0.0.1"]
+
+
+@pytest.fixture
+def serve_spy(monkeypatch):
+    seen = {}
+    real_app, real_runner = cli.server.create_app, cli.jobs.JobRunner
+
+    def spy_app(**kwargs):
+        seen["allow"] = kwargs.get("allow_debug_presets", False)
+        return real_app(**kwargs)
+
+    def spy_runner(store, encode, encoder_name, full_speed):
+        seen["encode"] = encode
+        return real_runner(store, encode, encoder_name, full_speed)
+
+    monkeypatch.setattr(cli.server, "create_app", spy_app)
+    monkeypatch.setattr(cli.jobs, "JobRunner", spy_runner)
+    return seen
+
+
+def test_serve_leaves_debug_presets_off_unless_asked(tmp_path, lan, fake_serve, serve_spy, capsys):
+    assert cli.main(["serve", "--config-dir", str(tmp_path)]) == 0
+    assert serve_spy == {"allow": False, "encode": cli.encode_to_target}
+    assert "Debug presets are on" not in capsys.readouterr().out
+
+
+def test_serve_with_the_flag_lets_the_server_and_the_encoder_take_debug_presets(
+    tmp_path, lan, fake_serve, serve_spy, capsys
+):
+    assert cli.main(["serve", "--config-dir", str(tmp_path), "--allow-debug-presets"]) == 0
+    assert serve_spy["allow"] is True
+    assert serve_spy["encode"].func is cli.encode_to_target
+    assert serve_spy["encode"].keywords == {"allow_debug_presets": True}
+    assert "Debug presets are on" in capsys.readouterr().out
 
 
 def test_serve_refuses_to_listen_on_a_public_address(tmp_path, capsys, lan, fake_serve):

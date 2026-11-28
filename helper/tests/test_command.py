@@ -76,6 +76,12 @@ def test_svtav1_quality_flags():
     assert after(cmd, "-svtav1-params") == "lp=6"
 
 
+def test_the_svtav1_preset_can_be_chosen_and_defaults_to_six():
+    cmd = build_command(TOOLS, make_info(), SRC, DST, "libsvtav1", 58, 4, svt_preset=10)
+    assert (after(cmd, "-preset"), after(cmd, "-crf"), after(cmd, "-svtav1-params")) == ("10", "58", "lp=4")
+    assert after(build_command(TOOLS, make_info(), SRC, DST, "libsvtav1", 26, 4), "-preset") == "6"
+
+
 def test_nvenc_quality_flags():
     cmd = build_command(TOOLS, make_info(), SRC, DST, "av1_nvenc", 28, 6)
     assert after(cmd, "-preset") == "p7"

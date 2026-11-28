@@ -40,6 +40,7 @@ class FakeEncoder:
         self.report_stages: list[str] = []
         self.spin_until_stopped = False
         self.calls: list[tuple] = []
+        self.report: EncodeReport | None = None
         self.stopped = threading.Event()
         self._active = 0
         self.max_active = 0
@@ -69,7 +70,7 @@ class FakeEncoder:
             if self.fail:
                 raise self.fail
             shutil.copyfile(src, dst)
-            return EncodeReport("libsvtav1", 28, 2, True, dst.stat().st_size, 90, 1.5, 97.4, 94.8)
+            return self.report or EncodeReport("libsvtav1", 28, 2, True, dst.stat().st_size, 90, 1.5, 97.4, 94.8)
         finally:
             with self._lock:
                 self._active -= 1
@@ -91,16 +92,21 @@ def env(tmp_path):
     )
 
 
-def build_app(env):
+def build_app(env, **options):
     return server.create_app(
         devices=env.devices, codes=env.codes, store=env.store, runner=env.runner,
-        helper_name="TEST-PC", encoders=lambda: ["av1_nvenc", "libsvtav1"],
+        helper_name="TEST-PC", encoders=lambda: ["av1_nvenc", "libsvtav1"], **options,
     )
 
 
 @pytest.fixture
 async def client(aiohttp_client, env):
     return await aiohttp_client(build_app(env))
+
+
+@pytest.fixture
+async def debug_client(aiohttp_client, env):
+    return await aiohttp_client(build_app(env, allow_debug_presets=True))
 
 
 async def pair(client, env, name="iPhone"):
@@ -556,9 +562,58 @@ async def test_the_file_name_never_reaches_the_disk(client, auth, env):
     assert not (env.work.parent / "escape.mov").exists()
 
 
-@pytest.mark.parametrize("preset", ["fast", "", "debug", "Balanced", None, 3])
+@pytest.mark.parametrize("preset", ["fast", "", "debug", "Balanced", None, 3, "debug-bad"])
 async def test_only_known_presets_are_accepted(client, auth, preset):
     _, response = await create_job(client, auth, 10, preset=preset)
+    assert response.status == 400
+
+
+async def test_debug_bad_is_refused_exactly_like_an_unknown_preset_by_default(client, auth, env):
+    _, unknown = await create_job(client, auth, 10, preset="fast")
+    job_id, refused = await create_job(client, auth, 10, preset="debug-bad")
+    assert (refused.status, await refused.json()) == (unknown.status, await unknown.json())
+    assert "debug-bad" not in (await refused.json())["error"]
+    assert env.store.get(job_id) is None
+
+
+async def test_debug_bad_is_accepted_when_the_helper_allows_debug_presets(debug_client, env):
+    auth = await pair(debug_client, env)
+    job_id, response = await create_job(debug_client, auth, 10, preset="debug-bad")
+    assert response.status == 200
+    assert env.store.get(job_id).preset == "debug-bad"
+
+
+async def test_the_normal_presets_still_work_when_debug_presets_are_allowed(debug_client, env):
+    auth = await pair(debug_client, env)
+    for preset in ("balanced", "smaller"):
+        assert (await create_job(debug_client, auth, 10, preset=preset))[1].status == 200
+
+
+@pytest.mark.parametrize("preset", ["fast", "", "debug", "Debug-Bad", "debug-bad ", None, 3])
+async def test_other_presets_stay_refused_when_debug_presets_are_allowed(debug_client, env, preset):
+    auth = await pair(debug_client, env)
+    _, response = await create_job(debug_client, auth, 10, preset=preset)
+    assert response.status == 400
+    assert "debug-bad" in (await response.json())["error"]
+
+
+async def test_a_debug_job_reaches_the_encoder_with_its_preset_and_reports_no_vmaf(debug_client, env):
+    auth = await pair(debug_client, env)
+    env.encoder.report = EncodeReport("libsvtav1", 58, 1, None, 7, 90, 1.0, None, None)
+    payload = b"bad on purpose"
+    job_id = await upload_all(debug_client, auth, payload, preset="debug-bad")
+    await complete(debug_client, auth, job_id, payload)
+    body = await wait_for_state(debug_client, auth, job_id, "done", "failed")
+    assert env.encoder.calls == [("source.mov", "debug-bad", "auto", False)]
+    assert (body["state"], body["encoder"], body["quality"]) == ("done", "libsvtav1", 58)
+    assert (body["met_target"], body["vmaf_mean"], body["vmaf_p1"], body["error"]) == (None, None, None, None)
+    assert body["result_size"] == 7 and body["result_sha256"]
+
+
+async def test_a_debug_job_from_an_earlier_run_cannot_be_resumed_once_the_flag_is_off(client, auth, env):
+    job_id = str(uuid.uuid4())
+    env.store.create(job_id, ".mov", 10, "debug-bad")
+    _, response = await create_job(client, auth, 10, job_id=job_id, preset="debug-bad")
     assert response.status == 400
 
 

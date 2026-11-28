@@ -140,3 +140,16 @@ def test_source_without_audio(tmp_path):
     report = encode_to_target(silent, dst, "balanced", encoder="libsvtav1")
     assert probe(dst).audio_codecs == []
     assert report.frames == 90
+
+
+def test_debug_bad_makes_one_small_poor_pass_that_keeps_frames_and_audio(clip, encoded, tmp_path):
+    dst = tmp_path / "bad.mp4"
+    report = encode_to_target(clip, dst, "debug-bad", allow_debug_presets=True)
+    out = probe(dst)
+    assert (report.encoder, report.quality, report.attempts) == ("libsvtav1", 58, 1)
+    assert (report.met_target, report.vmaf_mean, report.vmaf_p1) == (None, None, None)
+    assert out.video_codec == "av1"
+    assert out.frame_count == report.frames == 90
+    assert audio_md5(dst) == audio_md5(clip)
+    assert dst.stat().st_size < encoded[1].stat().st_size
+    assert [p.name for p in dst.parent.iterdir()] == [dst.name]

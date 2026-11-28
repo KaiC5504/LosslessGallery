@@ -46,6 +46,7 @@ class Context:
     helper_name: str
     encoders: Callable[[], list[str]]
     locks: dict[str, asyncio.Lock] = field(default_factory=dict)
+    allow_debug_presets: bool = False
 
 
 CONTEXT = web.AppKey("context", Context)
@@ -161,8 +162,9 @@ async def create_job(request: web.Request) -> web.Response:
         raise ApiError(400, f"Only {', '.join(jobs.ALLOWED_EXTENSIONS)} videos can be sent to the helper.")
     if type(size) is not int or size <= 0:
         raise ApiError(400, "The size must be a whole number of bytes above zero.")
-    if preset not in jobs.PRESETS:
-        raise ApiError(400, f"The preset must be one of: {', '.join(jobs.PRESETS)}.")
+    presets = jobs.accepted_presets(ctx.allow_debug_presets)
+    if preset not in presets:
+        raise ApiError(400, f"The preset must be one of: {', '.join(presets)}.")
 
     existing = ctx.store.get(job_id)
     if existing:
@@ -292,9 +294,12 @@ def create_app(
     runner: jobs.JobRunner,
     helper_name: str,
     encoders: Callable[[], list[str]],
+    allow_debug_presets: bool = False,
 ) -> web.Application:
     app = web.Application(middlewares=[_errors, _local_peers_only, _require_token])
-    app[CONTEXT] = Context(devices, codes, store, runner, helper_name, encoders)
+    app[CONTEXT] = Context(
+        devices, codes, store, runner, helper_name, encoders, allow_debug_presets=allow_debug_presets
+    )
     app.add_routes([
         web.post("/v1/pair", pair),
         web.get("/v1/status", status),

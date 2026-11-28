@@ -6,16 +6,32 @@ import logging
 import socket
 import sys
 from dataclasses import asdict
+from functools import partial
 from pathlib import Path
 
 from . import jobs, netcheck, pairing, server
-from .encode import START_QUALITY, TARGETS, encode_to_target
+from .encode import DEBUG_PRESET, START_QUALITY, TARGETS, encode_to_target
 from .ffmpeg import HelperError, probe
 
 CODE_NOTE = "It works once, for 10 minutes."
+DEBUG_FLAG_HELP = (
+    f"accept the {DEBUG_PRESET} preset, which deliberately makes a poor encode "
+    "to test that the phone rejects it"
+)
 
 
-def _parser() -> argparse.ArgumentParser:
+def _allows_debug_presets(argv: list[str] | None) -> bool:
+    # Read ahead so that without the flag the debug preset is just another unknown choice to argparse.
+    scan = argparse.ArgumentParser(add_help=False)
+    scan.add_argument("--allow-debug-presets", action="store_true")
+    return scan.parse_known_args(argv)[0].allow_debug_presets
+
+
+def _encoder_function(allow_debug_presets: bool):
+    return partial(encode_to_target, allow_debug_presets=True) if allow_debug_presets else encode_to_target
+
+
+def _parser(allow_debug_presets: bool = False) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="lgallery-helper", description="Lossless Gallery PC helper")
     commands = parser.add_subparsers(dest="command", required=True)
 
@@ -25,12 +41,14 @@ def _parser() -> argparse.ArgumentParser:
     enc = commands.add_parser("encode", help="encode a video to AV1 and measure the quality")
     enc.add_argument("input", type=Path)
     enc.add_argument("output", type=Path)
-    enc.add_argument("--preset", choices=sorted(TARGETS), default="balanced")
+    presets = [*sorted(TARGETS), *([DEBUG_PRESET] if allow_debug_presets else [])]
+    enc.add_argument("--preset", choices=presets, default="balanced")
     enc.add_argument("--encoder", choices=["auto", *START_QUALITY], default="auto")
     enc.add_argument(
         "--full-speed", action="store_true",
         help="use every core at normal priority instead of half the cores in the background",
     )
+    enc.add_argument("--allow-debug-presets", action="store_true", help=DEBUG_FLAG_HELP)
 
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config-dir", type=Path, help="where the certificate, paired devices and work folder live")
@@ -47,6 +65,7 @@ def _parser() -> argparse.ArgumentParser:
         "--full-speed", action="store_true",
         help="use every core at normal priority instead of half the cores in the background",
     )
+    serve.add_argument("--allow-debug-presets", action="store_true", help=DEBUG_FLAG_HELP)
 
     commands.add_parser("pair", parents=[common, network], help="show a new QR code for pairing an iPhone")
 
@@ -162,12 +181,13 @@ def _serve(args: argparse.Namespace) -> None:
     cert = _certificate(config, sorted({*addresses, host}))
 
     store = jobs.JobStore(work)
-    runner = jobs.JobRunner(store, encode_to_target, args.encoder, args.full_speed)
+    runner = jobs.JobRunner(store, _encoder_function(args.allow_debug_presets), args.encoder, args.full_speed)
     encoders = server.detect_encoders()
     app = server.create_app(
         devices=pairing.DeviceStore(config / "devices.json"),
         codes=pairing.PairingCodes(config / "pairing-codes.json"),
         store=store, runner=runner, helper_name=name, encoders=encoders,
+        allow_debug_presets=args.allow_debug_presets,
     )
 
     def ready() -> None:
@@ -177,6 +197,8 @@ def _serve(args: argparse.Namespace) -> None:
         print(f"Work folder: {work}")
         found = encoders()
         print(f"AV1 encoders: {', '.join(found) if found else 'none found; is ffmpeg installed?'}")
+        if args.allow_debug_presets:
+            print(f"Debug presets are on: the {DEBUG_PRESET} preset makes a deliberately poor encode.")
         if pairing.DeviceStore(config / "devices.json").devices():
             print("Paired. To add another iPhone, run `lgallery-helper pair`.")
         else:
@@ -193,7 +215,7 @@ def _serve(args: argparse.Namespace) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    args = _parser(_allows_debug_presets(argv)).parse_args(argv)
     try:
         if args.command == "probe":
             print(json.dumps(asdict(probe(args.file)), indent=2))
@@ -205,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
             _devices(args)
         else:
             progress = _progress_printer()
-            report = encode_to_target(
+            report = _encoder_function(args.allow_debug_presets)(
                 args.input, args.output, args.preset, args.encoder, args.full_speed, progress
             )
             if progress:

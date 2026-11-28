@@ -4,6 +4,7 @@ import pytest
 
 from lgallery_helper import encode
 from lgallery_helper.encode import EncodeFailed, encode_to_target
+from lgallery_helper.priority import background_popen_kwargs, worker_threads
 from lgallery_helper.ffmpeg import NO_AV1_ENCODER, HelperError, MediaInfo, Tools
 from lgallery_helper.vmaf import VmafScore
 
@@ -39,6 +40,9 @@ class Rig:
         self.usable = ["libsvtav1"]
         self.usable_calls = 0
         self.vmaf_priorities: list[bool] = []
+        self.commands: list[list[str]] = []
+        self.popen_kwargs: list[dict] = []
+        self.stages: list[str] = []
 
         monkeypatch.setattr(encode, "find_tools", lambda: Tools(Path("ffmpeg"), Path("ffprobe")))
         monkeypatch.setattr(encode, "probe", self._probe)
@@ -57,6 +61,8 @@ class Rig:
         encoder = cmd[cmd.index("-c:v") + 1]
         quality = int(cmd[cmd.index("-crf" if encoder == "libsvtav1" else "-cq") + 1])
         self.encodes.append((encoder, quality))
+        self.commands.append(cmd)
+        self.popen_kwargs.append(popen_kwargs)
         if encoder in self.fail_encoders or self.fail_on_call == len(self.encodes):
             raise EncodeFailed("ffmpeg stopped with an error while encoding: boom")
         Path(cmd[-1]).write_bytes(f"{encoder}-q{quality}".encode())
@@ -299,4 +305,112 @@ def test_no_usable_encoder_says_what_to_install(rig):
         encode_to_target(rig.src, rig.dst, "balanced")
     assert str(caught.value) == NO_AV1_ENCODER
     assert "libsvtav1" in NO_AV1_ENCODER
+    assert rig.encodes == []
+
+
+def debug(rig, **kwargs):
+    return encode_to_target(rig.src, rig.dst, "debug-bad", allow_debug_presets=True, on_stage=rig.stages.append, **kwargs)
+
+
+def after(cmd, flag):
+    return cmd[cmd.index(flag) + 1]
+
+
+def test_debug_bad_is_refused_like_an_unknown_preset_without_the_flag(rig):
+    with pytest.raises(HelperError) as unknown:
+        encode_to_target(rig.src, rig.dst, "tiny")
+    with pytest.raises(HelperError) as refused:
+        encode_to_target(rig.src, rig.dst, "debug-bad")
+    assert str(refused.value) == str(unknown.value).replace("'tiny'", "'debug-bad'")
+    assert "debug" not in str(refused.value).replace("'debug-bad'", "")
+    assert rig.encodes == []
+    assert not rig.dst.exists()
+
+
+def test_debug_bad_is_one_svtav1_pass_at_preset_10_crf_58(rig):
+    report = debug(rig)
+    assert rig.encodes == [("libsvtav1", 58)]
+    cmd = rig.commands[0]
+    assert after(cmd, "-c:v") == "libsvtav1"
+    assert (after(cmd, "-preset"), after(cmd, "-crf")) == ("10", "58")
+    assert rig.dst.read_bytes() == b"libsvtav1-q58"
+    assert (report.encoder, report.quality, report.attempts) == ("libsvtav1", 58, 1)
+    assert (report.size, report.frames) == (rig.dst.stat().st_size, SOURCE_FRAMES)
+    assert rig.leftovers() == []
+
+
+def test_debug_bad_is_not_scored_and_says_so(rig):
+    report = debug(rig)
+    assert rig.vmaf_priorities == []
+    assert (report.met_target, report.vmaf_mean, report.vmaf_p1) == (None, None, None)
+    assert rig.stages == ["encoding"]
+
+
+def test_debug_bad_never_tries_the_gpu_even_when_one_is_named_or_present(rig):
+    rig.usable = ["av1_nvenc", "libsvtav1"]
+    debug(rig)
+    debug(rig, encoder="av1_nvenc")
+    assert rig.encodes == [("libsvtav1", 58), ("libsvtav1", 58)]
+    assert rig.usable_calls == 0
+
+
+def test_a_failed_debug_pass_is_not_retried_or_handed_to_another_encoder(rig):
+    rig.usable = ["av1_nvenc", "libsvtav1"]
+    rig.fail_encoders = {"libsvtav1"}
+    with pytest.raises(EncodeFailed, match="boom"):
+        debug(rig)
+    assert rig.encodes == [("libsvtav1", 58)]
+    assert not rig.dst.exists()
+    assert rig.leftovers() == []
+
+
+def test_debug_bad_keeps_the_audio_and_metadata_handling_of_a_normal_encode(rig):
+    debug(rig)
+    cmd = rig.commands[0]
+    assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "-map"] == ["0:v:0", "0:a?"]
+    assert after(cmd, "-c:a") == "copy"
+    assert after(cmd, "-map_metadata") == "0"
+    assert after(cmd, "-fps_mode") == "passthrough"
+    assert after(cmd, "-pix_fmt") == "yuv420p10le"
+    assert cmd.index("-noautorotate") < cmd.index("-i")
+
+
+@pytest.mark.parametrize("full_speed", [False, True])
+def test_debug_bad_runs_at_the_same_priority_and_thread_count_as_a_normal_encode(rig, full_speed):
+    debug(rig, full_speed=full_speed)
+    assert rig.popen_kwargs == [background_popen_kwargs(full_speed)]
+    assert after(rig.commands[0], "-svtav1-params") == f"lp={worker_threads(full_speed)}"
+
+
+def test_debug_bad_result_with_the_wrong_frame_count_is_discarded(rig):
+    rig.frames = SOURCE_FRAMES - 1
+    with pytest.raises(HelperError, match="89 frames but the original has 90"):
+        debug(rig)
+    assert not rig.dst.exists()
+    assert rig.leftovers() == []
+
+
+def test_a_stage_hook_that_raises_stops_a_debug_encode_and_cleans_up(rig):
+    class Stop(Exception):
+        pass
+
+    def hook(stage):
+        raise Stop
+
+    with pytest.raises(Stop):
+        encode_to_target(rig.src, rig.dst, "debug-bad", allow_debug_presets=True, on_stage=hook)
+    assert rig.leftovers() == []
+    assert not rig.dst.exists()
+
+
+def test_the_flag_changes_nothing_for_the_normal_presets(rig):
+    rig.scores = [short(), good()]
+    report = encode_to_target(rig.src, rig.dst, "balanced", allow_debug_presets=True)
+    assert rig.qualities() == [26, 23]
+    assert (report.attempts, report.met_target, report.vmaf_mean) == (2, True, 98.0)
+
+
+def test_the_flag_does_not_make_other_unknown_presets_valid(rig):
+    with pytest.raises(HelperError, match="Unknown preset 'tiny'"):
+        encode_to_target(rig.src, rig.dst, "tiny", allow_debug_presets=True)
     assert rig.encodes == []

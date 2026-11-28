@@ -7,12 +7,21 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import vmaf
-from .ffmpeg import NO_AV1_ENCODER, HelperError, MediaInfo, Tools, find_tools, probe, usable_av1_encoders
+from .ffmpeg import (
+    NO_AV1_ENCODER, SOFTWARE_ENCODER, HelperError, MediaInfo, Tools, find_tools, probe, usable_av1_encoders,
+)
 from .priority import background_popen_kwargs, worker_threads
 
 MAX_ATTEMPTS = 3
 QUALITY_STEP = 3
 QUALITY_FLOOR = 10
+SVT_PRESET = 6
+
+# Not a real target: one deliberately poor libsvtav1 pass so the phone can be shown rejecting it.
+# It is accepted only when the caller allows debug presets.
+DEBUG_PRESET = "debug-bad"
+DEBUG_QUALITY = 58
+DEBUG_SVT_PRESET = 10
 
 
 @dataclass
@@ -51,19 +60,19 @@ class EncodeReport:
     encoder: str
     quality: int
     attempts: int  # of the encoder that produced the result
-    met_target: bool
+    met_target: bool | None  # None, like the VMAF numbers, when nothing was scored (debug preset)
     size: int
     frames: int
     seconds: float  # the whole run: every attempt, quality check and encoder tried
-    vmaf_mean: float
-    vmaf_p1: float
+    vmaf_mean: float | None
+    vmaf_p1: float | None
 
 
-def _quality_flags(encoder: str, quality: int, threads: int) -> list[str]:
+def _quality_flags(encoder: str, quality: int, threads: int, svt_preset: int) -> list[str]:
     q = str(quality)
     match encoder:
         case "libsvtav1":
-            return ["-preset", "6", "-crf", q, "-svtav1-params", f"lp={threads}"]
+            return ["-preset", str(svt_preset), "-crf", q, "-svtav1-params", f"lp={threads}"]
         case "av1_nvenc":
             return ["-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", q, "-b:v", "0", "-multipass", "fullres"]
         case "av1_qsv":
@@ -74,7 +83,8 @@ def _quality_flags(encoder: str, quality: int, threads: int) -> list[str]:
 
 
 def build_command(
-    tools: Tools, info: MediaInfo, src: Path, dst: Path, encoder: str, quality: int, threads: int
+    tools: Tools, info: MediaInfo, src: Path, dst: Path, encoder: str, quality: int, threads: int,
+    svt_preset: int = SVT_PRESET,
 ) -> list[str]:
     pix_fmt = "yuv420p10le" if encoder == "libsvtav1" else "p010le"
     cmd = [
@@ -83,7 +93,7 @@ def build_command(
         # The display matrix stays in the file instead of being baked into the pixels.
         "-noautorotate", "-i", str(src),
         "-map", "0:v:0", "-map", "0:a?", "-c:a", "copy",
-        "-c:v", encoder, *_quality_flags(encoder, quality, threads),
+        "-c:v", encoder, *_quality_flags(encoder, quality, threads, svt_preset),
         "-pix_fmt", pix_fmt, "-g", "300",
         "-fps_mode", "passthrough", "-map_metadata", "0", "-movflags", "+faststart",
     ]
@@ -150,13 +160,27 @@ class _Job:
     info: MediaInfo
     src: Path
     dst: Path
-    target: Target
+    target: Target | None  # None for the debug preset
     preset: str
     threads: int
     full_speed: bool
     on_progress: Callable[[float], None] | None
     on_stage: Callable[[str], None] | None
     started: float
+
+
+def _attempt_path(dst: Path, attempt: int) -> Path:
+    return dst.with_name(f".{dst.stem}.attempt{attempt}{dst.suffix}")
+
+
+def _count_frames(job: _Job, part: Path) -> int:
+    frames = probe(part).frame_count
+    if frames != job.info.frame_count:
+        raise EncodeFailed(
+            f"The encoded video has {frames} frames but the original has {job.info.frame_count}; "
+            "the result was discarded."
+        )
+    return frames
 
 
 def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
@@ -168,7 +192,7 @@ def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
         attempt = 0
         while True:
             attempt += 1
-            part = dst.with_name(f".{dst.stem}.attempt{attempt}{dst.suffix}")
+            part = _attempt_path(dst, attempt)
             attempt_files.append(part)
             if job.on_stage:
                 job.on_stage("encoding")
@@ -176,12 +200,7 @@ def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
                 build_command(job.tools, job.info, job.src, part, encoder, quality, job.threads),
                 job.info.duration, popen_kwargs, job.on_progress,
             )
-            frames = probe(part).frame_count
-            if frames != job.info.frame_count:
-                raise EncodeFailed(
-                    f"The encoded video has {frames} frames but the original has {job.info.frame_count}; "
-                    "the result was discarded."
-                )
+            frames = _count_frames(job, part)
             if job.on_stage:
                 job.on_stage("scoring")
             result = vmaf.score(job.tools, part, job.src, job.threads, full_speed=job.full_speed)
@@ -200,6 +219,29 @@ def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
             leftover.unlink(missing_ok=True)
 
 
+def _debug_pass(job: _Job) -> EncodeReport:
+    part = _attempt_path(job.dst, 1)
+    try:
+        if job.on_stage:
+            job.on_stage("encoding")
+        _run_encode(
+            build_command(
+                job.tools, job.info, job.src, part, SOFTWARE_ENCODER, DEBUG_QUALITY, job.threads,
+                svt_preset=DEBUG_SVT_PRESET,
+            ),
+            job.info.duration, background_popen_kwargs(job.full_speed), job.on_progress,
+        )
+        frames = _count_frames(job, part)
+        os.replace(part, job.dst)
+    finally:
+        part.unlink(missing_ok=True)
+    return EncodeReport(
+        encoder=SOFTWARE_ENCODER, quality=DEBUG_QUALITY, attempts=1, met_target=None,
+        size=job.dst.stat().st_size, frames=frames, seconds=time.monotonic() - job.started,
+        vmaf_mean=None, vmaf_p1=None,
+    )
+
+
 def _check_paths(src: Path, dst: Path) -> None:
     if src.resolve() == dst.resolve() or (dst.exists() and src.samefile(dst)):
         raise HelperError("The output file must be a different file from the original, which is never overwritten.")
@@ -215,6 +257,7 @@ def encode_to_target(
     full_speed: bool = False,
     on_progress: Callable[[float], None] | None = None,
     on_stage: Callable[[str], None] | None = None,
+    allow_debug_presets: bool = False,
 ) -> EncodeReport:
     """Encode `src` to AV1 at `dst`, lowering the quality number until VMAF meets the preset.
 
@@ -222,9 +265,13 @@ def encode_to_target(
     named encoder never does. `on_progress` gets 0..1 for the encode of the attempt in progress;
     `on_stage` gets "encoding" as each attempt starts and "scoring" before each quality check.
     An exception raised by either callback stops the work and propagates.
+
+    The debug preset, accepted only with `allow_debug_presets`, ignores `encoder`: it is a single
+    unscored libsvtav1 pass, so the report has no VMAF numbers and `on_stage` never gets "scoring".
     """
     src, dst = Path(src), Path(dst)
-    if preset not in TARGETS:
+    debug = allow_debug_presets and preset == DEBUG_PRESET
+    if preset not in TARGETS and not debug:
         raise HelperError(f"Unknown preset '{preset}'. Use one of: {', '.join(TARGETS)}.")
     if encoder != "auto" and encoder not in START_QUALITY:
         raise HelperError(f"Unknown encoder '{encoder}'. Use auto or one of: {', '.join(START_QUALITY)}.")
@@ -233,15 +280,21 @@ def encode_to_target(
     info = probe(src)
     _check_supported(info)
     tools = find_tools()
+
+    def new_job() -> _Job:
+        return _Job(
+            tools=tools, info=info, src=src, dst=dst, target=TARGETS.get(preset), preset=preset,
+            threads=worker_threads(full_speed), full_speed=full_speed, on_progress=on_progress,
+            on_stage=on_stage, started=time.monotonic(),
+        )
+
+    if debug:
+        return _debug_pass(new_job())
     candidates = usable_av1_encoders(tools) if encoder == "auto" else [encoder]
     if not candidates:
         raise HelperError(NO_AV1_ENCODER)
 
-    job = _Job(
-        tools=tools, info=info, src=src, dst=dst, target=TARGETS[preset], preset=preset,
-        threads=worker_threads(full_speed), full_speed=full_speed, on_progress=on_progress,
-        on_stage=on_stage, started=time.monotonic(),
-    )
+    job = new_job()
     for name in candidates[:-1]:
         try:
             return _closed_loop(job, name)

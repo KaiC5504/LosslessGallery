@@ -11,7 +11,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from .encode import EncodeReport, UnsupportedInput
+from .encode import DEBUG_PRESET, EncodeReport, UnsupportedInput
 from .ffmpeg import HelperError
 
 log = logging.getLogger("lgallery_helper.jobs")
@@ -28,6 +28,10 @@ RECEIVING, QUEUED, ENCODING, SCORING, DONE, FAILED = (
 _UNFINISHED = (QUEUED, ENCODING, SCORING)
 RESTART_ERROR = "The helper restarted during this job."
 UNEXPECTED_ERROR = "The helper hit an unexpected problem while converting this video."
+
+
+def accepted_presets(allow_debug: bool) -> tuple[str, ...]:
+    return (*PRESETS, DEBUG_PRESET) if allow_debug else PRESETS
 
 
 def free_bytes(path: Path) -> int:
