@@ -8,6 +8,7 @@ import ssl
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from types import SimpleNamespace
 
 import aiohttp
@@ -48,6 +49,11 @@ class FakeEncoder:
         self._active = 0
         self.max_active = 0
         self._lock = threading.Lock()
+        # Called with (source, stage) once a stage is under way; a test may block in it.
+        self.in_stage: Callable[[object, str], None] | None = None
+        self.entered: list[tuple[object, str]] = []
+        self.max_in_stage = {"encoding": 0, "scoring": 0}
+        self._in_stage = {"encoding": 0, "scoring": 0}
 
     def __call__(self, src, dst, preset, encoder, full_speed, on_progress, on_stage):
         with self._lock:
@@ -55,10 +61,28 @@ class FakeEncoder:
             self.max_active = max(self.max_active, self._active)
         self.calls.append((src.name, preset, encoder, full_speed))
         self.sources.append(src)
+        current = None
+
+        def leave():
+            nonlocal current
+            with self._lock:
+                if current:
+                    self._in_stage[current] -= 1
+                current = None
+
         try:
             self.started.set()
             for stage in self.report_stages:
+                # The work of a stage is over once the next one is announced.
+                leave()
                 on_stage(stage)
+                with self._lock:
+                    current = stage
+                    self._in_stage[stage] += 1
+                    self.max_in_stage[stage] = max(self.max_in_stage[stage], self._in_stage[stage])
+                    self.entered.append((src, stage))
+                if self.in_stage:
+                    self.in_stage(src, stage)
             for fraction in self.report_progress:
                 on_progress(fraction)
             if self.spin_until_stopped:
@@ -76,8 +100,33 @@ class FakeEncoder:
             shutil.copyfile(src, dst)
             return self.report or EncodeReport("libsvtav1", 28, 2, True, dst.stat().st_size, 90, 1.5, 97.4, 94.8)
         finally:
+            leave()
             with self._lock:
                 self._active -= 1
+
+
+class StageGates:
+    """FakeEncoder.in_stage that holds each (source, stage) until the test lets it go."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._reached: set = set()
+        self._open: set = set()
+
+    def __call__(self, src, stage):
+        with self._cond:
+            self._reached.add((src, stage))
+            self._cond.notify_all()
+            assert self._cond.wait_for(lambda: (src, stage) in self._open, 10), f"{stage} of {src} never let go"
+
+    def let_go(self, src, stage):
+        with self._cond:
+            self._open.add((src, stage))
+            self._cond.notify_all()
+
+    def reached(self, src, stage, timeout=5) -> bool:
+        with self._cond:
+            return self._cond.wait_for(lambda: (src, stage) in self._reached, timeout)
 
 
 @pytest.fixture
@@ -415,12 +464,14 @@ async def test_deleting_a_job_that_is_encoding_stops_the_encode_and_lets_the_nex
     await complete(client, auth, first, payload)
     await wait_for_state(client, auth, first, "encoding")
 
+    env.encoder.spin_until_stopped = False
+    env.encoder.report_stages = ["encoding"]
     second_payload = b"second"
     second = await upload_all(client, auth, second_payload)
     await complete(client, auth, second, second_payload)
-    assert (await (await client.get(f"/v1/jobs/{second}", headers=auth)).json())["state"] == "queued"
+    await wait_until(lambda: waiting_for(env, second) == {"gpu"})
+    assert await state_of(client, auth, second) == "queued"
 
-    env.encoder.spin_until_stopped = False
     assert (await client.delete(f"/v1/jobs/{first}", headers=auth)).status == 200
     assert (await client.get(f"/v1/jobs/{first}", headers=auth)).status == 404
     assert await asyncio.to_thread(env.encoder.stopped.wait, 5)
@@ -433,40 +484,192 @@ async def test_deleting_a_job_that_is_encoding_stops_the_encode_and_lets_the_nex
     assert not (env.work / first).exists()
 
 
-async def test_a_queued_job_that_is_deleted_never_runs(client, auth, env):
-    env.encoder.gate.clear()
-    a, b = b"aaaa", b"bbbb"
-    first = await upload_all(client, auth, a)
-    await complete(client, auth, first, a)
-    await asyncio.to_thread(env.encoder.started.wait, 5)
-    second = await upload_all(client, auth, b)
-    await complete(client, auth, second, b)
-
-    assert (await client.delete(f"/v1/jobs/{second}", headers=auth)).status == 200
-    env.encoder.gate.set()
-    await wait_for_state(client, auth, first, "done")
-    await asyncio.sleep(0.2)
-    assert len(env.encoder.calls) == 1
-    assert not (env.work / second).exists()
+def source_of(env, job_id):
+    return env.work / job_id / "source.mov"
 
 
-async def test_one_encode_runs_at_a_time_in_the_order_they_were_queued(client, auth, env):
-    env.encoder.gate.clear()
+def waiting_for(env, job_id):
+    """The slots a job thread is waiting for, or None when it is not waiting."""
+    with env.runner._lock:
+        return env.runner._waiting.get(job_id)
+
+
+async def state_of(client, auth, job_id):
+    return (await (await client.get(f"/v1/jobs/{job_id}", headers=auth)).json())["state"]
+
+
+async def submit_all(client, auth, count):
     ids = []
-    for index in range(3):
+    for index in range(count):
         payload = f"clip {index}".encode()
         job_id = await upload_all(client, auth, payload)
-        await complete(client, auth, job_id, payload)
+        assert (await complete(client, auth, job_id, payload)).status == 200
         ids.append(job_id)
-        await asyncio.sleep(0.02)
+    return ids
+
+
+async def test_a_queued_job_that_is_deleted_never_runs(client, auth, env):
+    env.encoder.gate.clear()
+    env.encoder.report_stages = ["encoding"]
+    first, second, third = await submit_all(client, auth, 3)
+    await wait_until(lambda: waiting_for(env, second) == {"gpu"})
+
+    assert (await client.delete(f"/v1/jobs/{third}", headers=auth)).status == 200
+    env.encoder.gate.set()
+    for job_id in (first, second):
+        await wait_for_state(client, auth, job_id, "done")
+    await wait_until(lambda: env.runner.busy is False)
+    assert len(env.encoder.calls) == 2
+    assert not (env.work / third).exists()
+
+
+async def test_encodes_start_in_submission_order(client, auth, env):
+    env.encoder.gate.clear()
+    env.encoder.report_stages = ["encoding"]
+    ids = await submit_all(client, auth, 3)
     assert (await (await client.get("/v1/status", headers=auth)).json())["busy"] is True
     env.encoder.gate.set()
     for job_id in ids:
         await wait_for_state(client, auth, job_id, "done")
 
-    assert env.encoder.max_active == 1
-    assert [c[0] for c in env.encoder.calls] == ["source.mov"] * 3
+    assert [src for src, _ in env.encoder.entered] == [source_of(env, job_id) for job_id in ids]
+    assert env.encoder.max_in_stage["encoding"] == 1
     assert (await (await client.get("/v1/status", headers=auth)).json())["busy"] is False
+
+
+async def test_one_job_encodes_while_the_other_is_scored_and_neither_stage_doubles_up(client, auth, env):
+    gates = StageGates()
+    env.encoder.report_stages = ["encoding", "scoring"]
+    env.encoder.in_stage = gates
+    first, second = await submit_all(client, auth, 2)
+    a, b = source_of(env, first), source_of(env, second)
+
+    assert await asyncio.to_thread(gates.reached, a, "encoding")
+    await wait_until(lambda: waiting_for(env, second) == {"gpu"})
+    assert await state_of(client, auth, second) == "queued"
+
+    gates.let_go(a, "encoding")
+    assert await asyncio.to_thread(gates.reached, a, "scoring")
+    assert await asyncio.to_thread(gates.reached, b, "encoding")
+    assert [await state_of(client, auth, job_id) for job_id in (first, second)] == ["scoring", "encoding"]
+
+    gates.let_go(b, "encoding")
+    await wait_until(lambda: waiting_for(env, second) == {"cpu"})
+    assert await state_of(client, auth, second) == "queued"
+    gates.let_go(a, "scoring")
+    assert await asyncio.to_thread(gates.reached, b, "scoring")
+    gates.let_go(b, "scoring")
+    for job_id in (first, second):
+        assert (await wait_for_state(client, auth, job_id, "done", "failed"))["state"] == "done"
+    assert env.encoder.max_in_stage == {"encoding": 1, "scoring": 1}
+
+
+async def test_a_third_job_waits_as_queued_while_two_are_in_hand(client, auth, env):
+    gates = StageGates()
+    env.encoder.report_stages = ["encoding"]
+    env.encoder.in_stage = gates
+    ids = await submit_all(client, auth, 3)
+    a, b, c = (source_of(env, job_id) for job_id in ids)
+
+    assert await asyncio.to_thread(gates.reached, a, "encoding")
+    await wait_until(lambda: waiting_for(env, ids[1]) == {"gpu"})
+    assert await state_of(client, auth, ids[2]) == "queued"
+    assert sorted(env.encoder.sources) == sorted([a, b])
+
+    for src in (a, b, c):
+        assert await asyncio.to_thread(gates.reached, src, "encoding")
+        gates.let_go(src, "encoding")
+    for job_id in ids:
+        await wait_for_state(client, auth, job_id, "done")
+
+
+async def test_a_job_deleted_while_it_waits_for_a_slot_stops_and_its_folder_goes_once(
+    client, auth, env, monkeypatch
+):
+    gates = StageGates()
+    env.encoder.report_stages = ["encoding"]
+    env.encoder.in_stage = gates
+    removed = []
+    real_remove = env.store.remove_folder
+    monkeypatch.setattr(env.store, "remove_folder", lambda job: removed.append(job.id) or real_remove(job))
+    first, second = await submit_all(client, auth, 2)
+    assert await asyncio.to_thread(gates.reached, source_of(env, first), "encoding")
+    await wait_until(lambda: waiting_for(env, second) == {"gpu"})
+
+    assert (await client.delete(f"/v1/jobs/{second}", headers=auth)).status == 200
+    await wait_until(lambda: not (env.work / second).exists() and not env.runner.holds(second))
+    assert waiting_for(env, second) is None
+    gates.let_go(source_of(env, first), "encoding")
+    await wait_for_state(client, auth, first, "done")
+    await wait_until(lambda: env.runner.busy is False)
+    assert [src for src, _ in env.encoder.entered] == [source_of(env, first)]
+    assert removed.count(second) == 1
+
+
+async def test_stop_joins_every_job_thread(client, auth, env):
+    env.encoder.spin_until_stopped = True
+    _, second, _ = await submit_all(client, auth, 3)
+    await wait_until(lambda: waiting_for(env, second) == {"gpu"})
+    threads = list(env.runner._threads)
+    assert len(threads) == 2 and all(thread.is_alive() for thread in threads)
+
+    await asyncio.to_thread(env.runner.stop)
+    assert not any(thread.is_alive() for thread in threads)
+
+
+async def test_a_restart_fails_every_unfinished_job_as_restarted(client, auth, env):
+    env.encoder.spin_until_stopped = True
+    ids = await submit_all(client, auth, 3)
+    await wait_until(lambda: waiting_for(env, ids[1]) == {"gpu"})
+    await asyncio.to_thread(env.runner.stop)
+
+    revived = jobs.JobStore(env.work)
+    revived.load()
+    for job_id in ids:
+        status = revived.get(job_id).status()
+        assert (status["state"], status["error_code"]) == ("failed", "restarted")
+
+
+async def test_a_cpu_encoder_takes_the_scoring_slot_instead_of_the_gpu(client, auth, env):
+    env.runner.encoder_name = "libsvtav1"
+    gates = StageGates()
+    env.encoder.report_stages = ["encoding", "scoring"]
+    env.encoder.in_stage = gates
+    first, second = await submit_all(client, auth, 2)
+    a, b = source_of(env, first), source_of(env, second)
+
+    assert await asyncio.to_thread(gates.reached, a, "encoding")
+    await wait_until(lambda: waiting_for(env, second) == {"cpu"})
+    gates.let_go(a, "encoding")
+    assert await asyncio.to_thread(gates.reached, a, "scoring")
+    assert waiting_for(env, second) == {"cpu"}
+    gates.let_go(a, "scoring")
+    for stage in ("encoding", "scoring"):
+        assert await asyncio.to_thread(gates.reached, b, stage)
+        gates.let_go(b, stage)
+    for job_id in (first, second):
+        await wait_for_state(client, auth, job_id, "done")
+    assert env.encoder.entered == [(a, "encoding"), (a, "scoring"), (b, "encoding"), (b, "scoring")]
+
+
+async def test_a_cpu_encode_and_a_gpu_encode_run_side_by_side(debug_client, env):
+    auth = await pair(debug_client, env)
+    gates = StageGates()
+    env.encoder.report_stages = ["encoding"]
+    env.encoder.in_stage = gates
+    ids = []
+    for preset in ("debug-bad", "balanced"):
+        payload = preset.encode()
+        job_id = await upload_all(debug_client, auth, payload, preset=preset)
+        await complete(debug_client, auth, job_id, payload)
+        ids.append(job_id)
+
+    for job_id in ids:
+        assert await asyncio.to_thread(gates.reached, source_of(env, job_id), "encoding")
+    assert env.encoder.max_in_stage["encoding"] == 2
+    for job_id in ids:
+        gates.let_go(source_of(env, job_id), "encoding")
+        await wait_for_state(debug_client, auth, job_id, "done")
 
 
 async def test_progress_and_state_follow_the_encoder(client, auth, env):
@@ -686,6 +889,26 @@ async def test_repeating_create_does_not_need_new_space(client, auth, monkeypatc
         headers=auth,
     )
     assert again.status == 200
+
+
+async def test_creating_a_job_reserves_room_for_every_unfinished_job_on_the_work_drive(client, auth, env, monkeypatch):
+    monkeypatch.setattr(jobs, "free_bytes", lambda path: jobs.SPACE_RESERVE + 400)
+    first, response = await create_job(client, auth, 100)
+    assert response.status == 200
+    second, response = await create_job(client, auth, 100)
+    assert response.status == 200
+    third, refused = await create_job(client, auth, 1)
+    assert refused.status == 507
+    assert "error" in await refused.json()
+    assert env.store.get(third) is None and not (env.work / third).exists()
+
+    # What a job already holds on the drive is no longer room it still needs.
+    assert (await put(client, auth, first, b"x" * 100, 0)).status == 200
+    assert (await create_job(client, auth, 1))[1].status == 200
+    fourth, refused = await create_job(client, auth, 50)
+    assert refused.status == 507
+    env.store.get(second).state = "failed"
+    assert (await create_job(client, auth, 50, fourth))[1].status == 200
 
 
 async def test_a_peer_that_is_not_on_the_local_network_gets_403_before_anything_else(env, aiohttp_client):
@@ -1195,6 +1418,53 @@ async def test_creating_a_job_is_a_507_when_the_backup_drive_is_short(bclient, b
     assert refused.status == 507
     assert "backup" in (await refused.json())["error"]
     assert env.store.get(job_id) is None
+
+
+async def test_creating_a_job_reserves_backup_room_for_every_job_not_yet_backed_up(bclient, bauth, env, monkeypatch):
+    monkeypatch.setattr(jobs, "free_bytes", lambda path: 100 * GB)
+    monkeypatch.setattr(backup, "free_bytes", lambda path: jobs.SPACE_RESERVE + 150)
+    payload = b"a" * 100
+    first = await create_backed(bclient, bauth, payload)
+    assert (await create_job(bclient, bauth, 50))[1].status == 200
+    job_id, refused = await create_job(bclient, bauth, 1)
+    assert refused.status == 507
+    assert "backup" in (await refused.json())["error"]
+    assert env.store.get(job_id) is None
+
+    await complete(bclient, bauth, first, payload)
+    assert (await wait_for_state(bclient, bauth, first, "done", "failed"))["state"] == "done"
+    assert (await create_job(bclient, bauth, 1, job_id))[1].status == 200
+
+
+async def test_two_backups_never_run_at_once_and_go_in_submission_order(bclient, bauth, env, monkeypatch):
+    real = BackupFolder.store
+    first, second = str(uuid.uuid4()), str(uuid.uuid4())
+    first_in, let_first_go = threading.Event(), threading.Event()
+    log = []
+
+    def tracked(self, source, **kwargs):
+        log.append(("start", kwargs["job_id"]))
+        if kwargs["job_id"] == first:
+            first_in.set()
+            assert let_first_go.wait(10)
+        try:
+            return real(self, source, **kwargs)
+        finally:
+            log.append(("end", kwargs["job_id"]))
+
+    monkeypatch.setattr(BackupFolder, "store", tracked)
+    for job_id, name in ((first, "A.MOV"), (second, "B.MOV")):
+        payload = name.encode() * 10
+        await create_backed(bclient, bauth, payload, filename=name, job_id=job_id)
+        assert (await complete(bclient, bauth, job_id, payload)).status == 200
+
+    assert await asyncio.to_thread(first_in.wait, 5)
+    await wait_until(lambda: waiting_for(env, second) == {"backup"})
+    assert await state_of(bclient, bauth, second) == "queued"
+    let_first_go.set()
+    for job_id in (first, second):
+        assert (await wait_for_state(bclient, bauth, job_id, "done", "failed"))["state"] == "done"
+    assert log == [("start", first), ("end", first), ("start", second), ("end", second)]
 
 
 async def test_creating_a_job_is_refused_when_the_backup_drive_is_unreachable(bclient, bauth, env, monkeypatch):

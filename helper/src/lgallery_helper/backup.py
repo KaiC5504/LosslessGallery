@@ -14,6 +14,7 @@ import re
 import shutil
 import stat
 import sys
+import threading
 import unicodedata
 import uuid
 from collections.abc import Callable
@@ -295,6 +296,8 @@ class BackupFolder:
     def __init__(self, root: Path, helper_version: str):
         self.root = Path(root)
         self.helper_version = helper_version
+        self._writers = 0
+        self._writers_lock = threading.Lock()
 
     def free_bytes(self) -> int:
         return free_bytes(self.root)
@@ -318,8 +321,15 @@ class BackupFolder:
             if not self.root.is_dir():
                 raise BackupFailed(MISSING)
             folder.mkdir(parents=True, exist_ok=True)
-            self._sweep_partials(folder)
-            name = self._place(source, folder, safe_leaf(filename, ext), job_id, note, should_stop)
+            with self._writers_lock:
+                if not self._writers:
+                    self._sweep_partials(folder)
+                self._writers += 1
+            try:
+                name = self._place(source, folder, safe_leaf(filename, ext), job_id, note, should_stop)
+            finally:
+                with self._writers_lock:
+                    self._writers -= 1
         except OSError as exc:
             log.warning("backing up job %s failed: %s", job_id, exc)
             raise BackupFailed(_reason(exc)) from exc
@@ -327,7 +337,7 @@ class BackupFolder:
 
     @staticmethod
     def _sweep_partials(folder: Path) -> None:
-        # One worker backs up at a time, so any partial here is left over from a crash.
+        # Only called while no other backup is being written, so any partial here is left over from a crash.
         with os.scandir(folder) as entries:
             for entry in entries:
                 if PARTIAL.fullmatch(entry.name) and entry.is_file(follow_symlinks=False):

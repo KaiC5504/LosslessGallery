@@ -47,6 +47,8 @@ class Context:
     encoders: Callable[[], list[str]]
     locks: dict[str, asyncio.Lock] = field(default_factory=dict)
     allow_debug_presets: bool = False
+    # Accepting a job reserves room for it, so two requests must not both count the same room.
+    admission: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
 CONTEXT = web.AppKey("context", Context)
@@ -196,24 +198,27 @@ async def create_job(request: web.Request) -> web.Response:
 
     if reply := existing_reply():
         return reply
-    if ctx.store.free_bytes() < size * 2 + jobs.SPACE_RESERVE:
-        raise ApiError(507, "There is not enough free space on this PC to convert this video.")
-    folder = ctx.runner.backup
-    if folder is not None:
-        try:
-            room = await asyncio.to_thread(folder.free_bytes)
-        except OSError:
-            raise ApiError(503, "The backup folder on this PC cannot be reached. Is its drive connected?") from None
-        if room < size + jobs.SPACE_RESERVE:
-            raise ApiError(507, "There is not enough free space on the backup drive of this PC to keep the original.")
-        # A repeat of this request may have created the job while the drive was being asked.
+    async with ctx.admission:
         if reply := existing_reply():
             return reply
-    leaf = body["filename"].replace("\\", "/").rsplit("/", 1)[-1][-backup.MAX_FILENAME_CHARS:]
-    try:
-        job = ctx.store.create(job_id, ext, size, preset, filename=leaf, capture_date=capture_date, albums=albums)
-    except FileExistsError:
-        raise ApiError(409, "This job id is already in use.") from None
+        work_reserved, backup_reserved = ctx.store.reserved()
+        if ctx.store.free_bytes() - work_reserved < size * 2 + jobs.SPACE_RESERVE:
+            raise ApiError(507, "There is not enough free space on this PC to convert this video.")
+        folder = ctx.runner.backup
+        if folder is not None:
+            try:
+                room = await asyncio.to_thread(folder.free_bytes)
+            except OSError:
+                raise ApiError(503, "The backup folder on this PC cannot be reached. Is its drive connected?") from None
+            if room - backup_reserved < size + jobs.SPACE_RESERVE:
+                raise ApiError(
+                    507, "There is not enough free space on the backup drive of this PC to keep the original."
+                )
+        leaf = body["filename"].replace("\\", "/").rsplit("/", 1)[-1][-backup.MAX_FILENAME_CHARS:]
+        try:
+            job = ctx.store.create(job_id, ext, size, preset, filename=leaf, capture_date=capture_date, albums=albums)
+        except FileExistsError:
+            raise ApiError(409, "This job id is already in use.") from None
     return web.json_response({"received": job.received})
 
 
@@ -315,10 +320,9 @@ async def result(request: web.Request) -> web.StreamResponse:
 async def delete_job(request: web.Request) -> web.Response:
     ctx = request.app[CONTEXT]
     job = _job(request)
-    ctx.store.discard(job)
+    held = ctx.runner.discard(job)
     ctx.locks.pop(job.id, None)
-    # Checked after the job is marked deleted: a worker that finishes later sees the mark and removes the folder.
-    if not ctx.runner.holds(job.id):
+    if not held:
         await asyncio.to_thread(ctx.store.remove_folder, job)
     return web.json_response({})
 
@@ -334,6 +338,8 @@ def create_app(
     allow_debug_presets: bool = False,
 ) -> web.Application:
     app = web.Application(middlewares=[_errors, _local_peers_only, _require_token])
+    if runner.encoders is None:
+        runner.encoders = encoders
     app[CONTEXT] = Context(
         devices, codes, store, runner, helper_name, encoders, allow_debug_presets=allow_debug_presets
     )

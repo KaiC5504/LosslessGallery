@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import json
 import logging
 import os
@@ -14,7 +15,7 @@ from pathlib import Path
 from .backup import UNKNOWN as BACKUP_ERROR
 from .backup import VIDEO_EXTENSIONS, BackupFailed, BackupFolder
 from .encode import DEBUG_PRESET, EncodeReport, UnsupportedInput
-from .ffmpeg import HelperError
+from .ffmpeg import SOFTWARE_ENCODER, HelperError
 
 log = logging.getLogger("lgallery_helper.jobs")
 
@@ -23,6 +24,10 @@ PRESETS = ("balanced", "smaller")
 MAX_AGE_SECONDS = 7 * 24 * 3600
 SPACE_RESERVE = 1024**3
 HASH_CHUNK = 1024 * 1024
+JOB_THREADS = 2
+BACKUP_SLOT, GPU_SLOT, CPU_SLOT = "backup", "gpu", "cpu"
+# Only a safety net: a stop or a delete wakes a waiting job at once.
+SLOT_POLL_SECONDS = 0.25
 
 RECEIVING, QUEUED, ENCODING, SCORING, DONE, FAILED = (
     "receiving", "queued", "encoding", "scoring", "done", "failed"
@@ -67,6 +72,18 @@ def sha256_of_file(path: Path) -> str:
         while block := handle.read(HASH_CHUNK):
             digest.update(block)
     return digest.hexdigest()
+
+
+def _bytes_written(job: "Job") -> int:
+    total = 0
+    for current, _, names in os.walk(job.dir):
+        for name in names:
+            if name not in ("state.json", "state.json.tmp"):
+                try:
+                    total += os.stat(os.path.join(current, name)).st_size
+                except OSError:
+                    pass  # gone between listing and asking
+    return total
 
 
 def parse_job_id(text: object) -> str | None:
@@ -197,6 +214,13 @@ class JobStore:
         with self._lock:
             return self._jobs.get(job_id) if job_id else None
 
+    def reserved(self) -> tuple[int, int]:
+        """Bytes that accepted, unfinished jobs may still write: (work drive, backup drive)."""
+        with self._lock:
+            live = [job for job in self._jobs.values() if job.state in (RECEIVING, *_UNFINISHED)]
+        work = sum(max(0, 2 * job.size - _bytes_written(job)) for job in live)
+        return work, sum(job.size for job in live if job.backup is None)
+
     def create(
         self, job_id: str, ext: str, size: int, preset: str, *,
         filename: str | None = None, capture_date: str | None = None, albums: list[str] | None = None,
@@ -252,51 +276,83 @@ Encode = Callable[..., EncodeReport]
 
 
 class JobRunner:
-    """Runs queued jobs one at a time, first in first out, on a worker thread."""
+    """Works on up to JOB_THREADS jobs at once, oldest first, on worker threads.
+
+    The jobs share one backup, one GPU encode and one CPU pass (scoring, or a CPU encode) at a
+    time; each is taken at a stage change, and a job waiting for one reports itself queued.
+    """
 
     def __init__(
         self, store: JobStore, encode: Encode, encoder_name: str = "auto", full_speed: bool = False,
-        backup: BackupFolder | None = None,
+        backup: BackupFolder | None = None, encoders: Callable[[], list[str]] | None = None,
     ):
         self.store = store
         self.encode = encode
         self.encoder_name = encoder_name
         self.full_speed = full_speed
         self.backup = backup
+        # What "auto" will pick, best first; without it "auto" is taken to be a GPU encoder.
+        self.encoders = encoders
         self._queue: queue.Queue[Job | None] = queue.Queue()
-        self._outstanding: set[str] = set()
         self._stopping = False
-        self._lock = threading.Lock()
-        self._thread: threading.Thread | None = None
+        self._lock = threading.Condition()
+        self._threads: list[threading.Thread] = []
+        self._tickets = itertools.count()
+        # Keyed by job id and guarded by _lock. _order has every job from submit until its
+        # thread lets it go, with its place in the queue.
+        self._order: dict[str, int] = {}
+        self._held: dict[str, frozenset[str]] = {}
+        self._waiting: dict[str, frozenset[str]] = {}
+        self._backed_up: set[str] = set()
+        self._started: set[str] = set()
 
     @property
     def busy(self) -> bool:
-        return bool(self._outstanding)
+        with self._lock:
+            return bool(self._order)
 
     def start(self) -> None:
         self._stopping = False
-        self._thread = threading.Thread(target=self._work, name="encode-worker", daemon=True)
-        self._thread.start()
+        self._threads = [
+            threading.Thread(target=self._work, name=f"job-worker-{n}", daemon=True) for n in range(JOB_THREADS)
+        ]
+        for thread in self._threads:
+            thread.start()
 
     def stop(self, timeout: float = 10) -> None:
-        self._stopping = True
-        self._queue.put(None)
-        if self._thread:
-            self._thread.join(timeout)
+        with self._lock:
+            self._stopping = True
+            self._lock.notify_all()
+        for _ in self._threads:
+            self._queue.put(None)
+        deadline = time.monotonic() + timeout
+        for thread in self._threads:
+            thread.join(max(0.0, deadline - time.monotonic()))
 
     def submit(self, job: Job) -> None:
-        if job.deleted:
-            return
+        with self._lock:
+            if job.deleted:
+                return
+            self._order[job.id] = next(self._tickets)
         job.state, job.progress = QUEUED, 0.0
         self._save(job)
-        with self._lock:
-            self._outstanding.add(job.id)
         self._queue.put(job)
 
     def holds(self, job_id: str) -> bool:
         """True while the job is queued or running; the worker then removes the folder of a deleted job."""
         with self._lock:
-            return job_id in self._outstanding
+            return job_id in self._order
+
+    def discard(self, job: Job) -> bool:
+        """Delete the job from the store; True when a job thread holds it and will remove its folder.
+
+        It is decided under the lock the thread takes when it lets the job go, so exactly one
+        side removes the folder.
+        """
+        with self._lock:
+            self.store.discard(job)
+            self._lock.notify_all()
+            return job.id in self._order
 
     def _save(self, job: Job) -> None:
         # A full disk must not take the worker down: the in-memory state stays right for the phone.
@@ -315,8 +371,13 @@ class JobRunner:
                 self._fail(job, UNEXPECTED_ERROR, ENCODE_FAILED)
             finally:
                 with self._lock:
-                    self._outstanding.discard(job.id)
-                if job.deleted:
+                    self._order.pop(job.id, None)
+                    self._held.pop(job.id, None)
+                    self._backed_up.discard(job.id)
+                    self._started.discard(job.id)
+                    self._lock.notify_all()
+                    remove = job.deleted
+                if remove:
                     try:
                         self.store.remove_folder(job)
                     except Exception:
@@ -324,15 +385,74 @@ class JobRunner:
             if self._stopping:
                 return
 
+    def _encode_slots(self, job: Job) -> frozenset[str]:
+        encoder = SOFTWARE_ENCODER if job.preset == DEBUG_PRESET else self.encoder_name
+        if encoder == "auto":
+            found = self.encoders() if self.encoders else []
+            encoder = found[0] if found else "av1_nvenc"
+        if encoder == SOFTWARE_ENCODER:
+            return frozenset({CPU_SLOT})
+        if encoder == "av1_nvenc":
+            return frozenset({GPU_SLOT})
+        # qsv and amf decode on the CPU with as many threads as a scoring pass uses.
+        return frozenset({GPU_SLOT, CPU_SLOT})
+
+    def _claim(
+        self, job: Job, slots: frozenset[str], stop_if_asked: Callable[[], None], *,
+        encoding: bool = False, backup: bool = False,
+    ) -> None:
+        """Let go of what the job holds and take `slots`, as queued for as long as they are busy."""
+        with self._lock:
+            if self._held.get(job.id) == slots:
+                return
+            self._held.pop(job.id, None)
+            self._lock.notify_all()
+            if not self._may_take(job.id, slots, encoding, backup):
+                job.state, job.progress = QUEUED, 0.0
+                self._waiting[job.id] = slots
+                try:
+                    while not self._may_take(job.id, slots, encoding, backup):
+                        stop_if_asked()
+                        self._lock.wait(SLOT_POLL_SECONDS)
+                finally:
+                    del self._waiting[job.id]
+                    self._lock.notify_all()
+            self._held[job.id] = slots
+            if encoding:
+                self._started.add(job.id)
+
+    def _may_take(self, job_id: str, slots: frozenset[str], encoding: bool, backup: bool) -> bool:
+        place = self._order[job_id]
+        older = [other for other, n in self._order.items() if n < place]
+        # Backups and first encodes go in submission order; after that the older job goes first.
+        if backup and not self._backed_up.issuperset(older):
+            return False
+        if encoding and job_id not in self._started and not self._started.issuperset(older):
+            return False
+        if any(slots & held for other, held in self._held.items() if other != job_id):
+            return False
+        return not any(slots & self._waiting.get(other, frozenset()) for other in older)
+
+    def _release(self, job: Job, *, backed_up: bool = False) -> None:
+        with self._lock:
+            self._held.pop(job.id, None)
+            if backed_up:
+                self._backed_up.add(job.id)
+            self._lock.notify_all()
+
     def _run(self, job: Job) -> None:
         def stop_if_asked() -> None:
             if self._stopping or job.deleted:
                 raise Cancelled
 
+        encode_slots = self._encode_slots(job)
+
         def on_stage(stage: str) -> None:
             stop_if_asked()
-            job.state = SCORING if stage == "scoring" else ENCODING
-            job.progress = 1.0 if stage == "scoring" else 0.0
+            scoring = stage == "scoring"
+            self._claim(job, frozenset({CPU_SLOT}) if scoring else encode_slots, stop_if_asked, encoding=not scoring)
+            job.state = SCORING if scoring else ENCODING
+            job.progress = 1.0 if scoring else 0.0
 
         def on_progress(fraction: float) -> None:
             stop_if_asked()
@@ -340,7 +460,14 @@ class JobRunner:
 
         source = job.source_path
         if self.backup is not None:
-            source = self._back_up(job, stop_if_asked)
+            try:
+                self._claim(job, frozenset({BACKUP_SLOT}), stop_if_asked, backup=True)
+            except Cancelled:
+                return
+            try:
+                source = self._back_up(job, stop_if_asked)
+            finally:
+                self._release(job, backed_up=True)
             # The note is written even after a delete, so the delete may have landed meanwhile.
             if source is None or self._stopping or job.deleted:
                 return
@@ -348,10 +475,13 @@ class JobRunner:
         job.state = ENCODING
         self._save(job)
         try:
-            report = self.encode(
-                source, job.result_path, job.preset, self.encoder_name, self.full_speed,
-                on_progress, on_stage,
-            )
+            try:
+                report = self.encode(
+                    source, job.result_path, job.preset, self.encoder_name, self.full_speed,
+                    on_progress, on_stage,
+                )
+            finally:
+                self._release(job)
             job.result_sha256 = sha256_of_file(job.result_path)
         except Cancelled:
             return

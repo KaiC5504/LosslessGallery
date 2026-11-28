@@ -239,10 +239,16 @@ class _Job:
     probe_seconds: float | None = None
     encode_seconds: list[float] = field(default_factory=list)
     score_seconds: list[float] = field(default_factory=list)
+    # The caller's on_stage may wait for a turn on the GPU or CPU; that wait is not work.
+    stage_wait_seconds: float = 0.0
 
     def announce(self, stage: str) -> None:
         if self.on_stage:
-            self.on_stage(stage)
+            began = time.monotonic()
+            try:
+                self.on_stage(stage)
+            finally:
+                self.stage_wait_seconds += time.monotonic() - began
 
 
 def _attempt_path(dst: Path, attempt: int) -> Path:
@@ -349,7 +355,7 @@ def _quick_start(job: _Job, encoder: str, start: int) -> int | None:
     if job.info.duration < QUICK_MIN_DURATION:
         return None
     qualities = sorted({max(QUALITY_FLOOR, q) for q in (start + QUALITY_STEP, start, start - QUALITY_STEP)}, reverse=True)
-    began = time.monotonic()
+    began, waited = time.monotonic(), job.stage_wait_seconds
     try:
         windows = _sample_windows(job.tools, job.src, job.info.duration)
         if not windows:
@@ -378,7 +384,8 @@ def _quick_start(job: _Job, encoder: str, start: int) -> int | None:
         return None
     finally:
         # Summed over every encoder tried, like the attempts' times.
-        job.probe_seconds = (job.probe_seconds or 0.0) + time.monotonic() - began
+        work = time.monotonic() - began - (job.stage_wait_seconds - waited)
+        job.probe_seconds = (job.probe_seconds or 0.0) + work
 
 
 def _closed_loop(job: _Job, encoder: str) -> EncodeReport:

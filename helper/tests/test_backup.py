@@ -287,6 +287,59 @@ def test_partials_left_by_a_crash_are_swept_but_nothing_else(folder, source):
     assert all(p.read_bytes() == b"keep" for p in keep)
 
 
+def test_a_partial_being_written_is_never_swept_by_another_backup(folder, source, tmp_path, monkeypatch):
+    real_create, real_remove = backup._create, backup._remove_quietly
+    writing, release = threading.Event(), threading.Event()
+    first_partial, swept, seen = [], [], []
+
+    class Slow:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+        def write(self, block):
+            self.handle.write(block)
+            writing.set()
+            assert release.wait(5)
+
+        def flush(self):
+            self.handle.flush()
+
+        def fileno(self):
+            return self.handle.fileno()
+
+    def create(path):
+        if first_partial:
+            return real_create(path)
+        first_partial.append(path)
+        return Slow(real_create(path))
+
+    monkeypatch.setattr(backup, "_create", create)
+    monkeypatch.setattr(backup, "_remove_quietly", lambda path: swept.append(path) or real_remove(path))
+    worker = threading.Thread(target=lambda: seen.append(store(folder, source)))
+    worker.start()
+    assert writing.wait(5)
+    other = tmp_path / "other.mov"
+    other.write_bytes(b"another video")
+
+    second = store(folder, other, job_id="feedbeef-1111-4111-8111-111111111111", filename="OTHER.MOV")
+    assert first_partial[0].exists()
+    assert first_partial[0] not in swept
+    release.set()
+    worker.join(5)
+
+    assert (seen[0].relative_path, second.relative_path) == ("2024/2024-07/IMG_0001.MOV", "2024/2024-07/OTHER.MOV")
+    assert files_under(folder.root) == [
+        "2024/2024-07/IMG_0001.MOV", "2024/2024-07/IMG_0001.MOV.json",
+        "2024/2024-07/OTHER.MOV", "2024/2024-07/OTHER.MOV.json",
+    ]
+
+
 @pytest.mark.parametrize(("filename", "expected"), [
     ("IMG_0001.MOV", "IMG_0001.MOV"),
     ("clip.mov", "clip.mov"),
