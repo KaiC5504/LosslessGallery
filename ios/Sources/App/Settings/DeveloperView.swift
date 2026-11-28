@@ -12,6 +12,11 @@ struct DeveloperView: View {
     var body: some View {
         List {
             Section {
+                NavigationLink("Round-trip smallest video") {
+                    RoundTripView()
+                }
+            }
+            Section {
                 Button("Import smallest video untouched") {
                     let videos = environment.photos.videos
                     let database = environment.database
@@ -79,52 +84,23 @@ struct DeveloperView: View {
 
 /// Off the main actor: these read whole files.
 private enum DeveloperActions {
-    /// The phone is nearly full, so the smallest video is the one most likely to fit.
     static func importSmallest(of videos: [PHAsset], database: GalleryDatabase,
                                vault: VaultWriter) async throws -> String {
         let imported = Set(try database.items().compactMap(\.sidecar.photosLocalIdentifier))
-        let candidates = videos
-            .filter { !imported.contains($0.localIdentifier) }
-            .compactMap { asset -> (asset: PHAsset, size: Int64)? in
-                guard let resource = OriginalReader.resource(for: asset, role: .original),
-                      let size = OriginalReader.fileSize(of: resource) else { return nil }
-                return (asset, size)
-            }
-            .sorted { $0.size < $1.size }
-
-        var notOnDevice = 0
-        var special = 0
-        var unreadable = 0
-        for candidate in candidates {
-            try Task.checkCancellation()
-            let inventory: (subtypes: Set<String>, tracks: TrackInventory)
-            do {
-                inventory = try await OriginalReader.inventory(of: candidate.asset)
-            } catch OriginalReadError.notOnDevice {
-                notOnDevice += 1
-                continue
-            } catch {
-                unreadable += 1
-                continue
-            }
-            guard ConvertibilityRule.evaluate(subtypes: inventory.subtypes, tracks: inventory.tracks)
-                    == .convertible else {
-                special += 1
-                continue
-            }
-            let sidecar = try await vault.importUntouched(asset: candidate.asset)
-            var lines = describe(sidecar)
-            if notOnDevice + special + unreadable > 0 {
-                lines.append("Skipped smaller ones: \(notOnDevice) only in iCloud, \(special) staying in Photos, "
-                             + "\(unreadable) unreadable.")
-            }
-            return lines.joined(separator: "\n")
+        let pick = try await SmallestConvertible.find(in: videos, excluding: imported)
+        guard let asset = pick.asset else {
+            return """
+                Nothing imported: no convertible video on this iPhone that is not in the vault yet.
+                \(videos.count) videos, \(imported.count) already imported, \(pick.notOnDevice) only in iCloud, \
+                \(pick.special) staying in Photos, \(pick.unreadable) unreadable.
+                """
         }
-        return """
-            Nothing imported: no convertible video on this iPhone that is not in the vault yet.
-            \(videos.count) videos, \(imported.count) already imported, \(notOnDevice) only in iCloud, \
-            \(special) staying in Photos, \(unreadable) unreadable.
-            """
+        let sidecar = try await vault.importUntouched(asset: asset)
+        var lines = describe(sidecar)
+        if let skipped = pick.skippedSummary {
+            lines.append(skipped)
+        }
+        return lines.joined(separator: "\n")
     }
 
     static func rehash(layout: VaultLayout) async throws -> String {
@@ -196,5 +172,55 @@ private enum DeveloperActions {
             "as \(rendition.masterFilename)",
             "SHA-256 \(rendition.masterSHA256)",
         ]
+    }
+}
+
+/// The phone is nearly full, so the smallest video is the one most likely to fit.
+struct SmallestConvertible {
+    var asset: PHAsset?
+    var size: Int64 = 0
+    var notOnDevice = 0
+    var special = 0
+    var unreadable = 0
+
+    var skippedSummary: String? {
+        guard notOnDevice + special + unreadable > 0 else { return nil }
+        return "Skipped smaller ones: \(notOnDevice) only in iCloud, \(special) staying in Photos, "
+            + "\(unreadable) unreadable."
+    }
+
+    static func find(in videos: [PHAsset], excluding: Set<String> = []) async throws -> SmallestConvertible {
+        let candidates = videos
+            .filter { !excluding.contains($0.localIdentifier) }
+            .compactMap { asset -> (asset: PHAsset, size: Int64)? in
+                guard let resource = OriginalReader.resource(for: asset, role: .original),
+                      let size = OriginalReader.fileSize(of: resource) else { return nil }
+                return (asset, size)
+            }
+            .sorted { $0.size < $1.size }
+
+        var pick = SmallestConvertible()
+        for candidate in candidates {
+            try Task.checkCancellation()
+            let inventory: (subtypes: Set<String>, tracks: TrackInventory)
+            do {
+                inventory = try await OriginalReader.inventory(of: candidate.asset)
+            } catch OriginalReadError.notOnDevice {
+                pick.notOnDevice += 1
+                continue
+            } catch {
+                pick.unreadable += 1
+                continue
+            }
+            guard ConvertibilityRule.evaluate(subtypes: inventory.subtypes, tracks: inventory.tracks)
+                    == .convertible else {
+                pick.special += 1
+                continue
+            }
+            pick.asset = candidate.asset
+            pick.size = candidate.size
+            return pick
+        }
+        return pick
     }
 }
