@@ -70,10 +70,14 @@ def _run_libvmaf(
     # ffmpeg runs in a scratch folder and writes a plain relative file name.
     with tempfile.TemporaryDirectory(prefix="lgallery-vmaf-") as scratch:
         log_name = "vmaf.json"
+        # Frames are paired by their index, not their timestamps: after a seek the two files'
+        # timebases round the start differently and libvmaf's frame sync then pairs some frames
+        # with their neighbours. The frame counts are checked by the callers instead.
         graph = (
-            "[0:v]setpts=PTS-STARTPTS,format=yuv420p10le[d];"
-            "[1:v]setpts=PTS-STARTPTS,format=yuv420p10le[r];"
-            f"[d][r]libvmaf=n_threads={threads}:n_subsample={subsample}:log_fmt=json:log_path={log_name}"
+            "[0:v]settb=1/30,setpts=N,format=yuv420p10le[d];"
+            "[1:v]settb=1/30,setpts=N,format=yuv420p10le[r];"
+            f"[d][r]libvmaf=n_threads={threads}:n_subsample={subsample}:shortest=1"
+            f":log_fmt=json:log_path={log_name}"
         )
         cmd = [
             str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin",
@@ -125,7 +129,7 @@ def _score_window(
     )
     offset = window.first - begin
     values = [v for n, v in sorted(scores.items()) if offset <= n < offset + window.count]
-    if len(values) != math.ceil(window.count / subsample):
+    if len(scores) != math.ceil((end - begin) / subsample) or len(values) != math.ceil(window.count / subsample):
         raise HelperError(
             "Measuring quality with VMAF failed: a part of the converted video did not line up with the original."
         )

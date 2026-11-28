@@ -223,11 +223,15 @@ def _has_libvmaf() -> bool:
 def test_real_windows_score_the_same_frames_as_one_pass(tmp_path, monkeypatch):
     from lgallery_helper.ffmpeg import find_tools
 
-    ref, dist = tmp_path / "ref.mp4", tmp_path / "dist.mp4"
+    # 30 fps in a 1000 timescale jitters by a tick where the encode's 15360 does not: after a seek
+    # the two sides' timestamps no longer pair frame for frame, which is what broke an iPhone clip.
+    ref, dist = tmp_path / "ref.mov", tmp_path / "dist.mp4"
     run = lambda *a: subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *a], check=True)
     run("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=8", "-f", "lavfi", "-i",
-        "sine=duration=8", "-c:v", "libx264", "-bf", "2", "-g", "30", "-pix_fmt", "yuv420p", "-c:a", "aac", str(ref))
-    run("-i", str(ref), "-c:v", "libx264", "-crf", "38", "-c:a", "copy", str(dist))
+        "sine=duration=8", "-c:v", "libx264", "-bf", "2", "-g", "30", "-pix_fmt", "yuv420p", "-c:a", "aac",
+        "-video_track_timescale", "1000", str(ref))
+    run("-i", str(ref), "-c:v", "libx264", "-crf", "38", "-c:a", "copy", "-fps_mode", "passthrough",
+        "-video_track_timescale", "15360", str(dist))
     tools = find_tools()
     one_pass = vmaf.score(tools, dist, ref, threads=1, subsample=1)
     monkeypatch.setattr(vmaf, "WINDOW_MIN_FRAMES", 40)
