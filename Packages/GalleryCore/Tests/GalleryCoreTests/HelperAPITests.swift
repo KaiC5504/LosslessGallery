@@ -85,6 +85,130 @@ final class HelperAPITests: XCTestCase {
         XCTAssertEqual(complete, ["sha256": "ab"])
     }
 
+    func testStatusFromBeforeBackupsStillDecodes() throws {
+        let status = try HelperAPI.makeDecoder().decode(HelperStatus.self, from: Data("""
+            {"helper_version":"0.1.0","encoders":["libsvtav1"],"busy":true,"free_bytes":5}
+            """.utf8))
+        XCTAssertNil(status.backupEnabled)
+        XCTAssertNil(status.backupFreeBytes)
+    }
+
+    func testStatusDecodesBackupFields() throws {
+        let status = try HelperAPI.makeDecoder().decode(HelperStatus.self, from: Data("""
+            {"helper_version":"0.2.0","encoders":[],"busy":false,"free_bytes":5,\
+            "backup_enabled":true,"backup_free_bytes":900000000000}
+            """.utf8))
+        XCTAssertEqual(status.backupEnabled, true)
+        XCTAssertEqual(status.backupFreeBytes, 900_000_000_000)
+        let off = try HelperAPI.makeDecoder().decode(HelperStatus.self, from: Data("""
+            {"helper_version":"0.2.0","encoders":[],"busy":false,"free_bytes":5,\
+            "backup_enabled":false,"backup_free_bytes":null}
+            """.utf8))
+        XCTAssertEqual(off.backupEnabled, false)
+        XCTAssertNil(off.backupFreeBytes)
+    }
+
+    func testStatusInitialiserKeepsItsOldShape() {
+        let status = HelperStatus(helperVersion: "1", encoders: [], busy: false, freeBytes: 1)
+        XCTAssertNil(status.backupEnabled)
+        let full = HelperStatus(helperVersion: "1", encoders: [], busy: false, freeBytes: 1,
+                                backupEnabled: true, backupFreeBytes: 9)
+        XCTAssertEqual(full.backupFreeBytes, 9)
+    }
+
+    func testJobStatusFromBeforeBackupsStillDecodes() throws {
+        let job = try HelperAPI.makeDecoder().decode(RemoteJobStatus.self, from: Data("""
+            {"state":"done","received":1,"progress":1.0,"result_size":2,"result_sha256":"ab","encoder":"x",\
+            "quality":26,"met_target":true,"vmaf_mean":98.0,"vmaf_p1":96.0,"error":null}
+            """.utf8))
+        XCTAssertNil(job.backup)
+        XCTAssertNil(job.errorCode)
+    }
+
+    func testJobStatusDecodesBackupAndErrorCode() throws {
+        let job = try HelperAPI.makeDecoder().decode(RemoteJobStatus.self, from: Data("""
+            {"state":"encoding","received":1,"progress":0.0,"result_size":null,"result_sha256":null,"encoder":null,\
+            "quality":null,"met_target":null,"vmaf_mean":null,"vmaf_p1":null,"error":null,\
+            "backup":{"relative_path":"2026/2026-06/IMG_0001.MOV","sha256":"ab12",\
+            "backed_up_at":"2026-06-27T12:26:44+00:00"},"error_code":null}
+            """.utf8))
+        XCTAssertEqual(job.backup?.relativePath, "2026/2026-06/IMG_0001.MOV")
+        XCTAssertEqual(job.backup?.sha256, "ab12")
+        XCTAssertEqual(job.backup?.backedUpAt, Fixtures.captureDate)
+        XCTAssertNil(job.errorCode)
+
+        let failed = try HelperAPI.makeDecoder().decode(RemoteJobStatus.self, from: Data("""
+            {"state":"failed","received":1,"progress":0.0,"error":"The backup folder is full.",\
+            "error_code":"backup_failed","backup":null}
+            """.utf8))
+        XCTAssertEqual(failed.errorCode, "backup_failed")
+        XCTAssertNil(failed.backup)
+        XCTAssertTrue(failed.isFinished)
+        XCTAssertFalse(failed.isUnsupported)
+    }
+
+    func testUnsupportedIsRecognisedByCodeToo() throws {
+        let job = try HelperAPI.makeDecoder().decode(RemoteJobStatus.self, from: Data("""
+            {"state":"failed","received":1,"progress":0.0,"error":"This video is vp9.","error_code":"unsupported"}
+            """.utf8))
+        XCTAssertTrue(job.isUnsupported)
+    }
+
+    func testBackupInfoReadsEveryIsoShapeTheHelperMightWrite() throws {
+        let decoder = HelperAPI.makeDecoder()
+        func date(_ text: String) throws -> Date {
+            try decoder.decode(BackupInfo.self, from: Data(
+                #"{"relative_path":"a/b.mov","sha256":"ab","backed_up_at":"\#(text)"}"#.utf8)).backedUpAt
+        }
+        let expected = Fixtures.captureDate
+        XCTAssertEqual(try date("2026-06-27T12:26:44Z"), expected)
+        XCTAssertEqual(try date("2026-06-27T12:26:44+00:00"), expected)
+        XCTAssertEqual(try date("2026-06-27T20:26:44+08:00"), expected)
+        XCTAssertEqual(try date("2026-06-27T12:26:44"), expected)
+        XCTAssertEqual(try date("2026-06-27T12:26:44.250Z").timeIntervalSince(expected), 0.25, accuracy: 0.001)
+        XCTAssertEqual(try date("2026-06-27T12:26:44.123456+00:00").timeIntervalSince(expected), 0.123456,
+                       accuracy: 0.001)
+        XCTAssertThrowsError(try date("yesterday"))
+    }
+
+    func testBackupInfoRoundTripsAsIsoText() throws {
+        let info = BackupInfo(relativePath: "2026/2026-06/a.mov", sha256: "ab", backedUpAt: Fixtures.captureDate)
+        let data = try HelperAPI.makeEncoder().encode(info)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(object["relative_path"] as? String, "2026/2026-06/a.mov")
+        XCTAssertEqual((object["backed_up_at"] as? String)?.hasPrefix("2026-06-27T12:26:44"), true)
+        XCTAssertEqual(try HelperAPI.makeDecoder().decode(BackupInfo.self, from: data), info)
+    }
+
+    func testCreateJobCarriesCaptureDateAsIsoTextAndAlbums() throws {
+        let id = UUID(uuidString: "7B1E0000-0000-4000-8000-000000000001")!
+        let request = HelperAPI.CreateJobRequest(jobID: id, filename: "IMG_0001.MOV", size: 5, preset: "balanced",
+                                                 captureDate: Fixtures.captureDate, albums: ["Trip", "Family"])
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: HelperAPI.makeEncoder().encode(request)) as? [String: Any])
+        XCTAssertEqual(object["capture_date"] as? String, "2026-06-27T12:26:44Z")
+        XCTAssertEqual(object["albums"] as? [String], ["Trip", "Family"])
+        XCTAssertEqual(object["job_id"] as? String, id.uuidString)
+        XCTAssertEqual(object.count, 6)
+    }
+
+    func testCreateJobOmitsWhatItDoesNotHave() throws {
+        let id = UUID(uuidString: "7B1E0000-0000-4000-8000-000000000001")!
+        let request = HelperAPI.CreateJobRequest(jobID: id, filename: "a.MOV", size: 5, preset: "balanced",
+                                                 captureDate: nil, albums: nil)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: HelperAPI.makeEncoder().encode(request)) as? [String: Any])
+        XCTAssertNil(object["capture_date"])
+        XCTAssertNil(object["albums"])
+    }
+
+    func testOtherDatesAreStillEncodedTheOldWay() throws {
+        struct Stamp: Encodable { var madeAt: Date }
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: HelperAPI.makeEncoder().encode(Stamp(madeAt: Date(timeIntervalSinceReferenceDate: 5)))) as? [String: Any])
+        XCTAssertEqual((object["made_at"] as? NSNumber)?.doubleValue, 5)
+    }
+
     func testDecodesPairAndReceivedReplies() throws {
         let decoder = HelperAPI.makeDecoder()
         let pair = try decoder.decode(HelperAPI.PairReply.self, from: Data("""

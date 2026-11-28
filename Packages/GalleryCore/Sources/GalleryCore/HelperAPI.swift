@@ -5,12 +5,85 @@ public struct HelperStatus: Codable, Equatable, Sendable {
     public var encoders: [String]
     public var busy: Bool
     public var freeBytes: Int64
+    /// nil from a helper that predates backups.
+    public var backupEnabled: Bool?
+    public var backupFreeBytes: Int64?
 
-    public init(helperVersion: String, encoders: [String], busy: Bool, freeBytes: Int64) {
+    public init(helperVersion: String, encoders: [String], busy: Bool, freeBytes: Int64,
+                backupEnabled: Bool? = nil, backupFreeBytes: Int64? = nil) {
         self.helperVersion = helperVersion
         self.encoders = encoders
         self.busy = busy
         self.freeBytes = freeBytes
+        self.backupEnabled = backupEnabled
+        self.backupFreeBytes = backupFreeBytes
+    }
+}
+
+/// Where the helper stored the original, as reported on a job.
+public struct BackupInfo: Codable, Equatable, Sendable {
+    /// Inside the backup folder, forward slashes.
+    public var relativePath: String
+    public var sha256: String
+    public var backedUpAt: Date
+
+    public init(relativePath: String, sha256: String, backedUpAt: Date) {
+        self.relativePath = relativePath
+        self.sha256 = sha256
+        self.backedUpAt = backedUpAt
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case relativePath, sha256, backedUpAt
+    }
+
+    // The helper writes ISO 8601 text and the shared decoder has no date strategy, so the
+    // date is read here rather than changing how every other date would decode.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        relativePath = try container.decode(String.self, forKey: .relativePath)
+        sha256 = try container.decode(String.self, forKey: .sha256)
+        let text = try container.decode(String.self, forKey: .backedUpAt)
+        guard let date = WireDate.date(from: text) else {
+            throw DecodingError.dataCorruptedError(forKey: .backedUpAt, in: container,
+                                                   debugDescription: "Not an ISO 8601 date: \(text)")
+        }
+        backedUpAt = date
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(relativePath, forKey: .relativePath)
+        try container.encode(sha256, forKey: .sha256)
+        try container.encode(WireDate.string(from: backedUpAt), forKey: .backedUpAt)
+    }
+}
+
+/// ISO 8601 text as the helper's Python writes and reads it.
+enum WireDate {
+    static func string(from date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
+    }
+
+    /// Accepts "Z" or a numeric offset, fractional seconds of any length, and no zone at all (UTC).
+    static func date(from text: String) -> Date? {
+        var body = text
+        var fraction = 0.0
+        if let dot = body.firstIndex(of: "."), body[..<dot].contains("T") {
+            let digits = String(body[body.index(after: dot)...].prefix { $0.isASCII && $0.isNumber })
+            guard !digits.isEmpty, let value = Double("0." + digits) else { return nil }
+            fraction = value
+            body.removeSubrange(dot..<body.index(dot, offsetBy: digits.count + 1))
+        }
+        if let timeStart = body.firstIndex(of: "T"),
+           !body[timeStart...].contains(where: { $0 == "Z" || $0 == "+" || $0 == "-" }) {
+            body += "Z"
+        }
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.date(from: body).map { $0.addingTimeInterval(fraction) }
     }
 }
 
@@ -27,11 +100,16 @@ public struct RemoteJobStatus: Codable, Equatable, Sendable {
     public var vmafMean: Double?
     public var vmafP1: Double?
     public var error: String?
+    public var backup: BackupInfo?
+    /// "restarted", "result_gone", "backup_failed", "unsupported" or "encode_failed"; nil from an older helper.
+    public var errorCode: String?
 
     public var isDone: Bool { state == "done" }
     public var isFinished: Bool { state == "done" || state == "failed" }
     /// The PC cannot convert this video at all, as opposed to failing this time.
-    public var isUnsupported: Bool { state == "failed" && (error ?? "").hasPrefix("unsupported:") }
+    public var isUnsupported: Bool {
+        state == "failed" && (errorCode == "unsupported" || (error ?? "").hasPrefix("unsupported:"))
+    }
 }
 
 public enum UploadPlan {
@@ -134,12 +212,32 @@ public enum HelperAPI {
         public var filename: String
         public var size: Int64
         public var preset: String
+        public var captureDate: Date?
+        public var albums: [String]?
 
-        public init(jobID: UUID, filename: String, size: Int64, preset: String) {
+        public init(jobID: UUID, filename: String, size: Int64, preset: String,
+                    captureDate: Date? = nil, albums: [String]? = nil) {
             jobId = jobID.uuidString
             self.filename = filename
             self.size = size
             self.preset = preset
+            self.captureDate = captureDate
+            self.albums = albums
+        }
+
+        private enum CodingKeys: String, CodingKey {
+            case jobId, filename, size, preset, captureDate, albums
+        }
+
+        // The date goes out as ISO 8601 text; the shared encoder would write a bare number.
+        public func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(jobId, forKey: .jobId)
+            try container.encode(filename, forKey: .filename)
+            try container.encode(size, forKey: .size)
+            try container.encode(preset, forKey: .preset)
+            try container.encodeIfPresent(captureDate.map(WireDate.string(from:)), forKey: .captureDate)
+            try container.encodeIfPresent(albums, forKey: .albums)
         }
     }
 
