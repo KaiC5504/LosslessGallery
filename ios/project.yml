@@ -27,9 +27,11 @@ settings:
 
 # Pure-Swift logic goes in local packages: they are the only code `swift test` can run
 # on Windows. The workflow's Checks step runs the tests of each package folder that exists.
-# packages:
-#   GalleryCore:
-#     path: ../Packages/GalleryCore
+packages:
+  GalleryCore:
+    path: ../Packages/GalleryCore
+  GalleryStore:
+    path: ../Packages/GalleryStore
 
 targets:
   LosslessGallery:
@@ -37,8 +39,9 @@ targets:
     platform: iOS
     sources:
       - path: Sources/App
-    # dependencies:
-    #   - package: GalleryCore
+    dependencies:
+      - package: GalleryCore
+      - package: GalleryStore
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.kaichuan.losslessgallery
