@@ -52,6 +52,37 @@ This is one clip. SSIM shifts with content: noisy or fast-moving footage scores 
 visual quality, so a false reject is possible. It is safe, because the original is kept, and
 both thresholds are adjustable in Settings.
 
+## Colour bounds
+
+SSIM here is luma only, so a result that lost its colour would still score well. The verdict
+therefore also compares the CbCr planes with `ChromaDifference.mean` (mean absolute difference of
+the interleaved CbCr values, in 10-bit code values) and bounds the mean and the worst sampled
+frame with `VerificationPolicy.chromaMeanMax` and `chromaWorstMax`.
+
+Measured on the same frames and encodes as above (`ssim-cal --chroma`, raw `yuv420p10le`), plus two
+synthetic results made from the reference with ffmpeg:
+
+| Result | Chroma mean | Chroma worst |
+| --- | --- | --- |
+| SVT-AV1 CRF 26 | 2.4111 | 4.9713 |
+| SVT-AV1 CRF 30 | 2.5306 | 5.0534 |
+| NVENC AV1 | 2.0882 | 2.5956 |
+| SVT-AV1 CRF 34 | 2.6618 | 5.1347 |
+| SVT-AV1 CRF 46 (poor) | 2.6542 | 3.4081 |
+| SVT-AV1 CRF 58 (bad) | 3.2905 | 4.1842 |
+| All colour removed (`hue=s=0`) | 13.2238 | 17.1199 |
+| Hue rotated 10 degrees (`hue=h=10`) | 2.0615 | 2.7648 |
+
+Rule: each bound is twice the largest value among the six encodes (the mean bound from the
+means, the worst bound from the worst frames), rounded up to one decimal:
+2 x 3.2905 = 6.58, so `chromaMeanMax` is **6.6**; 2 x 5.1347 = 10.27, so `chromaWorstMax` is
+**10.3**.
+
+The colourless result fails both bounds (13.2 and 17.1). The 10 degree hue rotation does not:
+its 2.06 and 2.76 sit inside the range of the real encodes, so this check does not catch a small
+hue shift on this clip. Nothing was loosened or tightened to change that; the bounds catch lost or
+badly damaged colour, not a slight tint.
+
 ## Redoing it
 
 1. Build the tool in release mode: `swift build -c release --product ssim-cal --package-path Packages/GalleryCore`.
@@ -68,6 +99,12 @@ both thresholds are adjustable in Settings.
    lowest one, which is what the app's verdict compares.
 4. Apply the midpoint rule to the two rows you want to separate, update `VerificationPolicy`, and
    replace the table above.
+
+For the colour bounds, extract `yuv420p10le` frames instead
+(`-vf "select='not(mod(n\,150))',format=yuv420p10le" -pix_fmt yuv420p10le -f rawvideo`, add
+`,hue=s=0` or `,hue=h=10` after the select for the synthetic results) and run
+`ssim-cal --chroma <reference.raw> <distorted.raw> <width> <height>`, which prints the mean and
+the largest per-frame difference. Apply the rule above.
 
 To check the app against the PC for the same pair, run `ssim-cal` on the original and the result
 extracted this way; the app's `ssimMean` should be within 0.003 of it.

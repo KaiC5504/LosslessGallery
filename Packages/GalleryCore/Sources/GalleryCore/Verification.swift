@@ -7,8 +7,8 @@ public struct VerificationPolicy: Codable, Equatable, Sendable {
     /// Every Nth frame is compared, plus the first and the last.
     public var sampleEvery: Int = 15
     /// Mean absolute CbCr difference in 10-bit code values; see `docs/ssim-calibration.md`.
-    public var chromaMeanMax: Double = 0.6
-    public var chromaWorstMax: Double = 1.5
+    public var chromaMeanMax: Double = 6.6
+    public var chromaWorstMax: Double = 10.3
 
     public init() {}
 

@@ -64,6 +64,11 @@ final class VerificationTests: XCTestCase {
         XCTAssertEqual(policy.sampleEvery, 15)
     }
 
+    func testChromaDefaultsArePinnedToTheCalibration() {
+        XCTAssertEqual(policy.chromaMeanMax, 6.6)
+        XCTAssertEqual(policy.chromaWorstMax, 10.3)
+    }
+
     func testChromaDefaultsAreSane() {
         XCTAssertGreaterThan(policy.chromaMeanMax, 0)
         XCTAssertGreaterThanOrEqual(policy.chromaWorstMax, policy.chromaMeanMax)
