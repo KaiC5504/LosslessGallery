@@ -18,6 +18,20 @@ public struct HelperStatus: Codable, Equatable, Sendable {
         self.backupEnabled = backupEnabled
         self.backupFreeBytes = backupFreeBytes
     }
+
+    private enum CodingKeys: String, CodingKey {
+        case helperVersion, encoders, busy, freeBytes, backupEnabled, backupFreeBytes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        helperVersion = try c.decode(String.self, forKey: .helperVersion)
+        encoders = try c.decode([String].self, forKey: .encoders)
+        busy = try c.decode(Bool.self, forKey: .busy)
+        freeBytes = try c.decodeByteCount(forKey: .freeBytes)
+        backupEnabled = try c.decodeIfPresent(Bool.self, forKey: .backupEnabled)
+        backupFreeBytes = try c.decodeByteCountIfPresent(forKey: .backupFreeBytes)
+    }
 }
 
 /// Where the helper stored the original, as reported on a job.
@@ -165,20 +179,22 @@ public struct RemoteJobStatus: Codable, Equatable, Sendable {
         case vmafMean, vmafP1, error, backup, errorCode
     }
 
+    private static let encoderLimit = 64
+
     // The backup block is an extra: one that cannot be read must not fail the whole status.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         state = try c.decode(String.self, forKey: .state)
-        received = try c.decode(Int64.self, forKey: .received)
+        received = try c.decodeByteCount(forKey: .received)
         progress = try c.decode(Double.self, forKey: .progress)
-        resultSize = try c.decodeIfPresent(Int64.self, forKey: .resultSize)
+        resultSize = try c.decodeByteCountIfPresent(forKey: .resultSize)
         resultSha256 = try c.decodeIfPresent(String.self, forKey: .resultSha256)
-        encoder = try c.decodeIfPresent(String.self, forKey: .encoder)
+        encoder = try c.decodeIfPresent(String.self, forKey: .encoder).map { String($0.prefix(Self.encoderLimit)) }
         quality = try c.decodeIfPresent(Int.self, forKey: .quality)
         metTarget = try c.decodeIfPresent(Bool.self, forKey: .metTarget)
         vmafMean = try c.decodeIfPresent(Double.self, forKey: .vmafMean)
         vmafP1 = try c.decodeIfPresent(Double.self, forKey: .vmafP1)
-        error = try c.decodeIfPresent(String.self, forKey: .error)
+        error = try c.decodeIfPresent(String.self, forKey: .error).map(HelperAPI.shortened)
         backup = try? c.decodeIfPresent(BackupInfo.self, forKey: .backup)
         errorCode = try c.decodeIfPresent(String.self, forKey: .errorCode)
     }
@@ -213,16 +229,66 @@ public enum HelperError: Error, Equatable, Sendable {
 
     public var isTransient: Bool { self == .unreachable }
 
+    /// Whether the same pairing code may still work: only a refusal says it is spent or wrong.
+    public var allowsPairingRetry: Bool { self != .pairingRefused }
+
+    /// An unreachable PC is explained by `LinkBlock.current` when the link found a reason.
     public func message(pcName: String) -> String {
+        message(pcName: pcName, block: LinkBlock.current)
+    }
+
+    /// The wording while pairing, where Settings has no PC to forget yet and the scanner is still open.
+    public func pairingMessage(pcName: String) -> String {
+        pairingMessage(pcName: pcName, block: LinkBlock.current)
+    }
+
+    public func pairingMessage(pcName: String, block: LinkBlock?) -> String {
         switch self {
         case .unreachable:
-            return "Can't reach \(pcName). Check that the helper is running on the same Wi-Fi, or scan its code again."
+            switch block {
+            case .lowDataMode:
+                return message(pcName: pcName, block: block)
+            case .localNetworkDenied:
+                return "Lossless Gallery is not allowed to reach \(pcName) on your local network. If iPhone is "
+                    + "asking, tap Allow. Otherwise turn on Lossless Gallery in Settings > Privacy & Security > "
+                    + "Local Network. Then tap Try Again."
+            case nil:
+                return "Can't reach \(pcName). If iPhone asks to find devices on your local network, tap Allow. "
+                    + "Otherwise check that Lossless Gallery is on in Settings > Privacy & Security > Local Network, "
+                    + "that this iPhone is on the same Wi-Fi as the PC and that the helper is running. "
+                    + "Then tap Try Again."
+            }
         case .untrusted:
-            return "This is not the PC you paired with. Scan its code again."
+            return "The computer that answered is not the PC that showed this code, so the code was not sent. "
+                + "Check that this iPhone is on the same Wi-Fi as the PC, then tap Try Again."
+        default:
+            return message(pcName: pcName, block: block)
+        }
+    }
+
+    public func message(pcName: String, block: LinkBlock?) -> String {
+        switch self {
+        case .unreachable:
+            switch block {
+            case .lowDataMode:
+                return "Can't reach \(pcName) while Low Data Mode is on for this Wi-Fi. Turn it off in "
+                    + "Settings > Wi-Fi: tap ⓘ next to the network."
+            case .localNetworkDenied:
+                return "Can't reach \(pcName) because Lossless Gallery is not allowed on your local network. "
+                    + "Turn it on in Settings > Privacy & Security > Local Network."
+            case nil:
+                return "Can't reach \(pcName). Check that it is on, that the helper is running and that this iPhone "
+                    + "is on the same Wi-Fi. If the PC's address changed, tap Forget this PC in Settings, "
+                    + "then pair again."
+            }
+        case .untrusted:
+            return "This is not the PC you paired with. If its address changed or you set up the helper again, "
+                + "tap Forget this PC in Settings, then pair again."
         case .unauthorized:
-            return "\(pcName) no longer knows this iPhone. Forget this PC in Settings and pair again."
+            return "\(pcName) no longer knows this iPhone. Tap Forget this PC in Settings, then pair again."
         case .pairingRefused:
-            return "That pairing code is wrong, used or expired. Show a new one with `lgallery-helper pair`."
+            return "That pairing code is wrong, used or expired. Run lgallery-helper pair on the PC to show "
+                + "a new one."
         case .unknownJob:
             return "\(pcName) no longer has this job."
         case .conflict:
@@ -243,6 +309,42 @@ public enum HelperError: Error, Equatable, Sendable {
 
 extension HelperError: LocalizedError {
     public var errorDescription: String? { message(pcName: "the PC") }
+}
+
+/// A setting of this iPhone that keeps the link from reaching the PC at all. It belongs to the
+/// phone rather than to one request, and every caller already turns `.unreachable` into text, so
+/// the link records its latest finding here instead of giving the error a new shape.
+public enum LinkBlock: Equatable, Sendable {
+    /// The Wi-Fi is in Low Data Mode, which the link never uses.
+    case lowDataMode
+    /// Lossless Gallery is not allowed under Settings > Privacy & Security > Local Network.
+    case localNetworkDenied
+
+    private static let latest = LinkBlockStore()
+
+    /// What the last failed request found; nil after a request that got through or failed for no known reason.
+    public static var current: LinkBlock? {
+        get { latest.value }
+        set { latest.value = newValue }
+    }
+}
+
+private final class LinkBlockStore: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: LinkBlock?
+
+    var value: LinkBlock? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return stored
+        }
+        set {
+            lock.lock()
+            stored = newValue
+            lock.unlock()
+        }
+    }
 }
 
 /// The helper's wire format: snake_case JSON, errors as {"error": "..."}.
@@ -315,6 +417,14 @@ public enum HelperAPI {
 
     public struct ReceivedReply: Decodable, Sendable {
         public var received: Int64
+
+        private enum CodingKeys: String, CodingKey {
+            case received
+        }
+
+        public init(from decoder: Decoder) throws {
+            received = try decoder.container(keyedBy: CodingKeys.self).decodeByteCount(forKey: .received)
+        }
     }
 
     public struct CompleteRequest: Encodable, Sendable {
@@ -343,7 +453,7 @@ public enum HelperAPI {
         case 404 where [.upload, .complete, .jobStatus, .result, .deleteJob].contains(route):
             return .unknownJob
         case 409 where route == .upload || route == .complete:
-            if let received = reply?.received, received >= 0 {
+            if let received = reply?.received, isByteCount(received) {
                 return .conflict(received: received)
             }
             return .server(text)
@@ -358,14 +468,6 @@ public enum HelperAPI {
         }
     }
 
-    /// The first byte of a "bytes first-last/total" Content-Range.
-    public static func contentRangeStart(_ header: String?) -> Int64? {
-        guard let header, header.hasPrefix("bytes ") else { return nil }
-        let range = header.dropFirst("bytes ".count).prefix { $0 != "/" }
-        guard let dash = range.firstIndex(of: "-") else { return nil }
-        return Int64(range[..<dash])
-    }
-
     /// All three numbers of a "bytes first-last/total" Content-Range; nil for any other form.
     public static func contentRange(_ header: String?) -> (first: Int64, last: Int64, total: Int64)? {
         guard let header, header.hasPrefix("bytes ") else { return nil }
@@ -377,8 +479,34 @@ public enum HelperAPI {
         return (first, last, total)
     }
 
-    private static func shortened(_ text: String) -> String {
+    static func shortened(_ text: String) -> String {
         let flat = text.components(separatedBy: .newlines).joined(separator: " ")
         return flat.count > 300 ? String(flat.prefix(300)) + "…" : flat
+    }
+
+    /// The most bytes any size or offset from the helper may claim (1 PiB). Far above any video or
+    /// disk, and far enough below `Int64.max` that sums and differences of such counts cannot overflow.
+    public static let maxByteCount: Int64 = 1 << 50
+
+    public static func isByteCount(_ value: Int64) -> Bool {
+        (0...maxByteCount).contains(value)
+    }
+}
+
+extension KeyedDecodingContainer {
+    func decodeByteCount(forKey key: Key) throws -> Int64 {
+        try checkedByteCount(decode(Int64.self, forKey: key), forKey: key)
+    }
+
+    func decodeByteCountIfPresent(forKey key: Key) throws -> Int64? {
+        try decodeIfPresent(Int64.self, forKey: key).map { try checkedByteCount($0, forKey: key) }
+    }
+
+    private func checkedByteCount(_ value: Int64, forKey key: Key) throws -> Int64 {
+        guard HelperAPI.isByteCount(value) else {
+            throw DecodingError.dataCorruptedError(forKey: key, in: self,
+                                                   debugDescription: "Not a byte count: \(value)")
+        }
+        return value
     }
 }

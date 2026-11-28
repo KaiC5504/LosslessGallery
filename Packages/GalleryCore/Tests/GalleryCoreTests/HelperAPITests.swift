@@ -312,22 +312,117 @@ final class HelperAPITests: XCTestCase {
         XCTAssertFalse(message.contains("\n"))
     }
 
-    func testContentRangeStart() {
-        XCTAssertEqual(HelperAPI.contentRangeStart("bytes 2-5/121420"), 2)
-        XCTAssertEqual(HelperAPI.contentRangeStart("bytes 0-31/121420"), 0)
-        XCTAssertNil(HelperAPI.contentRangeStart("bytes */121420"))
-        XCTAssertNil(HelperAPI.contentRangeStart("items 2-5/10"))
-        XCTAssertNil(HelperAPI.contentRangeStart(nil))
-    }
-
     func testErrorWording() {
-        XCTAssertEqual(HelperError.unreachable.message(pcName: "OFFICE-PC"),
-                       "Can't reach OFFICE-PC. Check that the helper is running on the same Wi-Fi, or scan its code again.")
-        XCTAssertEqual(HelperError.untrusted.message(pcName: "OFFICE-PC"),
-                       "This is not the PC you paired with. Scan its code again.")
+        XCTAssertEqual(HelperError.unreachable.message(pcName: "OFFICE-PC", block: nil),
+                       "Can't reach OFFICE-PC. Check that it is on, that the helper is running and that this iPhone "
+                       + "is on the same Wi-Fi. If the PC's address changed, tap Forget this PC in Settings, "
+                       + "then pair again.")
+        XCTAssertEqual(HelperError.untrusted.message(pcName: "OFFICE-PC", block: nil),
+                       "This is not the PC you paired with. If its address changed or you set up the helper again, "
+                       + "tap Forget this PC in Settings, then pair again.")
         XCTAssertEqual(HelperError.server("Odd.").message(pcName: "OFFICE-PC"), "OFFICE-PC said: Odd.")
         XCTAssertTrue(HelperError.unreachable.isTransient)
         XCTAssertFalse(HelperError.untrusted.isTransient)
         XCTAssertFalse(HelperError.conflict(received: 0).isTransient)
+    }
+
+    func testAdviceNeverAsksForWhatTheAppCannotDo() {
+        for error in [HelperError.unreachable, .untrusted, .unauthorized] {
+            let text = error.message(pcName: "OFFICE-PC", block: nil)
+            XCTAssertFalse(text.lowercased().contains("scan"), text)
+            XCTAssertTrue(text.contains("Forget this PC"), text)
+        }
+        let refused = HelperError.pairingRefused.pairingMessage(pcName: "OFFICE-PC", block: nil)
+        XCTAssertFalse(refused.contains("`"), refused)
+        XCTAssertTrue(refused.contains("lgallery-helper pair"), refused)
+    }
+
+    func testABlockedLinkNamesTheSettingToChange() {
+        let lowData = HelperError.unreachable.message(pcName: "OFFICE-PC", block: .lowDataMode)
+        XCTAssertTrue(lowData.contains("Low Data Mode"), lowData)
+        XCTAssertTrue(lowData.contains("Settings > Wi-Fi"), lowData)
+        let denied = HelperError.unreachable.message(pcName: "OFFICE-PC", block: .localNetworkDenied)
+        XCTAssertTrue(denied.contains("Settings > Privacy & Security > Local Network"), denied)
+        XCTAssertNotEqual(lowData, denied)
+        // A block says nothing about other errors.
+        XCTAssertEqual(HelperError.unauthorized.message(pcName: "OFFICE-PC", block: .lowDataMode),
+                       HelperError.unauthorized.message(pcName: "OFFICE-PC", block: nil))
+    }
+
+    func testMessagesReadTheLatestBlock() {
+        defer { LinkBlock.current = nil }
+        LinkBlock.current = .lowDataMode
+        XCTAssertEqual(HelperError.unreachable.message(pcName: "OFFICE-PC"),
+                       HelperError.unreachable.message(pcName: "OFFICE-PC", block: .lowDataMode))
+        XCTAssertEqual(HelperError.unreachable.pairingMessage(pcName: "OFFICE-PC"),
+                       HelperError.unreachable.pairingMessage(pcName: "OFFICE-PC", block: .lowDataMode))
+        LinkBlock.current = nil
+        XCTAssertEqual(HelperError.unreachable.message(pcName: "OFFICE-PC"),
+                       HelperError.unreachable.message(pcName: "OFFICE-PC", block: nil))
+    }
+
+    func testPairingWordingNamesWhatTheOwnerCanDo() {
+        let unreachable = HelperError.unreachable.pairingMessage(pcName: "OFFICE-PC", block: nil)
+        for part in ["Allow", "Settings > Privacy & Security > Local Network", "same Wi-Fi", "helper is running",
+                     "Try Again"] {
+            XCTAssertTrue(unreachable.contains(part), part)
+        }
+        XCTAssertFalse(unreachable.contains("Forget this PC"), unreachable)
+        let denied = HelperError.unreachable.pairingMessage(pcName: "OFFICE-PC", block: .localNetworkDenied)
+        XCTAssertTrue(denied.contains("Local Network"), denied)
+        XCTAssertNotEqual(denied, unreachable)
+        XCTAssertTrue(HelperError.unreachable.pairingMessage(pcName: "OFFICE-PC", block: .lowDataMode)
+            .contains("Low Data Mode"))
+        let untrusted = HelperError.untrusted.pairingMessage(pcName: "OFFICE-PC", block: nil)
+        XCTAssertFalse(untrusted.contains("Forget this PC"), untrusted)
+        XCTAssertEqual(HelperError.server("Odd.").pairingMessage(pcName: "OFFICE-PC", block: nil), "OFFICE-PC said: Odd.")
+    }
+
+    func testOnlyARefusedCodeRulesOutTryingAgain() {
+        XCTAssertFalse(HelperError.pairingRefused.allowsPairingRetry)
+        for error in [HelperError.unreachable, .untrusted, .server("Odd."), .unauthorized] {
+            XCTAssertTrue(error.allowsPairingRetry, "\(error)")
+        }
+    }
+
+    private func jobStatus(_ fields: String) throws -> RemoteJobStatus {
+        try HelperAPI.makeDecoder().decode(RemoteJobStatus.self, from: Data("""
+            {"state":"done","progress":1.0,"result_sha256":"ab",\(fields)}
+            """.utf8))
+    }
+
+    func testByteCountsOutsideTheSaneRangeAreRefused() throws {
+        XCTAssertEqual(try jobStatus(#""received":0,"result_size":\#(HelperAPI.maxByteCount)"#).resultSize,
+                       HelperAPI.maxByteCount)
+        for fields in [#""received":1,"result_size":-1"#, #""received":1,"result_size":\#(HelperAPI.maxByteCount + 1)"#,
+                       #""received":1,"result_size":9223372036854775807"#, #""received":-5,"result_size":2"#,
+                       #""received":9223372036854775807,"result_size":2"#] {
+            XCTAssertThrowsError(try jobStatus(fields), fields)
+        }
+
+        let decoder = HelperAPI.makeDecoder()
+        XCTAssertThrowsError(try decoder.decode(HelperAPI.ReceivedReply.self, from: Data(#"{"received":-1}"#.utf8)))
+        XCTAssertThrowsError(try decoder.decode(HelperAPI.ReceivedReply.self,
+                                                from: Data(#"{"received":\#(HelperAPI.maxByteCount + 1)}"#.utf8)))
+        XCTAssertEqual(try decoder.decode(HelperAPI.ReceivedReply.self, from: Data(#"{"received":0}"#.utf8)).received, 0)
+
+        for fields in [#""free_bytes":-1"#, #""free_bytes":5,"backup_free_bytes":-1"#,
+                       #""free_bytes":\#(HelperAPI.maxByteCount + 1)"#] {
+            let json = #"{"helper_version":"1","encoders":[],"busy":false,\#(fields)}"#
+            XCTAssertThrowsError(try decoder.decode(HelperStatus.self, from: Data(json.utf8)), fields)
+        }
+
+        let tooFar = body(#"{"error":"Odd.","received":\#(HelperAPI.maxByteCount + 1)}"#)
+        XCTAssertEqual(HelperAPI.error(for: .upload, status: 409, body: tooFar), .server("Odd."))
+    }
+
+    func testJobTextIsCappedWhenStored() throws {
+        let long = String(repeating: "x", count: 5000)
+        let job = try jobStatus(#""received":1,"result_size":2,"encoder":"\#(long)","error":"unsupported: \#(long)\nmore""#)
+        XCTAssertEqual(job.encoder?.count, 64)
+        XCTAssertLessThanOrEqual(job.error?.count ?? 0, 301)
+        XCTAssertFalse(job.error?.contains("\n") ?? true)
+        XCTAssertTrue(job.error?.hasPrefix("unsupported:") ?? false)
+        XCTAssertEqual(try jobStatus(#""received":1,"encoder":"libsvtav1","error":"Short.""#).error, "Short.")
     }
 }
