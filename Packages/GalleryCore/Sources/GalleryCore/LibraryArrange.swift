@@ -15,8 +15,9 @@ public struct AlbumScope: Equatable, Sendable {
 }
 
 public enum LibraryArrange {
-    /// An entry is in the album when its Photos identifier is a member, or its sidecar's `albums`
-    /// contains the title: a converted video stays in its album after its original is deleted.
+    /// An entry is in the album when its Photos identifier is a member. A converted video whose
+    /// original is gone from Photos has no live identifier to match, so its sidecar's `albums`
+    /// containing the title keeps it in the album; while the original exists, Photos decides.
     /// `.largest` sorts by byteSize descending, unknown sizes last, ties by newest.
     public static func arrange(_ entries: [LibraryEntry], sort: LibrarySort, album: AlbumScope?) -> [LibraryEntry] {
         let scoped = album.map { scope in entries.filter { isMember($0, of: scope) } } ?? entries
@@ -39,11 +40,11 @@ public enum LibraryArrange {
         switch entry {
         case .inPhotos(let photo):
             return scope.photoIdentifiers.contains(photo.localIdentifier)
-        case .converted(let sidecar, _):
+        case .converted(let sidecar, let originalStillInPhotos):
             if let identifier = sidecar.photosLocalIdentifier, scope.photoIdentifiers.contains(identifier) {
                 return true
             }
-            return sidecar.albums?.contains(scope.title) ?? false
+            return !originalStillInPhotos && (sidecar.albums?.contains(scope.title) ?? false)
         }
     }
 }

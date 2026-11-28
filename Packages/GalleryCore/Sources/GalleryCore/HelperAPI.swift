@@ -67,23 +67,72 @@ enum WireDate {
         return formatter.string(from: date)
     }
 
-    /// Accepts "Z" or a numeric offset, fractional seconds of any length, and no zone at all (UTC).
+    /// Exactly `YYYY-MM-DDTHH:MM:SS`, an optional `.fraction` of any length, then `Z` or `+HH:MM` / `-HH:MM`.
+    /// Anything else, or a field that is out of range for its place (30 February, hour 24), is nil.
+    /// Parsed by hand because ISO8601DateFormatter lets trailing text and some invalid fields through.
     static func date(from text: String) -> Date? {
-        var body = text
+        let b = Array(text.utf8)
+        func digits(_ range: Range<Int>) -> Int? {
+            guard range.upperBound <= b.count else { return nil }
+            var value = 0
+            for i in range {
+                guard (0x30...0x39).contains(b[i]) else { return nil }
+                value = value * 10 + Int(b[i] - 0x30)
+            }
+            return value
+        }
+        func separator(_ i: Int, _ expected: UInt8) -> Bool { i < b.count && b[i] == expected }
+
+        guard separator(4, 0x2D), separator(7, 0x2D), separator(10, 0x54), separator(13, 0x3A), separator(16, 0x3A),
+              let year = digits(0..<4), let month = digits(5..<7), let day = digits(8..<10),
+              let hour = digits(11..<13), let minute = digits(14..<16), let second = digits(17..<19),
+              (1...12).contains(month), day >= 1, day <= daysIn(month: month, year: year),
+              hour < 24, minute < 60, second < 60 else { return nil }
+
+        var i = 19
         var fraction = 0.0
-        if let dot = body.firstIndex(of: "."), body[..<dot].contains("T") {
-            let digits = String(body[body.index(after: dot)...].prefix { $0.isASCII && $0.isNumber })
-            guard !digits.isEmpty, let value = Double("0." + digits) else { return nil }
+        if separator(i, 0x2E) {
+            let start = i + 1
+            i = start
+            while i < b.count, (0x30...0x39).contains(b[i]) { i += 1 }
+            guard i > start, let value = Double("0." + String(decoding: b[start..<i], as: UTF8.self)) else { return nil }
             fraction = value
-            body.removeSubrange(dot..<body.index(dot, offsetBy: digits.count + 1))
         }
-        if let timeStart = body.firstIndex(of: "T"),
-           !body[timeStart...].contains(where: { $0 == "Z" || $0 == "+" || $0 == "-" }) {
-            body += "Z"
+
+        var offset = 0
+        if separator(i, 0x5A) {
+            i += 1
+        } else if separator(i, 0x2B) || separator(i, 0x2D) {
+            guard separator(i + 3, 0x3A), let offsetHour = digits((i + 1)..<(i + 3)),
+                  let offsetMinute = digits((i + 4)..<(i + 6)), offsetHour < 24, offsetMinute < 60 else { return nil }
+            offset = (offsetHour * 3600 + offsetMinute * 60) * (b[i] == 0x2D ? -1 : 1)
+            i += 6
+        } else {
+            return nil
         }
-        let formatter = ISO8601DateFormatter()
-        formatter.formatOptions = [.withInternetDateTime]
-        return formatter.date(from: body).map { $0.addingTimeInterval(fraction) }
+        guard i == b.count else { return nil }
+
+        let seconds = daysSinceEpoch(year: year, month: month, day: day) * 86_400
+            + hour * 3600 + minute * 60 + second - offset
+        return Date(timeIntervalSince1970: TimeInterval(seconds) + fraction)
+    }
+
+    private static func daysIn(month: Int, year: Int) -> Int {
+        switch month {
+        case 2: return (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 ? 29 : 28
+        case 4, 6, 9, 11: return 30
+        default: return 31
+        }
+    }
+
+    /// Days from 1970-01-01 in the proleptic Gregorian calendar.
+    private static func daysSinceEpoch(year: Int, month: Int, day: Int) -> Int {
+        let y = month <= 2 ? year - 1 : year
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yearOfEra = y - era * 400
+        let dayOfYear = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 + day - 1
+        let dayOfEra = yearOfEra * 365 + yearOfEra / 4 - yearOfEra / 100 + dayOfYear
+        return era * 146_097 + dayOfEra - 719_468
     }
 }
 
@@ -109,6 +158,29 @@ public struct RemoteJobStatus: Codable, Equatable, Sendable {
     /// The PC cannot convert this video at all, as opposed to failing this time.
     public var isUnsupported: Bool {
         state == "failed" && (errorCode == "unsupported" || (error ?? "").hasPrefix("unsupported:"))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state, received, progress, resultSize, resultSha256, encoder, quality, metTarget
+        case vmafMean, vmafP1, error, backup, errorCode
+    }
+
+    // The backup block is an extra: one that cannot be read must not fail the whole status.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = try c.decode(String.self, forKey: .state)
+        received = try c.decode(Int64.self, forKey: .received)
+        progress = try c.decode(Double.self, forKey: .progress)
+        resultSize = try c.decodeIfPresent(Int64.self, forKey: .resultSize)
+        resultSha256 = try c.decodeIfPresent(String.self, forKey: .resultSha256)
+        encoder = try c.decodeIfPresent(String.self, forKey: .encoder)
+        quality = try c.decodeIfPresent(Int.self, forKey: .quality)
+        metTarget = try c.decodeIfPresent(Bool.self, forKey: .metTarget)
+        vmafMean = try c.decodeIfPresent(Double.self, forKey: .vmafMean)
+        vmafP1 = try c.decodeIfPresent(Double.self, forKey: .vmafP1)
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+        backup = try? c.decodeIfPresent(BackupInfo.self, forKey: .backup)
+        errorCode = try c.decodeIfPresent(String.self, forKey: .errorCode)
     }
 }
 

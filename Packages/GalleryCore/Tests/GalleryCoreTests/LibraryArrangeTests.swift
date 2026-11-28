@@ -10,13 +10,13 @@ final class LibraryArrangeTests: XCTestCase {
     }
 
     private func converted(_ n: Int, photosID: String?, albums: [String]? = nil, masterSize: Int64 = 1_000,
-                           daysAgo: Double = 0) -> LibraryEntry {
+                           daysAgo: Double = 0, originalStillInPhotos: Bool = false) -> LibraryEntry {
         var s = Fixtures.sidecar(itemID: UUID(uuidString: "00000000-0000-4000-8000-00000000000\(n)")!,
                                  captureDate: Fixtures.captureDate - daysAgo * day,
                                  renditions: [Fixtures.rendition(masterSize: masterSize)])
         s.photosLocalIdentifier = photosID
         s.albums = albums
-        return .converted(s, originalStillInPhotos: false)
+        return .converted(s, originalStillInPhotos: originalStillInPhotos)
     }
 
     func testNewestSortsByDateThenUndatedThenID() {
@@ -57,6 +57,17 @@ final class LibraryArrangeTests: XCTestCase {
         let arranged = LibraryArrange.arrange([member, outsider, byTitle, byIdentifier, otherAlbum, noAlbums],
                                               sort: .newest, album: scope)
         XCTAssertEqual(Set(arranged.map(\.id)), Set([member, byTitle, byIdentifier].map(\.id)))
+    }
+
+    func testTheTitleCountsOnlyOnceTheOriginalIsGone() {
+        let scope = AlbumScope(title: "Trip", photoIdentifiers: ["IN"])
+        let removedFromAlbumSince = converted(1, photosID: "OUT", albums: ["Trip"], originalStillInPhotos: true)
+        let sameTitleElsewhere = converted(2, photosID: "ELSEWHERE", albums: ["Trip"], originalStillInPhotos: true)
+        let stillMember = converted(3, photosID: "IN", albums: ["Trip"], originalStillInPhotos: true)
+        let originalGone = converted(4, photosID: "OUT", albums: ["Trip"], originalStillInPhotos: false)
+        let arranged = LibraryArrange.arrange([removedFromAlbumSince, sameTitleElsewhere, stillMember, originalGone],
+                                              sort: .newest, album: scope)
+        XCTAssertEqual(Set(arranged.map(\.id)), Set([stillMember, originalGone].map(\.id)))
     }
 
     func testAnInPhotosEntryIsNotKeptByTitleAlone() {

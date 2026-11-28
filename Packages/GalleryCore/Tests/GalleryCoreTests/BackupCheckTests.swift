@@ -40,9 +40,23 @@ final class BackupCheckTests: XCTestCase {
         XCTAssertEqual(reversed?.sha256, hash)
     }
 
-    func testEmptyChecksumsNeverMatch() throws {
-        XCTAssertNil(BackupCheck.record(for: try status(backup: backupJSON(sha256: "")),
-                                        originalSHA256: "", pcName: "PC", now: now))
+    func testChecksumsThatAreNotHashesNeverMatchEvenWhenEqual() throws {
+        let malformed = [
+            "", " ", "   ", "ab", String(repeating: "ab", count: 31), String(repeating: "ab", count: 33),
+            " " + hash, hash + " ", hash + "\\n",String(hash.dropLast()) + "g", String(hash.dropLast()) + "é",
+            "0x" + String(hash.dropLast(2)),
+        ]
+        for text in malformed {
+            XCTAssertNil(BackupCheck.record(for: try status(backup: backupJSON(sha256: text)),
+                                            originalSHA256: text, pcName: "PC", now: now), "\(text.debugDescription)")
+        }
+    }
+
+    func testOnlyOneSideBeingMalformedGivesNoRecord() throws {
+        XCTAssertNil(BackupCheck.record(for: try status(backup: backupJSON(sha256: hash + " ")),
+                                        originalSHA256: hash, pcName: "PC", now: now))
+        XCTAssertNil(BackupCheck.record(for: try status(backup: backupJSON(sha256: hash)),
+                                        originalSHA256: hash + " ", pcName: "PC", now: now))
     }
 
     func testABackupDatedInTheFutureIsRecordedAsNow() throws {

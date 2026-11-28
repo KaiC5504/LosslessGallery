@@ -164,11 +164,45 @@ final class HelperAPITests: XCTestCase {
         XCTAssertEqual(try date("2026-06-27T12:26:44Z"), expected)
         XCTAssertEqual(try date("2026-06-27T12:26:44+00:00"), expected)
         XCTAssertEqual(try date("2026-06-27T20:26:44+08:00"), expected)
-        XCTAssertEqual(try date("2026-06-27T12:26:44"), expected)
         XCTAssertEqual(try date("2026-06-27T12:26:44.250Z").timeIntervalSince(expected), 0.25, accuracy: 0.001)
         XCTAssertEqual(try date("2026-06-27T12:26:44.123456+00:00").timeIntervalSince(expected), 0.123456,
                        accuracy: 0.001)
-        XCTAssertThrowsError(try date("yesterday"))
+        XCTAssertEqual(try date("2024-02-29T00:00:00Z"), Date(timeIntervalSince1970: 1_709_164_800))
+    }
+
+    func testBackupInfoRejectsMalformedDates() {
+        let decoder = HelperAPI.makeDecoder()
+        let bad = [
+            "yesterday", "", "2026-06-27T12:26:44", "2026-06-27T12:26:44Zjunk", "2026-06-27T12:26:44Z extra",
+            " 2026-06-27T12:26:44Z", "2026-02-30T12:00:00Z", "2025-02-29T12:00:00Z", "2026-13-01T00:00:00Z",
+            "2026-00-10T00:00:00Z", "2026-06-27T12:26:44+99:99", "2026-06-27T12:26:44+08:60",
+            "2026-06-27T24:00:00Z", "2026-06-27T12:60:00Z", "2026-06-27T12:00:60Z", "99999-01-01T00:00:00Z",
+            "2026-06-27 12:26:44Z", "2026-06-27T12:26:44.Z", "2026-06-27T12:26:44+0800", "2026-06-27T12:26Z",
+            "2026-06-27T12:26:44z",
+        ]
+        for text in bad {
+            let json = #"{"relative_path":"a","sha256":"ab","backed_up_at":"\#(text)"}"#
+            XCTAssertThrowsError(try decoder.decode(BackupInfo.self, from: Data(json.utf8)), text)
+        }
+    }
+
+    func testAMalformedBackupDoesNotBreakTheRestOfTheJobStatus() throws {
+        let bad = [
+            #"{"relative_path":"a","sha256":"ab","backed_up_at":"yesterday"}"#,
+            #"{"relative_path":"a"}"#,
+            #""not an object""#,
+            "42",
+        ]
+        for backup in bad {
+            let job = try HelperAPI.makeDecoder().decode(RemoteJobStatus.self, from: Data("""
+                {"state":"done","received":9,"progress":1.0,"result_size":2,"result_sha256":"ab","encoder":"x",\
+                "error":null,"backup":\(backup),"error_code":null}
+                """.utf8))
+            XCTAssertNil(job.backup, backup)
+            XCTAssertEqual(job.state, "done")
+            XCTAssertEqual(job.received, 9)
+            XCTAssertEqual(job.resultSize, 2)
+        }
     }
 
     func testBackupInfoRoundTripsAsIsoText() throws {
