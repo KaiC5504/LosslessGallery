@@ -33,6 +33,7 @@ struct ReclaimReminderView: View {
 
     private var message: String {
         let size = ByteCountFormatter.string(fromByteCount: Int64(pendingBytes), countStyle: .file)
-        return "To actually free \(size), open Photos → Albums → Recently Deleted → Select → Delete All."
+        return "To actually free \(size), open Photos, scroll down to Utilities and open Recently Deleted, "
+            + "then delete the videos there."
     }
 }

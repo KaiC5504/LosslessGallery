@@ -135,7 +135,8 @@ private struct TrashedItem: Identifiable {
     var sidecar: Sidecar { record.sidecar }
     var name: String { sidecar.originalFilename }
     var vaultBytes: Int64 { sidecar.renditions.reduce(0) { $0 + $1.masterSize } }
-    var backupPC: String? { sidecar.renditions.lazy.compactMap(\.originalBackup).first?.pcName }
+    /// Only a backup of every rendition's own original covers the video, as on the Delete screen.
+    var backup: BackupSummary? { DeletionEligibility.backup(of: sidecar) }
 }
 
 private enum TrashThumbnailSource: Equatable {
@@ -269,7 +270,7 @@ private final class RecentlyDeletedModel: ObservableObject {
                                      message: Self.message(for: item, status: status),
                                      actionTitle: status.isOnlyCopy ? "Delete Only Copy" : "Delete Now")
         }
-        let backedUp = zip(chosen, statuses).filter { $0.1.isOnlyCopy && $0.0.backupPC != nil }.count
+        let backedUp = zip(chosen, statuses).filter { $0.1.isOnlyCopy && $0.0.backup != nil }.count
         let gone = statuses.filter { $0 == .gone }.count
         let unknown = statuses.filter { $0 == .unknown }.count
         return TrashConfirmation(itemIDs: chosen.map(\.id), onlyCopyIDs: onlyCopyIDs,
@@ -336,8 +337,9 @@ private final class RecentlyDeletedModel: ObservableObject {
                 : "The app cannot see your Photos library, so it cannot tell whether the original is still "
                     + "there. Treat this as the only copy of the video on this phone."
             text += " Deleting it cannot be undone, and the video cannot be recovered."
-            if let pc = item.backupPC {
-                text += " The backup of its original on \(pc) is not touched."
+            if let backup = item.backup {
+                text += " Its original was backed up on \(backup.pcText) on \(Self.day(backup.backedUpAt)); "
+                    + "that backup is not touched."
             }
             return text
         }
@@ -381,10 +383,16 @@ private final class RecentlyDeletedModel: ObservableObject {
                 : " The other \(rest) still have their originals in Photos."
         }
         if backedUp > 0 {
-            text += " \(backedUp) of the only copies \(backedUp == 1 ? "has" : "have") a backup of the original "
-                + "on the PC, which is not touched."
+            text += backedUp == 1
+                ? " 1 of the only copies had its original backed up on a PC; that backup is not touched."
+                : " \(backedUp) of the only copies had their originals backed up on a PC; those backups are "
+                    + "not touched."
         }
         return text
+    }
+
+    private static func day(_ date: Date) -> String {
+        date.formatted(date: .abbreviated, time: .omitted)
     }
 
     private static func videos(_ count: Int) -> String {
@@ -419,8 +427,9 @@ private struct TrashedItemRow: View {
                     Text(originalText)
                         .font(.footnote)
                         .foregroundStyle(original.isOnlyCopy ? Color.orange : Color.secondary)
-                    if let pc = item.backupPC {
-                        Text("Original backed up on \(pc)")
+                    if let backup = item.backup {
+                        Text("Original was backed up on \(backup.pcText) on "
+                             + backup.backedUpAt.formatted(date: .abbreviated, time: .omitted))
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }

@@ -367,11 +367,11 @@ private final class DeleteOriginalsModel: ObservableObject {
             try Task.checkCancellation()
             let found = Set(checked.map(\.record.sidecar.itemID))
             let missing = ids.subtracting(found).map { names[$0] ?? $0.uuidString }.sorted()
-            return try DeletionChecks.evaluate(checked, missing: missing, database: database)
+            return try DeletionChecks.evaluate(checked, missing: missing, database: database, layout: layout)
         }
         checkTask = check
         Task {
-            await finish(check, vault: vault, photos: photos)
+            await finish(check, database: database, layout: layout, vault: vault, photos: photos)
         }
     }
 
@@ -388,7 +388,8 @@ private final class DeleteOriginalsModel: ObservableObject {
         phase = .checking(done: max(shown, min(done, total)), total: total)
     }
 
-    private func finish(_ check: Task<DeletionEvaluation, Error>, vault: VaultWriter, photos: PhotoLibrary) async {
+    private func finish(_ check: Task<DeletionEvaluation, Error>, database: GalleryDatabase, layout: VaultLayout,
+                        vault: VaultWriter, photos: PhotoLibrary) async {
         let evaluation: DeletionEvaluation
         do {
             evaluation = try await check.value
@@ -420,16 +421,40 @@ private final class DeleteOriginalsModel: ObservableObject {
             end(DeletionOutcome(notice: Self.cancelledNotice))
             return
         }
-        let survivors = evaluation.survivors.filter { albumFailures[$0.record.sidecar.itemID] == nil }
-        let kept = evaluation.kept + evaluation.survivors.compactMap { survivor -> DeletionKeptItem? in
+        let noted = evaluation.survivors.filter { albumFailures[$0.record.sidecar.itemID] == nil }
+        var kept = evaluation.kept + evaluation.survivors.compactMap { survivor -> DeletionKeptItem? in
             guard let message = albumFailures[survivor.record.sidecar.itemID] else { return nil }
             return DeletionKeptItem(name: survivor.record.sidecar.originalFilename,
                                     reason: "its albums could not be noted in the vault: "
                                         + DeleteFormat.sentence(message))
         }
-        guard !survivors.isEmpty else {
+        guard !noted.isEmpty else {
             end(DeletionOutcome(notice: "Albums could not be noted in the vault for what passed the check, so nothing was deleted.",
                                 kept: kept))
+            return
+        }
+
+        // Noting the albums wrote each item again, so the vault is read once more right before
+        // Photos is asked: an item trashed or changed since the check keeps its original.
+        let recheck = await Task.detached(priority: .userInitiated) {
+            Result { try DeletionChecks.recheck(noted, database: database, layout: layout) }
+        }.value
+        let refused: [UUID: String]
+        switch recheck {
+        case .success(let reasons):
+            refused = reasons
+        case .failure(let error):
+            end(DeletionOutcome(notice: "The check could not finish, so nothing was deleted: "
+                                + DeleteFormat.sentence(error.localizedDescription), kept: kept))
+            return
+        }
+        let survivors = noted.filter { refused[$0.record.sidecar.itemID] == nil }
+        kept += noted.compactMap { survivor -> DeletionKeptItem? in
+            guard let reason = refused[survivor.record.sidecar.itemID] else { return nil }
+            return DeletionKeptItem(name: survivor.record.sidecar.originalFilename, reason: reason)
+        }
+        guard !survivors.isEmpty else {
+            end(DeletionOutcome(notice: "Nothing passed the check, so nothing was deleted.", kept: kept))
             return
         }
 
@@ -579,14 +604,7 @@ private enum DeletionChecks {
     /// The PC holding the item's backup, or nil unless every rendition has one of its own original:
     /// deleting the asset removes the edit along with the original.
     static func backupPCName(of sidecar: Sidecar) -> String? {
-        guard !sidecar.renditions.isEmpty else { return nil }
-        var names: Set<String> = []
-        for rendition in sidecar.renditions {
-            guard let backup = rendition.originalBackup,
-                  backup.sha256.lowercased() == rendition.originalSHA256.lowercased() else { return nil }
-            names.insert(backup.pcName)
-        }
-        return names.sorted().joined(separator: " and ")
+        DeletionEligibility.backup(of: sidecar)?.pcText
     }
 
     /// Returns the error message for each item whose albums could not be written. An empty answer
@@ -722,10 +740,11 @@ private enum DeletionChecks {
         return checked
     }
 
-    /// The last word before Photos is asked. The sidecar must be the one that was hashed, and the
-    /// asset is fetched again so an edit made during the check still blocks.
+    /// The last word before Photos is asked. The sidecar must be the one that was hashed, its file
+    /// must say the same, and the asset is fetched again so an edit made during the check still
+    /// blocks.
     static func evaluate(_ checked: [DeletionCheckedItem], missing: [String],
-                         database: GalleryDatabase) throws -> DeletionEvaluation {
+                         database: GalleryDatabase, layout: VaultLayout) throws -> DeletionEvaluation {
         let current = Dictionary(try database.items().map { ($0.sidecar.itemID, $0) },
                                  uniquingKeysWith: { first, _ in first })
         let converting = try convertingIdentifiers(database: database)
@@ -738,6 +757,11 @@ private enum DeletionChecks {
             let name = sidecar.originalFilename
             guard current[sidecar.itemID] == item.record else {
                 kept.append(DeletionKeptItem(name: name, reason: "changed in the vault while it was being checked"))
+                continue
+            }
+            let file = sidecarFile(of: item.record, layout: layout)
+            if case .blocked(let reason) = DeletionEligibility.agreement(indexed: sidecar, file: file) {
+                kept.append(DeletionKeptItem(name: name, reason: reason))
                 continue
             }
             guard isConverted(sidecar) else {
@@ -765,6 +789,40 @@ private enum DeletionChecks {
             }
         }
         return DeletionEvaluation(survivors: survivors, kept: kept)
+    }
+
+    /// Why each survivor whose row or sidecar file changed in a way that matters since `evaluate`
+    /// must keep its original: trashed, gone from the index, its file disagreeing with its row, or
+    /// other masters than the ones hashed.
+    static func recheck(_ survivors: [DeletionSurvivor], database: GalleryDatabase,
+                        layout: VaultLayout) throws -> [UUID: String] {
+        let current = Dictionary(try database.items().map { ($0.sidecar.itemID, $0) },
+                                 uniquingKeysWith: { first, _ in first })
+        var refused: [UUID: String] = [:]
+        for survivor in survivors {
+            let itemID = survivor.record.sidecar.itemID
+            guard let row = current[itemID] else {
+                refused[itemID] = "no longer in the vault index"
+                continue
+            }
+            let file = sidecarFile(of: row, layout: layout)
+            if case .blocked(let reason) = DeletionEligibility.agreement(indexed: row.sidecar, file: file) {
+                refused[itemID] = reason
+            } else if row.sidecarRelativePath != survivor.record.sidecarRelativePath
+                        || row.sidecar.renditions != survivor.record.sidecar.renditions {
+                refused[itemID] = "changed in the vault while it was being checked"
+            }
+        }
+        return refused
+    }
+
+    static func sidecarFile(of record: ItemRecord, layout: VaultLayout) -> SidecarFile {
+        let url = layout.root.appendingPathComponent(record.sidecarRelativePath)
+        guard FileManager.default.fileExists(atPath: url.path) else { return .missing }
+        guard let data = try? Data(contentsOf: url), let sidecar = try? SidecarCodec.decode(data) else {
+            return .unreadable
+        }
+        return .found(sidecar)
     }
 
     /// One change request for all of them, so the owner sees a single system confirmation.

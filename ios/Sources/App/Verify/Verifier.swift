@@ -61,6 +61,9 @@ final class Verifier: Sendable {
     func verify(original: AVAsset, result: URL, helper: RemoteJobStatus?, encoder: String,
                 policy: VerificationPolicy) async throws -> VerificationRecord {
         let converted = AVURLAsset(url: result, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        // Taken before the original is first read: the Delete screen compares it with the asset's
+        // modification date, and an edit made while the check runs must count as after it.
+        let startedAt = Date()
 
         let originalAudio = try await AudioHasher.tracks(of: original)
         let convertedAudio = try? await AudioHasher.tracks(of: converted)
@@ -111,7 +114,7 @@ final class Verifier: Sendable {
         let failure = Self.failureReason(measurements, mismatch: frames.mismatch, fieldsPass: fieldsPass,
                                          policy: policy)
         return VerificationRecord(
-            verifiedAt: Date(),
+            verifiedAt: startedAt,
             decodedFrameCount: frames.resultFrameCount,
             frameCountMatches: frameCountMatches,
             timestampsMatch: timestampsMatch,
