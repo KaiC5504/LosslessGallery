@@ -51,10 +51,19 @@ final class LibraryModel: ObservableObject {
         didSet {
             guard sort != oldValue else { return }
             arrangedCache = [:]
-            if sort == .largest { queueAllSizes() }
+            if sort == .largest {
+                queueAllSizes()
+            } else {
+                // Tiles on screen still ask for theirs through `urgentSizes`.
+                backlogSizes.removeAll()
+                backlogSet.removeAll()
+                backlogNext = 0
+            }
         }
     }
     @Published private(set) var albums: [AlbumRef] = []
+    /// False until Photos' albums have been read once, so an empty list is not mistaken for none.
+    @Published private(set) var albumsLoaded = false
     @Published private(set) var sizeProgress = SizeProgress()
     /// The index stream ended, so the vault part of the library has stopped updating.
     @Published private(set) var indexFailed = false
@@ -71,6 +80,7 @@ final class LibraryModel: ObservableObject {
     private var allEntries: [LibraryEntry] = []
     private var photosSubscription: AnyCancellable?
     private var albumsSubscription: AnyCancellable?
+    private var albumsLoadedSubscription: AnyCancellable?
     private var observation: Task<Void, Never>?
 
     // Grids read these from `body`, so they are worked out once per change rather than per render.
@@ -95,6 +105,9 @@ final class LibraryModel: ObservableObject {
         }
         albumsSubscription = photos.$albums.sink { [weak self] albums in
             self?.applyAlbums(albums)
+        }
+        albumsLoadedSubscription = photos.$albumsLoaded.sink { [weak self] loaded in
+            self?.albumsLoaded = loaded
         }
         observeIndex()
     }
@@ -324,7 +337,11 @@ final class LibraryModel: ObservableObject {
     private func showSizes() {
         guard sizesUnshown else { return }
         sizesUnshown = false
-        arrangedCache = [:]
+        // Under Newest the order cannot change and tiles read `byteSize(of:)`, so re-arranging
+        // thousands of entries a few times a second would buy nothing.
+        if sort == .largest {
+            arrangedCache = [:]
+        }
         objectWillChange.send()
         updateSizeProgress()
     }

@@ -19,7 +19,10 @@ struct AlbumsView: View {
     var body: some View {
         let albums = model.albumSummaries()
         Group {
-            if albums.isEmpty {
+            if !model.albumsLoaded {
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if albums.isEmpty {
                 ContentUnavailableView("No Albums", systemImage: "rectangle.stack",
                                        description: Text("Albums you make in Photos appear here once they hold a video."))
             } else {
@@ -76,7 +79,12 @@ private struct AlbumTile: View {
         }
         .contentShape(Rectangle())
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(summary.album.title), \(summary.count) videos")
+        .accessibilityLabel(Text(spokenLabel))
         .accessibilityAddTraits(.isButton)
+    }
+
+    private var spokenLabel: String {
+        let videos = summary.count == 1 ? "1 video" : "\(summary.count) videos"
+        return "\(summary.album.title), \(videos)"
     }
 }

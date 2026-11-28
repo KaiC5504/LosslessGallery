@@ -9,12 +9,13 @@ struct LibraryGridView: View {
     @ObservedObject var thumbnails: ThumbnailProvider
 
     @State private var section: LibrarySection = .all
+    @State private var selecting = false
 
     var body: some View {
         Group {
             switch section {
             case .all:
-                LibraryVideoGrid(model: model, thumbnails: thumbnails, albumID: nil)
+                LibraryVideoGrid(model: model, thumbnails: thumbnails, albumID: nil) { selecting = $0 }
             case .albums:
                 AlbumsView(model: model, thumbnails: thumbnails)
             }
@@ -25,6 +26,8 @@ struct LibraryGridView: View {
                 Text("Albums").tag(LibrarySection.albums)
             }
             .pickerStyle(.segmented)
+            // Switching sections rebuilds the grid, which would drop the selection without a word.
+            .disabled(selecting)
             .padding(.horizontal)
             .padding(.vertical, 8)
             .background(Color(uiColor: .systemBackground))
@@ -41,6 +44,7 @@ struct LibraryVideoGrid: View {
     @ObservedObject var model: LibraryModel
     @ObservedObject var thumbnails: ThumbnailProvider
     let albumID: String?
+    private let selectingChanged: ((Bool) -> Void)?
     @Environment(\.displayScale) private var displayScale
 
     @State private var selecting = false
@@ -52,10 +56,12 @@ struct LibraryVideoGrid: View {
     private static let spacing: CGFloat = 2
     private let columns = Array(repeating: GridItem(.flexible(), spacing: LibraryVideoGrid.spacing), count: 3)
 
-    init(model: LibraryModel, thumbnails: ThumbnailProvider, albumID: String?) {
+    init(model: LibraryModel, thumbnails: ThumbnailProvider, albumID: String?,
+         selectingChanged: ((Bool) -> Void)? = nil) {
         _model = ObservedObject(wrappedValue: model)
         _thumbnails = ObservedObject(wrappedValue: thumbnails)
         self.albumID = albumID
+        self.selectingChanged = selectingChanged
     }
 
     var body: some View {
@@ -105,6 +111,9 @@ struct LibraryVideoGrid: View {
             }
         }
         .sensoryFeedback(.selection, trigger: selection)
+        .onChange(of: selecting) { _, now in
+            selectingChanged?(now)
+        }
     }
 
     private func grid(_ shown: [LibraryEntry]) -> some View {

@@ -17,6 +17,8 @@ final class PhotoLibrary: ObservableObject {
     /// Every user album, folders flattened, sorted by title. Albums with no video left in Photos
     /// stay listed, because converted videos whose originals were deleted still belong to them.
     @Published private(set) var albums: [AlbumRef] = []
+    /// Set once the first album read has finished; `albums` is already filled when it turns true.
+    @Published private(set) var albumsLoaded = false
 
     private var fetchResult: PHFetchResult<PHAsset>?
     private var relay: ChangeRelay?
@@ -96,14 +98,17 @@ final class PhotoLibrary: ObservableObject {
         videos = Self.assets(in: updated)
     }
 
-    /// Changes come in bursts (an iCloud sync, a batch delete), so they are gathered for a moment,
-    /// and one arriving during a reload runs it again afterwards rather than in parallel.
+    /// Changes come in bursts (an iCloud sync, a batch delete), so they are gathered for a moment
+    /// before each pass after the first, and one arriving during a pass runs another afterwards
+    /// rather than in parallel.
     private func reloadAlbums() {
         albumsStale = true
         guard albumsReload == nil else { return }
         albumsReload = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(300))
             guard let self else { return }
+            if albumsLoaded {
+                try? await Task.sleep(for: .milliseconds(300))
+            }
             while albumsStale {
                 albumsStale = false
                 let found = await Task.detached(priority: .utility) {
@@ -114,6 +119,12 @@ final class PhotoLibrary: ObservableObject {
                 if found.albums != albums || found.members != albumMembers {
                     albumMembers = found.members
                     albums = found.albums
+                }
+                if !albumsLoaded {
+                    albumsLoaded = true
+                }
+                if albumsStale {
+                    try? await Task.sleep(for: .milliseconds(300))
                 }
             }
             albumsReload = nil
