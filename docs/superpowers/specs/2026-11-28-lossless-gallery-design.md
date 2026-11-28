@@ -423,6 +423,26 @@ Chosen by the owner: 1 first, then 2. 3 is rejected.
 - **Protocol.** No change on the wire. The two sides ship independently: a new app with an old
   helper is a queue on the PC; an old app sends a new helper one job at a time.
 
+### Settled after the builder's questions
+
+- **Stage times on the phone** are kept outside the database, in a small JSON file in
+  Application Support (the last 200 jobs), so no migration is needed. Each finished row in
+  Activity shows them (sent, PC, brought back, checked). The helper's own times arrive in the
+  job status as an optional `timings` object: `backup_s`, `probe_s` (numbers or null),
+  `encode_s` and `score_s` (one number per attempt), all in seconds. The phone ignores a
+  `timings` it cannot read.
+- **Step 2 of the phone work is not part of this plan.** It gets its own plan if the owner's
+  stage times from Activity show the phone waiting on its own transfers or checks while the PC
+  sits idle. Step 1's scheduler therefore carries no lanes and no space ledger.
+- **Attempts.** The quick test is not an attempt. Full encodes stay capped at three per job.
+  The quick test is adopted if, on the validation clips, no clip needs more full encodes than
+  with the fixed start and the total across clips drops by at least one.
+- **Validation clips.** The owner's two measured originals are not reachable now (their folder
+  is locked). The gates are run on this PC against other real videos found on it plus generated
+  clips, and re-checked on the owner's footage when a new original lands in the backup folder.
+- **A helper restart** keeps today's cost: each unfinished job is lost once and retried
+  automatically once; after a second loss it fails and the owner retries it from Activity.
+
 ### Left to the builder
 
 Window count and overlap for parallel scoring; sample count, length and quality values for the

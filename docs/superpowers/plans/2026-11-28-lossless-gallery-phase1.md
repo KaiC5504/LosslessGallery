@@ -976,3 +976,49 @@ struct ViewerScreen: View { init(entries: [LibraryEntry], start: LibraryEntry.ID
 - [ ] **Step 3: RecentlyDeletedView.** Trashed items with thumbnail, size, the day they will be removed, and whether the original is still in Photos. Restore; "Delete now" and "Empty" each behind a confirmation that says the video cannot be recovered when the vault holds its only copy. The Storage tab links to it and counts trashed bytes separately.
 - [ ] **Step 4: Launch.** `purgeExpired(now:)` runs once at launch, after the job runner's recovery.
 - [ ] **Step 5: Device test.** Trash a converted video from the viewer: it leaves the grid and its album, and appears in Recently Deleted with a date 30 days ahead. Restore brings it back. "Delete now" removes its file from the Vault folder in Files. With the phone's date set 31 days ahead, relaunching removes a trashed video.
+
+## Round three: speed (design addendum "2026-11-29: speed")
+
+Tasks 18 and 20 run side by side (different files); Task 19 follows Task 18 (both change `jobs.py`).
+The measured baseline, the gates and the settled answers are in the addendum; the read-only map
+of today's queue and helper, with line references, is `pipeline-map.md` in the SDD workspace.
+
+### Round-three interfaces
+
+- Helper job status (`GET /v1/jobs/{id}`) gains an optional `timings` object:
+  `{"backup_s": number|null, "probe_s": number|null, "encode_s": [number], "score_s": [number]}`,
+  seconds, one array entry per full attempt. Absent on old helpers.
+- GalleryCore: `public struct StageTimings: Codable, Equatable, Sendable { backupSeconds: Double?, probeSeconds: Double?, encodeSeconds: [Double], scoreSeconds: [Double] }`;
+  `RemoteJobStatus.timings: StageTimings?`, decoded leniently (anything unreadable → nil).
+- GalleryCore: `public struct JobTimes: Codable, Equatable, Sendable { sentSeconds, pcSeconds, broughtBackSeconds, checkedSeconds: Double? }`
+  and `public enum JobTimesLog` (pure: `merging(_:for:into:limit:)` keeps the newest 200).
+- GalleryCore scheduler:
+  `public enum PipelineStep: Equatable, Sendable { case check(UUID), download(UUID), upload(UUID), convertOnPhone(UUID), pollPC, idle }`
+  `public struct PipelineInputs: Sendable { jobs: [Job] (live, oldest first); held: Set<UUID>; pcHeld: Bool; readyOnPC: Set<UUID>; phoneGateOpen: Bool; maxOnPC: Int = 3 }`
+  `public enum PipelineScheduler { public static func next(_ inputs: PipelineInputs) -> PipelineStep }`
+- No new `JobState`, no new stored job field, no database migration, no new route on the helper.
+
+### Task 18: Faster helper (encode, scoring, quick test, timings)
+
+**Files:** `helper/src/lgallery_helper/{encode,vmaf,ffmpeg,jobs}.py` (modify), `helper/CALIBRATION.md`, `README.md` (helper section); Test: `helper/tests/test_command.py`, `test_closed_loop.py`, the VMAF tests, `test_server.py` (status shape).
+
+- [ ] **Step 1: Tests first.** (a) The `av1_nvenc` command decodes on the GPU, converts to 10-bit there, uses preset p5 with no multipass, keeps `-noautorotate`, colour flags, `-fps_mode passthrough`, metadata flags and `-f mov` input; other encoders' commands are unchanged. (b) When the GPU-decode encode fails, the same attempt is run again with the CPU-decode command and the job succeeds; a second failure fails the job as today. (c) Windowed scoring: with a fake scorer, windows cover every frame exactly once, are pooled into the same mean and worst-1% as one pass over the same per-frame values, and a failed window fails the score. (d) Quick test: with a fake encoder and scorer whose score falls as the quality number rises, the chosen start is the highest value that clears the target with margin, never more than one `QUALITY_STEP` above the preset's start and never below `QUALITY_FLOOR`; a failing quick test falls back to the preset's start; the quick test does not consume an attempt (three full encodes still possible). (e) A miss steps down by more than one `QUALITY_STEP` when the miss is large (proportional, capped), exactly one when narrow. (f) Job status carries `timings` with the shape above; old fields unchanged. **Run** → FAIL.
+- [ ] **Step 2: Implement** `build_command` (GPU decode + p5), the CPU-decode fallback, `vmaf.score` by time windows run in parallel within the same total thread budget, the quick test (`probe_s`), the proportional step, and the timings. Defaults stay background priority and half the cores in total; `--full-speed` unchanged. **Run** → pass, whole suite green.
+- [ ] **Step 3: Gates on this PC** (real GPU, real ffmpeg; clips: every video under `E:\VideoBackup` if any, otherwise three of the real videos under `D:\Tools\Kazumi\Downloads` that are at least 5 minutes long, plus one generated 10-bit clip). Record in `helper/CALIBRATION.md` a table per clip: old vs new encode seconds, size and score; whole-file vs windowed score and seconds; fixed-start vs quick-test full-encode counts and total seconds. Apply the addendum's rules: windowed scoring stays only if within 0.1 of whole-file on every clip (else restore single-pass scoring); the quick test stays only if no clip needs more full encodes and the total drops by at least one (else keep the fixed start with the proportional step); p5 stays only if size is within 3% and scores within 0.2 of p7 two-pass (else p7 single pass). Whatever is switched off is removed, not left behind a flag.
+- [ ] **Step 4: README** helper section says what the helper now does per job and that the time each stage took is reported.
+
+### Task 19: Two jobs at once on the helper
+
+**Files:** `helper/src/lgallery_helper/{jobs,server,backup,encode}.py` (modify); Test: `helper/tests/test_server.py`, `test_backup.py`.
+
+- [ ] **Step 1: Tests first.** With `FakeEncoder`: two submitted jobs overlap (one encoding while the other scores), never two encodes at once, never two scoring passes at once, never two backups at once; a third job waits as `queued`; a job deleted while waiting for a slot stops and its folder goes; `stop()` returns with every thread joined; a restart with three unfinished jobs fails all three as `restarted`; a CPU encoder holds the scoring slot instead of the GPU slot; `create_job` answers 507 when the room left after reserving for every accepted, unfinished job is short, on the work drive and on the backup drive; one backup's partial file is never swept while another backup is being written. The old "one encode at a time, in order" test becomes "encodes start in submission order". **Run** → FAIL.
+- [ ] **Step 2: Implement** two job threads over the existing queue with a GPU slot, a scoring slot and a backup lock taken at stage changes and always released; slot waits honour a stop request; reservation in `create_job`. Backup ordering and every "never delete in the backup folder" rule unchanged. **Run** → pass, whole suite green.
+
+### Task 20: The phone keeps several videos moving (step 1)
+
+**Files:** `Packages/GalleryCore/Sources/GalleryCore/{PipelineScheduler,JobTimes}.swift` (create), `HelperAPI.swift` (modify); tests alongside; `ios/Sources/App/Jobs/{JobRunner,JobFeed,ActivityView}.swift` (modify), `ios/Sources/App/Jobs/JobTimesStore.swift` (create).
+
+- [ ] **Step 1: Core tests first.** Scheduler: a job in `verifying` is checked before anything else; then a `downloading` job or an `encodingOnPC` job in `readyOnPC` is downloaded; then the oldest `queued`/`uploading` PC job is uploaded only while fewer than `maxOnPC` jobs are in `uploading`, `encodingOnPC` or `downloading`; then a `queued` phone job when `phoneGateOpen`; then `pollPC` when any job is in `encodingOnPC`; else `idle`. Held ids are skipped; `pcHeld` skips every PC step except `check`; oldest first within a kind; the choice is the same for the same inputs. `StageTimings` decodes the helper's object and returns nil for junk without failing the status. `JobTimesLog` keeps the newest 200. **Run** → FAIL; **implement**; **run** → pass.
+- [ ] **Step 2: JobRunner.** The loop asks `PipelineScheduler.next` each round and performs that one step; `runOnPC` no longer waits inside a job while the PC works: an upload ends its step at `.uploadFinished`, `pollPC` asks the helper once for each `encodingOnPC` job (progress, notes, `readyOnPC`, lost jobs, `pcHold` as today) and the loop naps 5 s only when the step was `pollPC` or `idle`. Everything in the map's "only safe because serial" list is checked against the new loop: there is still exactly one running step, so `running`, cancel, stop, requeue, the gate, pauses, background handling and recovery keep their meaning; the spin guard must not fire while jobs wait on the PC; notes of jobs waiting on the PC are kept. A 507 from `createJob` while another job is on the PC holds uploads (retry later) instead of failing the job. Stage times are measured around each step and written through `JobTimesStore` (JSON in Application Support, newest 200, written atomically, read failures ignored).
+- [ ] **Step 3: Activity.** Every job on the PC shows its own live step and progress; finished rows show one caption line with the stage times that are known ("Sent 32 s · PC 2 min 10 s · Back 20 s · Checked 45 s", using the helper's `timings` for the PC part when present). The idle timer stays off while any job is live and unheld.
+- [ ] **Step 4: Device test.** Select five videos, convert on the PC: Activity shows the second video uploading while the first converts; results are checked as they arrive; cancel one waiting on the PC and one being checked; force-quit mid-batch and reopen: every job carries on; switch the helper off mid-batch: jobs wait with a note and resume; finished rows show their times.
