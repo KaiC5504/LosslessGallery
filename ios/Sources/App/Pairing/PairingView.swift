@@ -10,6 +10,7 @@ struct PairingView: View {
 
     @State private var checking = false
     @State private var checkResult: String?
+    @State private var confirmingForget = false
 
     var body: some View {
         if let pairing = store.pairing {
@@ -33,8 +34,17 @@ struct PairingView: View {
                     .textSelection(.enabled)
             }
             Button("Forget this PC", role: .destructive) {
-                store.forget()
-                checkResult = nil
+                confirmingForget = true
+            }
+            .confirmationDialog("Forget \(pairing.name)?", isPresented: $confirmingForget,
+                                titleVisibility: .visible) {
+                Button("Forget this PC", role: .destructive) {
+                    store.forget()
+                    checkResult = nil
+                }
+            } message: {
+                Text("Conversions waiting for the PC will wait until a PC is paired again. "
+                     + "To pair again, run lgallery-helper pair on the PC and scan its code.")
             }
         } else {
             Button("Pair with PC", action: onPair)
@@ -76,6 +86,8 @@ struct PairingScanSheet: View {
     @State private var camera = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var message: String?
     @State private var pairingWith: String?
+    /// The scanner reports a code only when it comes into view, so a failed attempt is retried from here.
+    @State private var retryable: PairingPayload?
 
     var body: some View {
         NavigationStack {
@@ -126,12 +138,20 @@ struct PairingScanSheet: View {
     }
 
     private var status: some View {
-        HStack(spacing: 12) {
-            if let pairingWith {
-                ProgressView()
-                Text("Pairing with \(pairingWith)…")
-            } else {
-                Text(message ?? "Point the camera at the pairing code the PC helper shows.")
+        VStack(spacing: 12) {
+            HStack(spacing: 12) {
+                if let pairingWith {
+                    ProgressView()
+                    Text("Pairing with \(pairingWith)…")
+                } else {
+                    Text(message ?? "Point the camera at the pairing code the PC helper shows.")
+                }
+            }
+            if pairingWith == nil, let retryable {
+                Button("Try Again") {
+                    pair(retryable)
+                }
+                .buttonStyle(.borderedProminent)
             }
         }
         .font(.callout)
@@ -155,12 +175,20 @@ struct PairingScanSheet: View {
             payload = try PairingPayload(json: Data(text.utf8))
         } catch let error as PairingPayloadError {
             message = error.message
+            retryable = nil
             return
         } catch {
             message = PairingPayloadError.notAPairingCode.message
+            retryable = nil
             return
         }
+        pair(payload)
+    }
+
+    private func pair(_ payload: PairingPayload) {
+        guard pairingWith == nil else { return }
         message = nil
+        retryable = nil
         pairingWith = payload.name
         Task {
             do {
@@ -170,8 +198,10 @@ struct PairingScanSheet: View {
                 dismiss()
                 return
             } catch let error as HelperError {
-                message = error.message(pcName: payload.name)
+                message = error.pairingMessage(pcName: payload.name)
+                retryable = error.allowsPairingRetry ? payload : nil
             } catch {
+                // Usually the keychain refusing the token, which comes after the helper has spent the code.
                 message = error.localizedDescription
             }
             pairingWith = nil

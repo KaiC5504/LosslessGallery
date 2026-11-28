@@ -1,4 +1,5 @@
 import Foundation
+import Network
 import Security
 import GalleryCore
 
@@ -48,7 +49,8 @@ final class PinnedSession: NSObject, URLSessionDataDelegate, @unchecked Sendable
     }
 
     /// Transport failures come back as `HelperError.unreachable` or `.untrusted`, cancellation as
-    /// `CancellationError`. The status code is left to the caller.
+    /// `CancellationError`. The status code is left to the caller. Each outcome also updates
+    /// `LinkBlock.current`, which the unreachable message reads.
     func send(_ request: URLRequest, sink: Sink? = nil) async throws -> (HTTPURLResponse, Data) {
         try Task.checkCancellation()
         guard Self.isPrivateHTTPS(request.url) else {
@@ -56,7 +58,7 @@ final class PinnedSession: NSObject, URLSessionDataDelegate, @unchecked Sendable
         }
         let task = session.dataTask(with: request)
         do {
-            return try await withTaskCancellationHandler {
+            let reply: (HTTPURLResponse, Data) = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
                     lock.lock()
                     exchanges[task.taskIdentifier] = Exchange(continuation: continuation, sink: sink,
@@ -67,8 +69,21 @@ final class PinnedSession: NSObject, URLSessionDataDelegate, @unchecked Sendable
             } onCancel: {
                 task.cancel()
             }
+            LinkBlock.current = nil
+            return reply
+        } catch let failure as Unreachable {
+            if Task.isCancelled { throw CancellationError() }
+            if failure.constrained {
+                LinkBlock.current = .lowDataMode
+            } else if await Self.localNetworkDenied(request.url) {
+                LinkBlock.current = .localNetworkDenied
+            } else {
+                LinkBlock.current = nil
+            }
+            throw HelperError.unreachable
         } catch {
             if Task.isCancelled { throw CancellationError() }
+            LinkBlock.current = nil
             throw error
         }
     }
@@ -105,7 +120,7 @@ final class PinnedSession: NSObject, URLSessionDataDelegate, @unchecked Sendable
         } else if let response = exchange.response {
             exchange.continuation.resume(returning: (response, exchange.body))
         } else {
-            exchange.continuation.resume(throwing: HelperError.unreachable)
+            exchange.continuation.resume(throwing: Unreachable(constrained: false))
         }
     }
 
@@ -216,9 +231,82 @@ final class PinnedSession: NSObject, URLSessionDataDelegate, @unchecked Sendable
         case .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
              .serverCertificateNotYetValid, .clientCertificateRejected, .clientCertificateRequired:
             return HelperError.untrusted
-        default:
+        case .cancelled:
             return HelperError.unreachable
+        default:
+            // The session refuses Low Data Mode itself, and says so here.
+            return Unreachable(constrained: urlError.networkUnavailableReason == .constrained)
         }
+    }
+
+    /// URLSession does not say when Local Network access is what stopped a request, but a
+    /// connection to the same address does: it waits, naming that reason, before sending anything.
+    /// A satisfied path is given up on at once, so no connection to the PC is completed.
+    private static func localNetworkDenied(_ url: URL?) async -> Bool {
+        guard let url, let rawPort = url.port, let port16 = UInt16(exactly: rawPort),
+              let port = NWEndpoint.Port(rawValue: port16),
+              let host = URLComponents(url: url, resolvingAgainstBaseURL: false)?.host else { return false }
+        let bare = host.hasPrefix("[") && host.hasSuffix("]") ? String(host.dropFirst().dropLast()) : host
+        let parameters = NWParameters.tcp
+        parameters.prohibitedInterfaceTypes = [.cellular]
+        parameters.prohibitExpensivePaths = true
+        parameters.prohibitConstrainedPaths = true
+        let connection = NWConnection(host: NWEndpoint.Host(bare), port: port, using: parameters)
+        let queue = DispatchQueue(label: "com.kaichuan.losslessgallery.local-network-check")
+        return await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let verdict = ProbeVerdict(continuation)
+            func finish(_ denied: Bool) {
+                verdict.give(denied)
+                connection.cancel()
+            }
+            connection.stateUpdateHandler = { state in
+                switch state {
+                case .setup:
+                    return
+                case .preparing:
+                    guard let path = connection.currentPath else { return }
+                    if path.status == .satisfied {
+                        finish(false)
+                    } else if path.unsatisfiedReason == .localNetworkDenied {
+                        finish(true)
+                    }
+                case .waiting:
+                    finish(connection.currentPath?.unsatisfiedReason == .localNetworkDenied)
+                case .cancelled:
+                    verdict.give(false)
+                    connection.stateUpdateHandler = nil
+                default:
+                    finish(false)
+                }
+            }
+            connection.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 2) {
+                finish(connection.currentPath?.unsatisfiedReason == .localNetworkDenied)
+            }
+        }
+    }
+}
+
+/// A transport failure on its way to becoming `HelperError.unreachable`, once `send` has looked for a reason.
+private struct Unreachable: Error {
+    let constrained: Bool
+}
+
+/// Resumes its continuation with the first answer only; the probe's handlers may give several.
+private final class ProbeVerdict: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Bool, Never>?
+
+    init(_ continuation: CheckedContinuation<Bool, Never>) {
+        self.continuation = continuation
+    }
+
+    func give(_ denied: Bool) {
+        lock.lock()
+        let pending = continuation
+        continuation = nil
+        lock.unlock()
+        pending?.resume(returning: denied)
     }
 }
 
