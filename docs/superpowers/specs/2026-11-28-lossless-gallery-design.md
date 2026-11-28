@@ -328,3 +328,108 @@ Requested by the owner while Phase 1 was being built, and approved the same day.
 ### Not in this round
 
 Backup without converting, in-app restore from the PC, AirPlay, editing, photos.
+
+## 2026-11-29: speed (PC tuning, then several videos in flight)
+
+### Why
+
+On the first device test a PC conversion felt slow, and the owner wants a batch to be as fast as
+the hardware allows, with several videos moving at once. Measured on the owner's PC (RTX 4070
+Laptop, 14 cores; helper defaults: background priority, half the cores) on two of the owner's
+originals:
+
+| Clip | Encode now | Encode with GPU decode, preset p5, one pass | Quality scoring | First attempt |
+| --- | --- | --- | --- | --- |
+| 589 MB, HEVC 1080p, 6 min 12 s | 47 s, 319 MB | 28 s, 321 MB, same score | 69 s | missed Balanced (worst-moments 93.3 < 94.5), re-encoded: 424 MB |
+| 1.66 GB, H.264 1440p, 15 min 13 s | 186 s, 446 MB | 102 s, 452 MB, same score | 223 s | missed Balanced (mean 96.7 < 97), re-encoded: 600 MB |
+
+The GPU is not the limit. Scoring takes longer than encoding and barely responds to more
+threads or coarser sampling; a narrowly missed target doubles the PC time; and the phone and
+the PC each handle one video from start to finish before touching the next. Phone-side stage
+times (upload, download, check) have not been measured: the app records none.
+
+### Goals, non-goals, anti-goals
+
+- Goal: a batch moves at the pace of its slowest stage, not the sum of all stages; most videos
+  are encoded once.
+- Goal: the same quality targets, the same acceptance rule on the PC, the same check on the
+  phone. Speed comes from doing the same work faster or at the same time.
+- Non-goal: more than one GPU encode at a time; skipping the PC's scoring; changing the targets
+  (the owner may revisit the worst-moments target later, with numbers from the faster search).
+- Anti-goal: any path that weakens "never lose a copy" or crash recovery; a laptop that becomes
+  unusable while converting (the default stays background priority within half the cores in
+  total, `--full-speed` still lifts it).
+
+### Approaches
+
+1. Tune the PC helper only. Low risk, no app change, still one video at a time.
+2. Several videos in flight on top of 1: stages of different videos overlap on the phone and on
+   the PC. Larger: the phone's queue is rebuilt around stages.
+3. Drop the PC's scoring and use a fixed quality setting. Fastest, but sizes stop adapting to
+   the footage and a bad result is found only after the round trip.
+
+Chosen by the owner: 1 first, then 2. 3 is rejected.
+
+### Part 1: the helper
+
+- **GPU decode and a lighter encoder setting** for `av1_nvenc`: decode on the GPU and convert
+  to 10-bit there; preset p5, single pass, same rate control and quality numbers. If the GPU
+  cannot decode a source, the helper falls back to today's CPU-decode command for that job. The
+  calibration clips are re-run to confirm size and score are unchanged; if they are not, p7
+  single pass is the fallback choice.
+- **Parallel scoring.** The video is split into time windows that are scored at the same time
+  and pooled into the same mean and worst-1% figures. The total thread budget is unchanged.
+  Adopted only if pooled scores match a whole-file score within 0.1 on the test clips;
+  otherwise scoring stays as it is.
+- **A quick test before the full encode.** Short samples (evenly spaced, plus the windows where
+  the source spends the most bits) are encoded at a few quality values and scored, to choose the
+  quality value for the one full encode. The full result is still scored in full and accepted
+  by today's rule; if it misses, today's step-down loop continues from there. The test may pick
+  a value up to one step smaller-file than the preset's start when the samples clear the target
+  with margin, never further. Adopted only if it predicts the full score on the test clips well
+  enough to cut attempts; otherwise the loop keeps its fixed start and only its step is made
+  proportional to the miss.
+- **Stage times** (backup, each encode, each scoring pass, attempts) are added to the job
+  status so the phone can show and log them.
+
+### Part 2: several videos in flight
+
+- **Helper.** Two jobs are worked on at once, under slots: one GPU encode at a time, one
+  scoring pass at a time, one backup at a time. A job waiting for a slot reports `queued`. A
+  CPU encoder counts as a scoring-slot user. Accepting a job reserves disk space for every job
+  already accepted, on the work drive and the backup drive. Every existing ordering stays: the
+  backup is verified and recorded before any encode, the encode reads the stored copy, nothing
+  in the backup folder is deleted but the helper's own partial files. A helper restart still
+  fails every unfinished job as `restarted`.
+- **Phone, step 1.** The queue stops waiting inside one job while the PC works. Each round it
+  does one step of one job, chosen in this order: check a downloaded result, download a ready
+  result, upload the next video while fewer than three jobs are on the PC, then phone
+  conversions. A scheduler in GalleryCore, a pure function of the stored job states, holds and
+  caps, makes that choice. Activity shows live PC progress for every job on the PC. Per-stage
+  times are recorded for each job and shown in Info.
+- **Phone, step 2**, built only after step 1's stage times from the device show the phone is
+  the slow side: a transfer lane and a media lane (check or phone conversion) run at the same
+  time, each cancellable on its own, with a space ledger so a download waits when other
+  in-flight results have reserved the room.
+- **Limits.** At most three jobs on the PC; at most one downloaded result waiting besides the
+  one being checked; one upload or download at a time; one check or phone conversion at a time.
+  A "PC is full" answer while other jobs are on the PC means wait, not fail.
+- **Kept invariants.** No new job states and nothing stored about lanes (an older build must
+  still read the database); every step re-reads its job and changes it through the store; a
+  job's staging folder and its copy on the PC are touched only after that job's own step has
+  ended; the vault receives files only through check then commit, never two at once for one
+  video; a stopped phone conversion always returns to the queue so the heat and battery gate
+  applies again; cancel waits for the job's own step.
+- **Protocol.** No change on the wire. The two sides ship independently: a new app with an old
+  helper is a queue on the PC; an old app sends a new helper one job at a time.
+
+### Left to the builder
+
+Window count and overlap for parallel scoring; sample count, length and quality values for the
+quick test; the helper's slot mechanics; how Activity lays out several active rows; the exact
+shape of the scheduler's inputs.
+
+### Not in this round
+
+More than one GPU encode at once, two checks at once, a GPU scoring filter, changing the quality
+targets, a "Convert again" action, moving existing backups between folders.
