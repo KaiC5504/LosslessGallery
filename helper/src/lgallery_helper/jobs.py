@@ -214,12 +214,18 @@ class JobStore:
         with self._lock:
             return self._jobs.get(job_id) if job_id else None
 
-    def reserved(self) -> tuple[int, int]:
-        """Bytes that accepted, unfinished jobs may still write: (work drive, backup drive)."""
+    def reserved(self, backup_written: Callable[[str], int] | None = None) -> tuple[int, int]:
+        """Bytes that accepted, unfinished jobs may still write: (work drive, backup drive).
+
+        `backup_written` is what a job's backup in progress has already put on the backup drive.
+        """
+        backup_written = backup_written or (lambda job_id: 0)
         with self._lock:
             live = [job for job in self._jobs.values() if job.state in (RECEIVING, *_UNFINISHED)]
-        work = sum(max(0, 2 * job.size - _bytes_written(job)) for job in live)
-        return work, sum(job.size for job in live if job.backup is None)
+        # Once backed up the work copy is gone and only the result is still to come.
+        work = sum(max(0, (2 if job.backup is None else 1) * job.size - _bytes_written(job)) for job in live)
+        backup = sum(max(0, job.size - backup_written(job.id)) for job in live if job.backup is None)
+        return work, backup
 
     def create(
         self, job_id: str, ext: str, size: int, preset: str, *,
@@ -397,7 +403,7 @@ class JobRunner:
     ) -> None:
         """Let go of what the job holds and take `slots`, as queued for as long as they are busy."""
         with self._lock:
-            if self._held.get(job.id) == slots:
+            if self._held.get(job.id) == slots and not self._older_waits_for(job.id, slots):
                 return
             self._held.pop(job.id, None)
             self._lock.notify_all()
@@ -411,13 +417,22 @@ class JobRunner:
                 finally:
                     del self._waiting[job.id]
                     self._lock.notify_all()
+            # A slot that came free together with a stop or a delete must not start work that
+            # cannot be stopped, such as a scoring pass.
+            stop_if_asked()
             self._held[job.id] = slots
             if encoding:
                 self._started.add(job.id)
 
-    def _may_take(self, job_id: str, slots: frozenset[str], encoding: bool, backup: bool) -> bool:
+    def _older(self, job_id: str) -> list[str]:
         place = self._order[job_id]
-        older = [other for other, n in self._order.items() if n < place]
+        return [other for other, n in self._order.items() if n < place]
+
+    def _older_waits_for(self, job_id: str, slots: frozenset[str]) -> bool:
+        return any(slots & self._waiting.get(other, frozenset()) for other in self._older(job_id))
+
+    def _may_take(self, job_id: str, slots: frozenset[str], encoding: bool, backup: bool) -> bool:
+        older = self._older(job_id)
         # Backups and first encodes go in submission order; after that the older job goes first.
         if backup and not self._backed_up.issuperset(older):
             return False
@@ -425,7 +440,7 @@ class JobRunner:
             return False
         if any(slots & held for other, held in self._held.items() if other != job_id):
             return False
-        return not any(slots & self._waiting.get(other, frozenset()) for other in older)
+        return not self._older_waits_for(job_id, slots)
 
     def _release(self, job: Job, *, backed_up: bool = False) -> None:
         with self._lock:

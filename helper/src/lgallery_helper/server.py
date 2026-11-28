@@ -201,10 +201,12 @@ async def create_job(request: web.Request) -> web.Response:
     async with ctx.admission:
         if reply := existing_reply():
             return reply
-        work_reserved, backup_reserved = ctx.store.reserved()
+        folder = ctx.runner.backup
+        work_reserved, backup_reserved = await asyncio.to_thread(
+            ctx.store.reserved, folder.written if folder is not None else None
+        )
         if ctx.store.free_bytes() - work_reserved < size * 2 + jobs.SPACE_RESERVE:
             raise ApiError(507, "There is not enough free space on this PC to convert this video.")
-        folder = ctx.runner.backup
         if folder is not None:
             try:
                 room = await asyncio.to_thread(folder.free_bytes)

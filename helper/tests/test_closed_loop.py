@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -615,7 +616,7 @@ def test_a_stop_between_sample_encodes_stops_the_job(rig, monkeypatch):
 
 def test_the_quick_test_time_adds_up_over_every_encoder_tried(rig, monkeypatch):
     clock = [1000.0]
-    monkeypatch.setattr(encode.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(encode, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     quick = Quick(rig, monkeypatch, edge=40)
     real_encode = quick._encode
 
@@ -706,11 +707,12 @@ def test_the_debug_preset_has_no_quick_test(rig, monkeypatch):
 
 
 class Clock:
-    """encode's monotonic clock, moved on only by what a test says took time."""
+    """encode's own clock (only encode's name for the time module is replaced), moved on only
+    by what a test says took time."""
 
     def __init__(self, monkeypatch):
         self.now = 1000.0
-        monkeypatch.setattr(encode.time, "monotonic", lambda: self.now)
+        monkeypatch.setattr(encode, "time", SimpleNamespace(monotonic=lambda: self.now))
 
     def taking(self, seconds, work):
         def run(*args, **kwargs):

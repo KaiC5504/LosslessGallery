@@ -298,9 +298,24 @@ class BackupFolder:
         self.helper_version = helper_version
         self._writers = 0
         self._writers_lock = threading.Lock()
+        # Per job id, the file its backup in progress has written its bytes to.
+        self._copies: dict[str, Path] = {}
 
     def free_bytes(self) -> int:
         return free_bytes(self.root)
+
+    def written(self, job_id: str) -> int:
+        """Bytes the backup of `job_id`, while it runs, has already put in the backup folder."""
+        with self._writers_lock:
+            path = self._copies.get(job_id)
+        try:
+            return path.stat().st_size if path else 0
+        except OSError:
+            return 0
+
+    def _track(self, job_id: str, path: Path) -> None:
+        with self._writers_lock:
+            self._copies[job_id] = path
 
     def store(
         self, source: Path, *, sha256: str, size: int, job_id: str, filename: str | None, ext: str,
@@ -330,6 +345,7 @@ class BackupFolder:
             finally:
                 with self._writers_lock:
                     self._writers -= 1
+                    self._copies.pop(job_id, None)
         except OSError as exc:
             log.warning("backing up job %s failed: %s", job_id, exc)
             raise BackupFailed(_reason(exc)) from exc
@@ -356,7 +372,9 @@ class BackupFolder:
                     if os.path.lexists(note_path):
                         continue
                     if copied is None:
-                        copied = _copy_checked(source, folder, sha256, size, should_stop)
+                        temp = _partial(folder)
+                        self._track(job_id, temp)
+                        copied = _copy_checked(source, temp, sha256, size, should_stop)
                     try:
                         _rename_no_replace(copied, video)
                     except FileExistsError:
@@ -364,6 +382,7 @@ class BackupFolder:
                             continue
                     else:
                         copied = None
+                        self._track(job_id, video)
                         _fsync_dir(folder)
                 note["backed_up_at"] = _now_stamp()
                 if not os.path.lexists(note_path):
@@ -405,11 +424,10 @@ def _compare(video: Path, sha256: str, size: int, should_stop) -> str:
         return _OTHER  # Held open by another program, say: not provably ours, so leave it be.
 
 
-def _copy_checked(source: Path, folder: Path, sha256: str, size: int, should_stop) -> Path:
-    """A flushed copy under a partial name whose bytes were read back and hash to `sha256`."""
-    if free_bytes(folder) < size:
+def _copy_checked(source: Path, temp: Path, sha256: str, size: int, should_stop) -> Path:
+    """A flushed copy at the partial name `temp` whose bytes were read back and hash to `sha256`."""
+    if free_bytes(temp.parent) < size:
         raise BackupFailed(FULL)
-    temp = _partial(folder)
     try:
         with open(source, "rb") as src, _create(temp) as out:
             while True:

@@ -749,6 +749,54 @@ async def test_a_stop_while_an_encode_waits_to_move_onto_the_cpu_leaks_no_slot(c
     assert (revived.get(second).state, revived.get(second).error_code) == ("failed", "restarted")
 
 
+async def test_a_younger_job_hands_its_slot_to_an_older_waiting_one_at_its_next_stage(client, auth, env):
+    gates = StageGates()
+    env.encoder.in_stage = gates
+    first, second = str(uuid.uuid4()), str(uuid.uuid4())
+    a, b = source_of(env, first), source_of(env, second)
+    env.encoder.scripts = {
+        a: [GPU_DECODED, "encoding", "scoring"],
+        b: [HANDED_TO_SVT, "encoding", "scoring", "encoding", "scoring"],
+    }
+    await submit_all(client, auth, 2, [first, second])
+    assert await asyncio.to_thread(gates.reached, a, "encoding")
+    assert await asyncio.to_thread(gates.reached, b, "encoding")
+    gates.let_go(a, "encoding")
+    await wait_until(lambda: waiting_for(env, first) == {"cpu"})
+
+    # b's scoring needs the CPU it already holds, but the older job has waited for it longer.
+    gates.let_go(b, "encoding")
+    assert await asyncio.to_thread(gates.reached, a, "scoring")
+    assert waiting_for(env, second) == {"cpu"}
+    gates.let_go(a, "scoring")
+    for stage, nth in (("scoring", 1), ("encoding", 2), ("scoring", 2)):
+        assert await asyncio.to_thread(gates.reached, b, stage, nth)
+        gates.let_go(b, stage, nth)
+    for job_id in (first, second):
+        assert (await wait_for_state(client, auth, job_id, "done", "failed"))["state"] == "done"
+    assert env.encoder.max_cpu_users == 1
+
+
+async def test_a_slot_that_comes_free_as_its_waiting_job_is_deleted_is_not_taken(client, auth, env, monkeypatch):
+    # Only a notification wakes the waiting job, so nothing but the freed slot can wake it.
+    monkeypatch.setattr(jobs, "SLOT_POLL_SECONDS", 30)
+    gates = StageGates()
+    env.encoder.report_stages = ["encoding", "scoring"]
+    env.encoder.in_stage = gates
+    first, second = await submit_all(client, auth, 2)
+    a, b = source_of(env, first), source_of(env, second)
+    assert await asyncio.to_thread(gates.reached, a, "encoding")
+    await wait_until(lambda: waiting_for(env, second) == {"gpu"})
+
+    env.store.discard(env.store.get(second))
+    gates.let_go(a, "encoding")
+    await wait_until(lambda: not env.runner.holds(second) and not (env.work / second).exists())
+    assert (b, "encoding") not in env.encoder.entered
+    assert await asyncio.to_thread(gates.reached, a, "scoring")
+    gates.let_go(a, "scoring")
+    await wait_for_state(client, auth, first, "done")
+
+
 async def test_progress_and_state_follow_the_encoder(client, auth, env):
     env.encoder.gate.clear()
     env.encoder.report_stages = ["encoding"]
@@ -1511,6 +1559,66 @@ async def test_creating_a_job_reserves_backup_room_for_every_job_not_yet_backed_
     await complete(bclient, bauth, first, payload)
     assert (await wait_for_state(bclient, bauth, first, "done", "failed"))["state"] == "done"
     assert (await create_job(bclient, bauth, 1, job_id))[1].status == 200
+
+
+async def test_once_backed_up_a_job_reserves_only_room_for_its_result_on_the_work_drive(
+    bclient, bauth, env, monkeypatch
+):
+    monkeypatch.setattr(jobs, "free_bytes", lambda path: jobs.SPACE_RESERVE + 300)
+    env.encoder.gate.clear()
+    payload = b"v" * 100
+    first, response = await create_job(bclient, bauth, len(payload))
+    assert response.status == 200
+    seen = [env.store.reserved()[0]]
+    assert (await put(bclient, bauth, first, payload, 0)).status == 200
+    seen.append(env.store.reserved()[0])
+    await complete(bclient, bauth, first, payload)
+    assert await asyncio.to_thread(env.encoder.started.wait, 5)
+    assert env.store.get(first).backup is not None and not (env.work / first / "source.mov").exists()
+    seen.append(env.store.reserved()[0])
+    assert seen == [200, 100, 100]
+
+    assert (await create_job(bclient, bauth, 100))[1].status == 200
+    env.encoder.gate.set()
+    await wait_for_state(bclient, bauth, first, "done")
+
+
+async def test_a_backup_in_progress_reserves_only_what_it_has_still_to_write(bclient, bauth, env, monkeypatch):
+    real = backup._create
+    writing, release = threading.Event(), threading.Event()
+
+    class Slow:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+        def write(self, block):
+            self.handle.write(block)
+            writing.set()
+            assert release.wait(5)
+
+        def flush(self):
+            self.handle.flush()
+
+        def fileno(self):
+            return self.handle.fileno()
+
+    monkeypatch.setattr(backup, "_create", lambda path: Slow(real(path)))
+    payload = b"p" * (backup.CHUNK + backup.CHUNK // 2)
+    job_id = await create_backed(bclient, bauth, payload)
+    assert env.store.reserved(env.runner.backup.written)[1] == len(payload)
+    await complete(bclient, bauth, job_id, payload)
+    assert await asyncio.to_thread(writing.wait, 5)
+
+    assert env.store.reserved(env.runner.backup.written)[1] == len(payload) - backup.CHUNK
+    release.set()
+    assert (await wait_for_state(bclient, bauth, job_id, "done", "failed"))["state"] == "done"
+    assert env.store.reserved(env.runner.backup.written)[1] == 0
 
 
 async def test_two_backups_never_run_at_once_and_go_in_submission_order(bclient, bauth, env, monkeypatch):
