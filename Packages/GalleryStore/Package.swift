@@ -9,7 +9,8 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../GalleryCore"),
-        .package(url: "https://github.com/groue/GRDB.swift", from: "7.0.0"),
+        // Exact because the app build resolves through Xcode, which ignores this package's Package.resolved.
+        .package(url: "https://github.com/groue/GRDB.swift", exact: "7.12.0"),
     ],
     targets: [
         .target(
