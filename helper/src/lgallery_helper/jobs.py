@@ -268,6 +268,14 @@ class JobStore:
         shutil.rmtree(job.dir, ignore_errors=True)
 
 
+def _encode_slots(encoder: str, gpu_decode: bool) -> frozenset[str]:
+    if encoder == SOFTWARE_ENCODER:
+        return frozenset({CPU_SLOT})
+    # A hardware encoder fed by a CPU decode (qsv, amf, nvenc after a failed GPU decode) decodes
+    # with as many threads as a scoring pass uses.
+    return frozenset({GPU_SLOT}) if gpu_decode else frozenset({GPU_SLOT, CPU_SLOT})
+
+
 class Cancelled(Exception):
     pass
 
@@ -284,15 +292,13 @@ class JobRunner:
 
     def __init__(
         self, store: JobStore, encode: Encode, encoder_name: str = "auto", full_speed: bool = False,
-        backup: BackupFolder | None = None, encoders: Callable[[], list[str]] | None = None,
+        backup: BackupFolder | None = None,
     ):
         self.store = store
         self.encode = encode
         self.encoder_name = encoder_name
         self.full_speed = full_speed
         self.backup = backup
-        # What "auto" will pick, best first; without it "auto" is taken to be a GPU encoder.
-        self.encoders = encoders
         self._queue: queue.Queue[Job | None] = queue.Queue()
         self._stopping = False
         self._lock = threading.Condition()
@@ -385,18 +391,6 @@ class JobRunner:
             if self._stopping:
                 return
 
-    def _encode_slots(self, job: Job) -> frozenset[str]:
-        encoder = SOFTWARE_ENCODER if job.preset == DEBUG_PRESET else self.encoder_name
-        if encoder == "auto":
-            found = self.encoders() if self.encoders else []
-            encoder = found[0] if found else "av1_nvenc"
-        if encoder == SOFTWARE_ENCODER:
-            return frozenset({CPU_SLOT})
-        if encoder == "av1_nvenc":
-            return frozenset({GPU_SLOT})
-        # qsv and amf decode on the CPU with as many threads as a scoring pass uses.
-        return frozenset({GPU_SLOT, CPU_SLOT})
-
     def _claim(
         self, job: Job, slots: frozenset[str], stop_if_asked: Callable[[], None], *,
         encoding: bool = False, backup: bool = False,
@@ -445,7 +439,13 @@ class JobRunner:
             if self._stopping or job.deleted:
                 raise Cancelled
 
-        encode_slots = self._encode_slots(job)
+        # Until the encoder says which one runs, the configured one is taken at its word.
+        named = SOFTWARE_ENCODER if job.preset == DEBUG_PRESET else self.encoder_name
+        encode_slots = _encode_slots(named, named in ("auto", "av1_nvenc"))
+
+        def on_encoder(encoder: str, gpu_decode: bool) -> None:
+            nonlocal encode_slots
+            encode_slots = _encode_slots(encoder, gpu_decode)
 
         def on_stage(stage: str) -> None:
             stop_if_asked()
@@ -478,7 +478,7 @@ class JobRunner:
             try:
                 report = self.encode(
                     source, job.result_path, job.preset, self.encoder_name, self.full_speed,
-                    on_progress, on_stage,
+                    on_progress, on_stage, on_encoder=on_encoder,
                 )
             finally:
                 self._release(job)

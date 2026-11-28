@@ -54,32 +54,44 @@ class FakeEncoder:
         self.entered: list[tuple[object, str]] = []
         self.max_in_stage = {"encoding": 0, "scoring": 0}
         self._in_stage = {"encoding": 0, "scoring": 0}
+        # Per source, in place of report_stages. An (encoder, gpu_decode) entry goes to on_encoder.
+        self.scripts: dict = {}
+        # Calls doing CPU-heavy work at once: scoring, or encoding on the CPU or with a CPU decode.
+        self.max_cpu_users = 0
+        self._cpu_users = 0
 
-    def __call__(self, src, dst, preset, encoder, full_speed, on_progress, on_stage):
+    def __call__(self, src, dst, preset, encoder, full_speed, on_progress, on_stage, on_encoder=None):
         with self._lock:
             self._active += 1
             self.max_active = max(self.max_active, self._active)
         self.calls.append((src.name, preset, encoder, full_speed))
         self.sources.append(src)
-        current = None
+        current, heavy, cpu_user = None, False, False
 
         def leave():
-            nonlocal current
+            nonlocal current, cpu_user
             with self._lock:
                 if current:
                     self._in_stage[current] -= 1
-                current = None
+                self._cpu_users -= cpu_user
+                current, cpu_user = None, False
 
         try:
             self.started.set()
-            for stage in self.report_stages:
+            for stage in self.scripts.get(src, self.report_stages):
+                if isinstance(stage, tuple):
+                    on_encoder(*stage)
+                    heavy = stage[0] == "libsvtav1" or not stage[1]
+                    continue
                 # The work of a stage is over once the next one is announced.
                 leave()
                 on_stage(stage)
                 with self._lock:
-                    current = stage
+                    current, cpu_user = stage, stage == "scoring" or heavy
                     self._in_stage[stage] += 1
                     self.max_in_stage[stage] = max(self.max_in_stage[stage], self._in_stage[stage])
+                    self._cpu_users += cpu_user
+                    self.max_cpu_users = max(self.max_cpu_users, self._cpu_users)
                     self.entered.append((src, stage))
                 if self.in_stage:
                     self.in_stage(src, stage)
@@ -115,18 +127,19 @@ class StageGates:
 
     def __call__(self, src, stage):
         with self._cond:
-            self._reached.add((src, stage))
+            key = (src, stage, 1 + sum(1 for s, g, _ in self._reached if (s, g) == (src, stage)))
+            self._reached.add(key)
             self._cond.notify_all()
-            assert self._cond.wait_for(lambda: (src, stage) in self._open, 10), f"{stage} of {src} never let go"
+            assert self._cond.wait_for(lambda: key in self._open, 10), f"{stage} of {src} never let go"
 
-    def let_go(self, src, stage):
+    def let_go(self, src, stage, nth=1):
         with self._cond:
-            self._open.add((src, stage))
+            self._open.add((src, stage, nth))
             self._cond.notify_all()
 
-    def reached(self, src, stage, timeout=5) -> bool:
+    def reached(self, src, stage, nth=1, timeout=5) -> bool:
         with self._cond:
-            return self._cond.wait_for(lambda: (src, stage) in self._reached, timeout)
+            return self._cond.wait_for(lambda: (src, stage, nth) in self._reached, timeout)
 
 
 @pytest.fixture
@@ -498,11 +511,11 @@ async def state_of(client, auth, job_id):
     return (await (await client.get(f"/v1/jobs/{job_id}", headers=auth)).json())["state"]
 
 
-async def submit_all(client, auth, count):
+async def submit_all(client, auth, count, job_ids=None):
     ids = []
     for index in range(count):
         payload = f"clip {index}".encode()
-        job_id = await upload_all(client, auth, payload)
+        job_id = await upload_all(client, auth, payload, job_ids[index] if job_ids else None)
         assert (await complete(client, auth, job_id, payload)).status == 200
         ids.append(job_id)
     return ids
@@ -670,6 +683,70 @@ async def test_a_cpu_encode_and_a_gpu_encode_run_side_by_side(debug_client, env)
     for job_id in ids:
         gates.let_go(source_of(env, job_id), "encoding")
         await wait_for_state(debug_client, auth, job_id, "done")
+
+
+GPU_DECODED = ("av1_nvenc", True)
+CPU_DECODED = ("av1_nvenc", False)
+HANDED_TO_SVT = ("libsvtav1", False)
+
+
+async def start_a_move_onto_the_cpu(client, auth, env, switch):
+    """The first job scores while the second's encode moves onto the CPU and so has to wait."""
+    gates = StageGates()
+    env.encoder.in_stage = gates
+    first, second = str(uuid.uuid4()), str(uuid.uuid4())
+    a, b = source_of(env, first), source_of(env, second)
+    env.encoder.scripts = {
+        a: [GPU_DECODED, "encoding", "scoring"],
+        b: [GPU_DECODED, "encoding", switch, "encoding", "scoring"],
+    }
+    await submit_all(client, auth, 2, [first, second])
+    assert await asyncio.to_thread(gates.reached, a, "encoding")
+    gates.let_go(a, "encoding")
+    assert await asyncio.to_thread(gates.reached, a, "scoring")
+    assert await asyncio.to_thread(gates.reached, b, "encoding")
+    gates.let_go(b, "encoding")
+    return gates, first, second
+
+
+@pytest.mark.parametrize(("switch", "wanted"), [(CPU_DECODED, {"gpu", "cpu"}), (HANDED_TO_SVT, {"cpu"})])
+async def test_an_encode_that_moves_onto_the_cpu_midway_never_runs_beside_a_scoring_pass(
+    client, auth, env, switch, wanted
+):
+    gates, first, second = await start_a_move_onto_the_cpu(client, auth, env, switch)
+    a, b = source_of(env, first), source_of(env, second)
+    await wait_until(lambda: waiting_for(env, second) == wanted)
+    assert await state_of(client, auth, second) == "queued"
+
+    gates.let_go(a, "scoring")
+    assert await asyncio.to_thread(gates.reached, b, "encoding", 2)
+    gates.let_go(b, "encoding", 2)
+    assert await asyncio.to_thread(gates.reached, b, "scoring")
+    gates.let_go(b, "scoring")
+    for job_id in (first, second):
+        assert (await wait_for_state(client, auth, job_id, "done", "failed"))["state"] == "done"
+    await wait_until(lambda: env.runner.busy is False)
+    assert env.encoder.max_cpu_users == 1
+    assert (env.runner._held, env.runner._waiting) == ({}, {})
+
+
+async def test_a_stop_while_an_encode_waits_to_move_onto_the_cpu_leaks_no_slot(client, auth, env):
+    gates, first, second = await start_a_move_onto_the_cpu(client, auth, env, CPU_DECODED)
+    await wait_until(lambda: waiting_for(env, second) == {"gpu", "cpu"})
+
+    stopping = asyncio.create_task(asyncio.to_thread(env.runner.stop))
+    await wait_until(lambda: not env.runner.holds(second))
+    with env.runner._lock:
+        assert second not in env.runner._held and second not in env.runner._waiting
+    gates.let_go(source_of(env, first), "scoring")
+    await stopping
+    assert not any(thread.is_alive() for thread in env.runner._threads)
+    assert (env.runner._held, env.runner._waiting) == ({}, {})
+
+    revived = jobs.JobStore(env.work)
+    revived.load()
+    assert revived.get(first).state == "done"
+    assert (revived.get(second).state, revived.get(second).error_code) == ("failed", "restarted")
 
 
 async def test_progress_and_state_follow_the_encoder(client, auth, env):

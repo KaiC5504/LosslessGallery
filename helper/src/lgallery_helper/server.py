@@ -338,8 +338,6 @@ def create_app(
     allow_debug_presets: bool = False,
 ) -> web.Application:
     app = web.Application(middlewares=[_errors, _local_peers_only, _require_token])
-    if runner.encoders is None:
-        runner.encoders = encoders
     app[CONTEXT] = Context(
         devices, codes, store, runner, helper_name, encoders, allow_debug_presets=allow_debug_presets
     )

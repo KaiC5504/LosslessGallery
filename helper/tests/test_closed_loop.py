@@ -703,3 +703,81 @@ def test_the_debug_preset_has_no_quick_test(rig, monkeypatch):
     quick = Quick(rig, monkeypatch, edge=40)
     debug(rig)
     assert quick.encoded == []
+
+
+class Clock:
+    """encode's monotonic clock, moved on only by what a test says took time."""
+
+    def __init__(self, monkeypatch):
+        self.now = 1000.0
+        monkeypatch.setattr(encode.time, "monotonic", lambda: self.now)
+
+    def taking(self, seconds, work):
+        def run(*args, **kwargs):
+            self.now += seconds
+            return work(*args, **kwargs)
+        return run
+
+
+def test_time_spent_waiting_in_the_stage_hook_is_not_counted_in_any_timing(rig, monkeypatch):
+    clock = Clock(monkeypatch)
+    quick = Quick(rig, monkeypatch, edge=40)
+    monkeypatch.setattr(encode, "_encode_samples", clock.taking(3.0, quick._encode))
+    monkeypatch.setattr(encode.vmaf, "score_samples", clock.taking(2.0, quick._score))
+    monkeypatch.setattr(encode, "_run_encode", clock.taking(5.0, rig._run_encode))
+    monkeypatch.setattr(encode.vmaf, "score", clock.taking(7.0, rig._score))
+    rig.scores = [short(), good()]
+
+    report = encode_to_target(rig.src, rig.dst, "balanced", on_stage=clock.taking(100.0, rig.stages.append))
+
+    assert rig.stages == ["encoding", "scoring"] * 3
+    assert report.probe_seconds == pytest.approx(5.0)
+    assert report.encode_seconds == [pytest.approx(5.0)] * 2
+    assert report.score_seconds == [pytest.approx(7.0)] * 2
+
+
+def recorder(events):
+    return {"on_stage": events.append, "on_encoder": lambda name, gpu: events.append((name, gpu))}
+
+
+def test_each_encode_is_told_its_encoder_and_whether_the_gpu_decodes(rig):
+    rig.usable = ["av1_nvenc", "libsvtav1"]
+    rig.scores = [short(), good()]
+    events = []
+    encode_to_target(rig.src, rig.dst, "balanced", **recorder(events))
+    assert events == [("av1_nvenc", True), "encoding", "scoring", ("av1_nvenc", True), "encoding", "scoring"]
+
+
+def test_a_failed_gpu_decode_announces_the_cpu_decode_before_it_runs_and_its_wait_is_not_timed(rig, monkeypatch):
+    clock = Clock(monkeypatch)
+    monkeypatch.setattr(encode, "_run_encode", clock.taking(5.0, rig._run_encode))
+    rig.usable = ["av1_nvenc"]
+    rig.fail_on_call = 1
+    rig.scores = [good()]
+    events = []
+    hooks = recorder(events)
+    hooks["on_stage"] = clock.taking(100.0, events.append)
+
+    report = encode_to_target(rig.src, rig.dst, "balanced", **hooks)
+
+    assert events == [("av1_nvenc", True), "encoding", ("av1_nvenc", False), "encoding", "scoring"]
+    assert [gpu_decoded(c) for c in rig.commands] == [True, False]
+    assert report.encode_seconds == [pytest.approx(10.0)]
+
+
+def test_auto_handing_over_to_libsvtav1_tells_the_caller_before_its_encode(rig):
+    rig.usable = ["av1_nvenc", "libsvtav1"]
+    rig.fail_encoders = {"av1_nvenc"}
+    rig.scores = [good()]
+    events = []
+    report = encode_to_target(rig.src, rig.dst, "balanced", **recorder(events))
+    assert report.encoder == "libsvtav1"
+    assert events == [
+        ("av1_nvenc", True), "encoding", ("av1_nvenc", False), "encoding", ("libsvtav1", False), "encoding", "scoring",
+    ]
+
+
+def test_the_debug_pass_is_announced_as_libsvtav1(rig):
+    events = []
+    encode_to_target(rig.src, rig.dst, "debug-bad", allow_debug_presets=True, encoder="av1_nvenc", **recorder(events))
+    assert events == [("libsvtav1", False), "encoding"]

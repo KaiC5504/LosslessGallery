@@ -241,8 +241,12 @@ class _Job:
     score_seconds: list[float] = field(default_factory=list)
     # The caller's on_stage may wait for a turn on the GPU or CPU; that wait is not work.
     stage_wait_seconds: float = 0.0
+    on_encoder: Callable[[str, bool], None] | None = None
+    encoder: str | None = None  # the one the next encode runs on
 
     def announce(self, stage: str) -> None:
+        if stage == "encoding" and self.on_encoder and self.encoder:
+            self.on_encoder(self.encoder, _gpu_decodes(self.encoder, self.gpu_decode))
         if self.on_stage:
             began = time.monotonic()
             try:
@@ -255,12 +259,12 @@ def _attempt_path(dst: Path, attempt: int) -> Path:
     return dst.with_name(f".{dst.stem}.attempt{attempt}{dst.suffix}")
 
 
-def _timed(into: list[float], work: Callable[[], object]):
-    began = time.monotonic()
+def _timed(job: _Job, into: list[float], work: Callable[[], object]):
+    began, waited = time.monotonic(), job.stage_wait_seconds
     try:
         return work()
     finally:
-        into.append(time.monotonic() - began)
+        into.append(time.monotonic() - began - (job.stage_wait_seconds - waited))
 
 
 def _count_frames(job: _Job, part: Path) -> int:
@@ -288,6 +292,8 @@ def _encode_attempt(job: _Job, encoder: str, quality: int, part: Path, popen_kwa
             log.warning("decoding on the GPU failed, so this job decodes on the CPU instead: %s", exc)
             job.gpu_decode = False
             part.unlink(missing_ok=True)
+            # Decoding on the CPU is CPU-heavy work: the caller gets to move it before it starts.
+            job.announce("encoding")
     return run(False)
 
 
@@ -389,6 +395,7 @@ def _quick_start(job: _Job, encoder: str, start: int) -> int | None:
 
 
 def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
+    job.encoder = encoder
     popen_kwargs = background_popen_kwargs(job.full_speed)
     quality = START_QUALITY[encoder][job.preset]
     picked = _quick_start(job, encoder, quality)
@@ -403,10 +410,10 @@ def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
             part = _attempt_path(dst, attempt)
             attempt_files.append(part)
             job.announce("encoding")
-            frames = _timed(job.encode_seconds, lambda: _encode_attempt(job, encoder, quality, part, popen_kwargs))
+            frames = _timed(job, job.encode_seconds, lambda: _encode_attempt(job, encoder, quality, part, popen_kwargs))
             job.announce("scoring")
             result = _timed(
-                job.score_seconds, lambda: vmaf.score(job.tools, part, job.src, job.threads, full_speed=job.full_speed)
+                job, job.score_seconds, lambda: vmaf.score(job.tools, part, job.src, job.threads, full_speed=job.full_speed)
             )
             met = result.mean >= job.target.vmaf_mean and result.p1 >= job.target.vmaf_p1
             if met or attempt == MAX_ATTEMPTS or quality <= QUALITY_FLOOR:
@@ -426,9 +433,10 @@ def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
 
 def _debug_pass(job: _Job) -> EncodeReport:
     part = _attempt_path(job.dst, 1)
+    job.encoder = SOFTWARE_ENCODER
     try:
         job.announce("encoding")
-        _timed(job.encode_seconds, lambda: _run_encode(
+        _timed(job, job.encode_seconds, lambda: _run_encode(
             build_command(
                 job.tools, job.info, job.src, part, SOFTWARE_ENCODER, DEBUG_QUALITY, job.threads,
                 svt_preset=DEBUG_SVT_PRESET,
@@ -462,6 +470,7 @@ def encode_to_target(
     on_progress: Callable[[float], None] | None = None,
     on_stage: Callable[[str], None] | None = None,
     allow_debug_presets: bool = False,
+    on_encoder: Callable[[str, bool], None] | None = None,
 ) -> EncodeReport:
     """Encode `src` to AV1 at `dst`, lowering the quality number until VMAF meets the preset.
 
@@ -470,7 +479,10 @@ def encode_to_target(
     the start one step either way; it reports "encoding" while it encodes them and "scoring"
     while it scores them. `on_progress` gets 0..1 for the encode of the attempt in progress;
     `on_stage` gets "encoding" as each attempt starts and "scoring" before each quality check.
-    An exception raised by either callback stops the work and propagates.
+    Just before each "encoding", `on_encoder` gets the encoder it runs on and whether the GPU
+    decodes; when a GPU decode fails partway, it is told so and "encoding" is announced again
+    before the attempt reruns with the CPU decoding. An exception raised by any callback stops
+    the work and propagates.
 
     The debug preset, accepted only with `allow_debug_presets`, ignores `encoder`: it is a single
     unscored libsvtav1 pass, so the report has no VMAF numbers and `on_stage` never gets "scoring".
@@ -491,7 +503,7 @@ def encode_to_target(
         return _Job(
             tools=tools, info=info, src=src, dst=dst, target=TARGETS.get(preset), preset=preset,
             threads=worker_threads(full_speed), full_speed=full_speed, on_progress=on_progress,
-            on_stage=on_stage, started=time.monotonic(),
+            on_stage=on_stage, started=time.monotonic(), on_encoder=on_encoder,
         )
 
     if debug:
