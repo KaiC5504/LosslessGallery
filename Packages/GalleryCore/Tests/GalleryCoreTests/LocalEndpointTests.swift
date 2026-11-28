@@ -30,9 +30,11 @@ final class LocalEndpointTests: XCTestCase {
         }
     }
 
-    func testRejectsNetworkAndBroadcastStyleAddresses() {
-        for host in ["192.168.1.0", "192.168.1.255", "10.255.255.255", "10.0.0.0"] {
-            XCTAssertNil(LocalEndpoint(host: host, port: 47815), host)
+    // The whole ranges, as the helper's is_private_address has them: on a /16 these are hosts.
+    func testAcceptsEveryAddressInTheRangesIncludingDotZeroAndDot255() {
+        for host in ["10.0.1.255", "10.0.1.0", "192.168.1.0", "192.168.1.255", "10.0.0.0", "10.255.255.255",
+                     "172.16.0.0", "172.31.255.255", "169.254.0.0", "169.254.255.255"] {
+            XCTAssertNotNil(LocalEndpoint(host: host, port: 47815), host)
         }
     }
 
