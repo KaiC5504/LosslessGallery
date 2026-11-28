@@ -56,6 +56,16 @@ final class DeletionEligibilityTests: XCTestCase {
         XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition()]), facts: facts()), .eligible)
     }
 
+    func testATrashedItemIsBlockedBeforeAnythingElse() {
+        var trashed = sidecar([rendition()])
+        trashed.trashedAt = Fixtures.captureDate
+        XCTAssertEqual(DeletionEligibility.evaluate(trashed, facts: facts()), .blocked("in Recently Deleted"))
+        XCTAssertEqual(DeletionEligibility.evaluate(trashed, facts: facts(assetExists: false)),
+                       .blocked("in Recently Deleted"))
+        trashed.renditions = []
+        XCTAssertEqual(DeletionEligibility.evaluate(trashed, facts: facts()), .blocked("in Recently Deleted"))
+    }
+
     func testMissingAssetIsBlocked() {
         XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition()]), facts: facts(assetExists: false)),
                        .blocked("original is no longer in Photos"))

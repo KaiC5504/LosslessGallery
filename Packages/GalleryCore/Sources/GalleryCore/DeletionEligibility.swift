@@ -33,6 +33,9 @@ public enum DeletionEligibility {
     /// `masterHashMatches` counts as missing or damaged, and an unknown modification date as
     /// changed. Deleting the asset also deletes its unedited original, so a copy of that must exist.
     public static func evaluate(_ s: Sidecar, facts: DeletionFacts) -> Eligibility {
+        if s.trashedAt != nil {
+            return .blocked("in Recently Deleted")
+        }
         if !facts.assetExists {
             return .blocked("original is no longer in Photos")
         }
