@@ -13,7 +13,8 @@ struct RecentlyDeletedView: View {
     init() {}
 
     var body: some View {
-        RecentlyDeletedScreen(environment: environment, photos: environment.photos)
+        RecentlyDeletedScreen(environment: environment, photos: environment.photos,
+                              thumbnails: environment.thumbnails)
             .navigationTitle("Recently Deleted")
     }
 }
@@ -21,6 +22,8 @@ struct RecentlyDeletedView: View {
 private struct RecentlyDeletedScreen: View {
     let environment: AppEnvironment
     @ObservedObject var photos: PhotoLibrary
+    /// Observed for `generation`, which a cache clear bumps so the rows load their frames again.
+    @ObservedObject var thumbnails: ThumbnailProvider
 
     @StateObject private var model = RecentlyDeletedModel()
     @State private var confirmation: TrashConfirmation?
@@ -97,8 +100,8 @@ private struct RecentlyDeletedScreen: View {
                 ForEach(model.items) { item in
                     TrashedItemRow(item: item, original: model.original(of: item),
                                    source: model.thumbnailSource(for: item),
-                                   thumbnails: environment.thumbnails,
-                                   generation: environment.thumbnails.generation,
+                                   thumbnails: thumbnails,
+                                   generation: thumbnails.generation,
                                    onRestore: { model.restore(item) },
                                    onDelete: { confirmation = model.confirmation(for: [item.id], emptying: false) })
                 }
@@ -144,9 +147,9 @@ private enum TrashThumbnailSource: Equatable {
 private struct TrashConfirmation: Identifiable {
     let id = UUID()
     let itemIDs: [UUID]
-    /// Compared again when the owner confirms: one more only copy than was shown means the
-    /// words no longer hold.
-    let onlyCopies: Int
+    /// Compared again when the owner confirms: an only copy the dialog did not count as one
+    /// means the words no longer hold.
+    let onlyCopyIDs: Set<UUID>
     let title: String
     let message: String
     let actionTitle: String
@@ -239,30 +242,35 @@ private final class RecentlyDeletedModel: ObservableObject {
         let wanted = Set(ids)
         let chosen = items.filter { wanted.contains($0.id) }
         let statuses = chosen.map { original(of: $0) }
-        let onlyCopies = statuses.filter(\.isOnlyCopy).count
+        let onlyCopyIDs = Set(zip(chosen, statuses).filter { $0.1.isOnlyCopy }.map { $0.0.id })
         if !emptying || chosen.count == 1, let item = chosen.first, let status = statuses.first {
-            return TrashConfirmation(itemIDs: [item.id], onlyCopies: onlyCopies,
+            return TrashConfirmation(itemIDs: [item.id], onlyCopyIDs: onlyCopyIDs,
                                      title: "Delete “\(item.name)” now?",
                                      message: Self.message(for: item, status: status),
                                      actionTitle: status.isOnlyCopy ? "Delete Only Copy" : "Delete Now")
         }
         let backedUp = zip(chosen, statuses).filter { $0.1.isOnlyCopy && $0.0.backupPC != nil }.count
-        let unknown = statuses.contains(.unknown)
-        return TrashConfirmation(itemIDs: chosen.map(\.id), onlyCopies: onlyCopies,
+        let gone = statuses.filter { $0 == .gone }.count
+        let unknown = statuses.filter { $0 == .unknown }.count
+        return TrashConfirmation(itemIDs: chosen.map(\.id), onlyCopyIDs: onlyCopyIDs,
                                  title: "Delete \(Self.videos(chosen.count)) now?",
-                                 message: Self.emptyMessage(count: chosen.count, onlyCopies: onlyCopies,
-                                                            backedUp: backedUp, unknown: unknown),
-                                 actionTitle: onlyCopies > 0 ? "Delete All, Including Only Copies" : "Delete All")
+                                 message: Self.emptyMessage(count: chosen.count, gone: gone, unknown: unknown,
+                                                            backedUp: backedUp),
+                                 actionTitle: onlyCopyIDs.isEmpty ? "Delete All" : "Delete All, Including Only Copies")
     }
 
     func purge(confirmed: TrashConfirmation) {
-        guard let vault, !busy else { return }
+        guard let vault else { return }
+        guard !busy else {
+            notice = "The last change was still being saved, so nothing was deleted. Try again in a moment."
+            return
+        }
         // What the owner agreed to must still be true: an original deleted in Photos while the
         // dialog was up would turn a removable file into the only copy.
         let current = confirmation(for: confirmed.itemIDs, emptying: confirmed.itemIDs.count > 1)
-        guard current.onlyCopies <= confirmed.onlyCopies else {
-            notice = "Something changed while you were deciding: more of these videos are now the only "
-                + "copy. Nothing was deleted; check the list and try again."
+        guard current.onlyCopyIDs.isSubset(of: confirmed.onlyCopyIDs) else {
+            notice = "The list changed while you were deciding: a video is now the only copy that was not "
+                + "counted as one. Nothing was deleted; check the list and try again."
             return
         }
         let ids = current.itemIDs
@@ -315,23 +323,34 @@ private final class RecentlyDeletedModel: ObservableObject {
         }
     }
 
-    private static func emptyMessage(count: Int, onlyCopies: Int, backedUp: Int, unknown: Bool) -> String {
+    /// `gone`: originals known to be gone. `unknown`: originals the app cannot look for. Both
+    /// count as only copies, but only the first is stated as fact.
+    private static func emptyMessage(count: Int, gone: Int, unknown: Int, backedUp: Int) -> String {
+        let onlyCopies = gone + unknown
         guard onlyCopies > 0 else {
             return "All \(count) still have their original in Photos, which stays there. Only their converted "
                 + "files are removed from the vault."
         }
-        var text: String
-        if onlyCopies == count {
-            text = "All \(count) are the only copy of their video: their originals are no longer in Photos."
-        } else if onlyCopies == 1 {
-            text = "1 of the \(count) is the only copy of its video: its original is no longer in Photos."
-        } else {
-            text = "\(onlyCopies) of the \(count) are the only copy of their video: their originals are no "
-                + "longer in Photos."
+        var sentences: [String] = []
+        if gone == count {
+            sentences.append("All \(count) are the only copy of their video: their originals are no longer in Photos.")
+        } else if gone == 1 {
+            sentences.append("1 of the \(count) is the only copy of its video: its original is no longer in Photos.")
+        } else if gone > 1 {
+            sentences.append("\(gone) of the \(count) are the only copy of their video: their originals are no "
+                             + "longer in Photos.")
         }
-        if unknown {
-            text += " Without access to Photos the app cannot tell, so it counts those as only copies."
+        if unknown == count {
+            sentences.append("The app cannot see your Photos library, so it cannot tell whether any of their "
+                             + "originals are still there. Treat all \(count) as the only copy of their video.")
+        } else if unknown == 1 {
+            sentences.append("The app cannot see your Photos library, so for 1 of the \(count) it cannot tell "
+                             + "whether the original is still there. Treat it as the only copy.")
+        } else if unknown > 1 {
+            sentences.append("The app cannot see your Photos library, so for \(unknown) of the \(count) it cannot "
+                             + "tell whether the originals are still there. Treat them as only copies.")
         }
+        var text = sentences.joined(separator: " ")
         text += onlyCopies == 1
             ? " That video cannot be recovered after this, and this cannot be undone."
             : " Those \(onlyCopies) videos cannot be recovered after this, and this cannot be undone."

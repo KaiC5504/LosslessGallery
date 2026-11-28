@@ -18,6 +18,8 @@ enum VaultWriterError: LocalizedError {
     case backupMismatch
     case unexpectedSidecar(String)
     case purgeIncomplete(removed: Int, failures: [String])
+    case notOwnFile(String)
+    case filesMissing
 
     var errorDescription: String? {
         switch self {
@@ -49,6 +51,12 @@ enum VaultWriterError: LocalizedError {
         case .purgeIncomplete(let removed, let failures):
             return "Removed \(removed) expired video\(removed == 1 ? "" : "s"); "
                 + "\(failures.count) could not be removed: \(failures.joined(separator: "; "))"
+        case .notOwnFile(let name):
+            return "The sidecar names \(name), which does not look like this video's own file, so nothing "
+                + "was deleted. Check the sidecar in Files."
+        case .filesMissing:
+            return "Part of this video has already been deleted for good, so it cannot be restored. "
+                + "Delete it now to finish removing it."
         }
     }
 
@@ -77,10 +85,11 @@ final class VaultWriter: Sendable {
     }
 
     /// Copies the original's exact bytes. An asset that is already in the vault is not copied
-    /// again; its sidecar is returned.
+    /// again; its sidecar is returned, out of Recently Deleted if it was there.
     func importUntouched(asset: PHAsset) async throws -> Sidecar {
-        if let existing = try database.item(photosLocalIdentifier: asset.localIdentifier) {
-            return existing.sidecar
+        if try database.item(photosLocalIdentifier: asset.localIdentifier) != nil,
+           let existing = try serialized({ try keepExisting(photosLocalIdentifier: asset.localIdentifier) }) {
+            return existing
         }
         guard let resource = OriginalReader.resource(for: asset, role: .original) else {
             throw OriginalReadError.noResource
@@ -125,9 +134,9 @@ final class VaultWriter: Sendable {
         do {
             // Asked again under the lock: a commit for the same asset may have landed meanwhile.
             return try serialized {
-                if let existing = try database.item(photosLocalIdentifier: asset.localIdentifier) {
+                if let existing = try keepExisting(photosLocalIdentifier: asset.localIdentifier) {
                     try? FileManager.default.removeItem(at: staged)
-                    return existing.sidecar
+                    return existing
                 }
                 return try install(staged: staged, sha256: written.sha256,
                                    fileExtension: fileExtension.isEmpty ? "mov" : fileExtension,
@@ -204,7 +213,8 @@ final class VaultWriter: Sendable {
     /// still in Photos: otherwise the vault holds the only copy. The original is not touched.
     func remove(itemID: UUID) throws {
         try serialized {
-            guard let record = try indexRecord(itemID: itemID) else { return }
+            let records = try database.items()
+            guard let record = records.first(where: { $0.sidecar.itemID == itemID }) else { return }
             // The owner can delete the original in Photos at any time, so `originalDeletedAt` alone
             // is not enough; Photos is asked as well. Without full access it reports nothing, which
             // also refuses.
@@ -214,18 +224,14 @@ final class VaultWriter: Sendable {
             else {
                 throw VaultWriterError.onlyCopy
             }
+            let masters = try ownMasters(named: Set(record.sidecar.renditions.map(\.masterFilename)),
+                                         of: record, onDisk: nil, others: records)
+            let sidecarURL = try ownSidecar(of: record)
             let fileManager = FileManager.default
-            let sidecarURL = layout.root.appendingPathComponent(record.sidecarRelativePath)
-            for rendition in record.sidecar.renditions {
-                guard let master = layout.masterURL(named: rendition.masterFilename,
-                                                    besideSidecarAt: record.sidecarRelativePath) else {
-                    throw VaultWriterError.outsideVault(rendition.masterFilename)
-                }
-                if fileManager.fileExists(atPath: master.path) {
-                    try fileManager.removeItem(at: master)
-                }
+            for master in masters {
+                try fileManager.removeItem(at: master)
             }
-            if fileManager.fileExists(atPath: sidecarURL.path) {
+            if let sidecarURL {
                 try fileManager.removeItem(at: sidecarURL)
             }
             try database.delete(itemID: itemID)
@@ -236,16 +242,37 @@ final class VaultWriter: Sendable {
     /// say so yet. The sidecar is written before the index, so if the index write fails the
     /// record of truth already has it and a rebuild brings the index level. Masters are never
     /// touched.
+    ///
+    /// This and the setters below wait for the writer's lock, which a commit holds while it
+    /// hashes a master that can be gigabytes long: do not call them on the main actor.
     func markOriginalDeleted(itemID: UUID, at date: Date) throws {
-        try update(itemID: itemID) { sidecar in
+        let mark: (inout Sidecar) -> Void = { sidecar in
             for index in sidecar.renditions.indices where sidecar.renditions[index].originalDeletedAt == nil {
                 sidecar.renditions[index].originalDeletedAt = date
             }
         }
+        try serialized {
+            let record = try requireIndexRecord(itemID: itemID)
+            let onDisk: Sidecar?
+            do {
+                onDisk = try sidecarOnDisk(of: record)
+            } catch {
+                // Photos has already deleted the original, so the fact is kept somewhere even when
+                // the file cannot be read; the file itself is left for the owner to look at, and a
+                // rebuild keeps rows whose sidecar is unreadable.
+                var indexed = record.sidecar
+                mark(&indexed)
+                if indexed != record.sidecar {
+                    try database.upsert(indexed, sidecarRelativePath: record.sidecarRelativePath)
+                }
+                return
+            }
+            _ = try apply(mark, to: record, onDisk: onDisk)
+        }
     }
 
     /// Photos drops a video from its albums once the original is deleted, so the titles are
-    /// kept here.
+    /// kept here. Waits behind a commit's hashing: not for the main actor.
     func setAlbums(itemID: UUID, _ albums: [String]) throws {
         try update(itemID: itemID) { sidecar in
             sidecar.albums = albums
@@ -253,7 +280,8 @@ final class VaultWriter: Sendable {
     }
 
     /// Only a backup of this rendition's own original is recorded: anything else would let the
-    /// Delete screen call an original backed up when it is not.
+    /// Delete screen call an original backed up when it is not. Waits behind a commit's hashing:
+    /// not for the main actor.
     func recordBackup(itemID: UUID, role: RenditionRole, _ backup: OriginalBackup) throws {
         try update(itemID: itemID) { sidecar in
             guard let index = sidecar.renditions.firstIndex(where: { $0.role == role }) else {
@@ -266,6 +294,7 @@ final class VaultWriter: Sendable {
         }
     }
 
+    /// Waits behind a commit's hashing: not for the main actor.
     func setFavorite(itemID: UUID, _ isFavorite: Bool) throws {
         try update(itemID: itemID) { sidecar in
             sidecar.isFavorite = isFavorite
@@ -273,7 +302,8 @@ final class VaultWriter: Sendable {
     }
 
     /// Only marks the item; every file stays where it is. Trashing it again keeps the first
-    /// date, so the 30 days are not extended.
+    /// date, so the 30 days are not extended. Waits behind a commit's hashing: not for the main
+    /// actor.
     func trash(itemID: UUID, at date: Date) throws {
         try update(itemID: itemID) { sidecar in
             if sidecar.trashedAt == nil {
@@ -282,9 +312,23 @@ final class VaultWriter: Sendable {
         }
     }
 
+    /// Refuses an item a purge has already started on: back in the grid it would have no file
+    /// to play. Waits behind a commit's hashing: not for the main actor.
     func restore(itemID: UUID) throws {
-        try update(itemID: itemID) { sidecar in
-            sidecar.trashedAt = nil
+        try serialized {
+            let record = try requireIndexRecord(itemID: itemID)
+            let onDisk = try sidecarOnDisk(of: record)
+            let current = onDisk ?? record.sidecar
+            guard current.trashedAt != nil || record.sidecar.trashedAt != nil else { return }
+            let fileManager = FileManager.default
+            for rendition in current.renditions {
+                guard let master = layout.masterURL(named: rendition.masterFilename,
+                                                    besideSidecarAt: record.sidecarRelativePath),
+                      fileManager.fileExists(atPath: master.path) else {
+                    throw VaultWriterError.filesMissing
+                }
+            }
+            _ = try apply({ $0.trashedAt = nil }, to: record, onDisk: onDisk)
         }
     }
 
@@ -296,23 +340,28 @@ final class VaultWriter: Sendable {
     /// in Recently Deleted, where purging again finishes the job. No order that removes a record
     /// first could promise that: it would leave a master nothing points at.
     func purge(itemID: UUID) throws {
-        _ = try serialized {
-            try purgeLocked(itemID: itemID, expiredAt: nil)
+        try serialized {
+            let records = try database.items()
+            guard let record = records.first(where: { $0.sidecar.itemID == itemID }) else { return }
+            _ = try purgeLocked(record, others: records, expiredAt: nil)
         }
     }
 
     /// Purges every trashed item whose 30 days are up. One that fails does not stop the rest; the
     /// failures are thrown together at the end.
     func purgeExpired(now: Date) throws -> Int {
-        let candidates = try database.items().filter { record in
+        // Read once: decoding the whole index per item would make this quadratic. Each item is
+        // still checked against its own sidecar file under the lock, and a master another item
+        // added since cannot carry this item's name.
+        let records = try database.items()
+        let candidates = records.filter { record in
             record.sidecar.trashedAt.map { TrashPolicy.isExpired(trashedAt: $0, now: now) } ?? false
         }
         var removed = 0
         var failures: [String] = []
         for candidate in candidates {
             do {
-                // The listing above is only a hint: the item may have been restored since.
-                if try serialized({ try purgeLocked(itemID: candidate.sidecar.itemID, expiredAt: now) }) {
+                if try serialized({ try purgeLocked(candidate, others: records, expiredAt: now) }) {
                     removed += 1
                 }
             } catch {
@@ -352,28 +401,47 @@ final class VaultWriter: Sendable {
     }
 
     /// Under the lock: reads the item as it is now, applies `change`, and writes the sidecar, then
-    /// the index. A sidecar that cannot be read is never overwritten. Nothing is written when the
-    /// file and the row already say what `change` produces.
+    /// the index. A sidecar that cannot be read is never overwritten.
     private func update(itemID: UUID, _ change: (inout Sidecar) throws -> Void) throws {
         try serialized {
-            guard let record = try indexRecord(itemID: itemID) else {
-                throw CocoaError(.fileNoSuchFile,
-                                 userInfo: [NSLocalizedDescriptionKey: "This item is no longer in the vault index."])
-            }
-            let onDisk = try sidecarOnDisk(of: record)
-            var sidecar = onDisk ?? record.sidecar
-            try change(&sidecar)
-            guard sidecar != onDisk || sidecar != record.sidecar else { return }
-            let sidecarURL = layout.root.appendingPathComponent(record.sidecarRelativePath)
-            try SidecarCodec.encode(sidecar).write(to: sidecarURL, options: .atomic)
-            try database.upsert(sidecar, sidecarRelativePath: record.sidecarRelativePath)
+            let record = try requireIndexRecord(itemID: itemID)
+            _ = try apply(change, to: record, onDisk: try sidecarOnDisk(of: record))
         }
     }
 
-    /// Returns false when there was nothing to purge: the item is gone, or, with `now`, it is not
-    /// trashed or not expired. Without `now` an untrashed item throws.
-    private func purgeLocked(itemID: UUID, expiredAt now: Date?) throws -> Bool {
-        guard let record = try indexRecord(itemID: itemID) else { return false }
+    private func requireIndexRecord(itemID: UUID) throws -> ItemRecord {
+        guard let record = try indexRecord(itemID: itemID) else {
+            throw CocoaError(.fileNoSuchFile,
+                             userInfo: [NSLocalizedDescriptionKey: "This item is no longer in the vault index."])
+        }
+        return record
+    }
+
+    /// Changes the file's version when there is one, the row's otherwise, and writes the sidecar
+    /// and then the index. Nothing is written when the file and the row already say what `change`
+    /// produces. Call with the lock held.
+    private func apply(_ change: (inout Sidecar) throws -> Void, to record: ItemRecord,
+                       onDisk: Sidecar?) throws -> Sidecar {
+        var sidecar = onDisk ?? record.sidecar
+        try change(&sidecar)
+        guard sidecar != onDisk || sidecar != record.sidecar else { return sidecar }
+        let sidecarURL = layout.root.appendingPathComponent(record.sidecarRelativePath)
+        try SidecarCodec.encode(sidecar).write(to: sidecarURL, options: .atomic)
+        try database.upsert(sidecar, sidecarRelativePath: record.sidecarRelativePath)
+        return sidecar
+    }
+
+    /// The existing item for the asset, taken out of Recently Deleted if it was there: importing
+    /// it again means keeping it. Nil when the asset is not in the vault. Call with the lock held.
+    private func keepExisting(photosLocalIdentifier: String) throws -> Sidecar? {
+        guard let existing = try database.item(photosLocalIdentifier: photosLocalIdentifier) else { return nil }
+        guard existing.sidecar.trashedAt != nil else { return existing.sidecar }
+        return try apply({ $0.trashedAt = nil }, to: existing, onDisk: try sidecarOnDisk(of: existing))
+    }
+
+    /// Returns false when there was nothing to purge: with `now`, the item is not trashed or not
+    /// expired. Without `now` an untrashed item throws. `others` is the index the record came from.
+    private func purgeLocked(_ record: ItemRecord, others: [ItemRecord], expiredAt now: Date?) throws -> Bool {
         let onDisk = try sidecarOnDisk(of: record)
         let current = onDisk ?? record.sidecar
         // Both must say trashed: a restore whose index write failed leaves the row trashed but
@@ -390,24 +458,87 @@ final class VaultWriter: Sendable {
         }
 
         // A master named only by the index's copy may still exist if the file was rewritten
-        // after the row, so both lists are removed. All names are checked before anything goes.
+        // after the row, so both lists are removed.
         let names = Set(current.renditions.map(\.masterFilename) + record.sidecar.renditions.map(\.masterFilename))
-        let masters = try names.sorted().map { name -> URL in
+        let masters = try ownMasters(named: names, of: record, onDisk: onDisk, others: others)
+        let sidecarURL = try ownSidecar(of: record)
+        let fileManager = FileManager.default
+        for master in masters {
+            try fileManager.removeItem(at: master)
+        }
+        if let sidecarURL {
+            try fileManager.removeItem(at: sidecarURL)
+        }
+        try database.delete(itemID: record.sidecar.itemID)
+        return true
+    }
+
+    /// The masters behind `names` that exist, checked as a whole before anything is deleted.
+    /// Sidecars can be edited in Files, so a name could point at another item's master, at a
+    /// sidecar, or at a folder, which `removeItem` would empty. A name passes only if it carries
+    /// this item's own base name, is not a sidecar, is a regular file (not a folder or a link),
+    /// and no other item in the index lists it.
+    private func ownMasters(named names: Set<String>, of record: ItemRecord, onDisk: Sidecar?,
+                            others: [ItemRecord]) throws -> [URL] {
+        let itemID = record.sidecar.itemID
+        // The owner may have renamed `originalFilename`; either version's base name still holds
+        // this item's ID.
+        let stems = Set([record.sidecar, onDisk].compactMap { $0 }.map {
+            layout.baseName(originalFilename: $0.originalFilename, itemID: itemID)
+        })
+        // Lowercased: a case-insensitive volume would treat two spellings as one file.
+        var claimed = Set<String>()
+        for other in others where other.sidecar.itemID != itemID {
+            for rendition in other.sidecar.renditions {
+                if let url = layout.masterURL(named: rendition.masterFilename,
+                                              besideSidecarAt: other.sidecarRelativePath) {
+                    claimed.insert(url.standardizedFileURL.path.lowercased())
+                }
+            }
+        }
+        var found: [URL] = []
+        for name in names.sorted() {
             guard let url = layout.masterURL(named: name, besideSidecarAt: record.sidecarRelativePath) else {
                 throw VaultWriterError.outsideVault(name)
             }
-            return url
+            guard !name.lowercased().hasSuffix(".json"),
+                  stems.contains(where: { name.contains($0) }),
+                  !claimed.contains(url.standardizedFileURL.path.lowercased())
+            else {
+                throw VaultWriterError.notOwnFile(name)
+            }
+            guard let type = try fileType(at: url) else { continue }
+            guard type == .typeRegular else { throw VaultWriterError.notOwnFile(name) }
+            found.append(url)
         }
+        return found
+    }
+
+    /// The item's sidecar file, or nil when it is already gone.
+    private func ownSidecar(of record: ItemRecord) throws -> URL? {
+        let url = layout.root.appendingPathComponent(record.sidecarRelativePath)
+        guard let type = try fileType(at: url) else { return nil }
+        guard type == .typeRegular, url.pathExtension.lowercased() == "json" else {
+            throw VaultWriterError.notOwnFile(record.sidecarRelativePath)
+        }
+        return url
+    }
+
+    /// Nil when nothing is there. attributesOfItem does not follow a link, so a link is seen as
+    /// a link. Something there whose type cannot be read throws: skipping it would leave a file
+    /// behind with its record gone.
+    private func fileType(at url: URL) throws -> FileAttributeType? {
         let fileManager = FileManager.default
-        for master in masters where fileManager.fileExists(atPath: master.path) {
-            try fileManager.removeItem(at: master)
+        guard let attributes = try? fileManager.attributesOfItem(atPath: url.path) else {
+            if fileManager.fileExists(atPath: url.path) {
+                throw VaultWriterError.notOwnFile(url.lastPathComponent)
+            }
+            return nil
         }
-        let sidecarURL = layout.root.appendingPathComponent(record.sidecarRelativePath)
-        if fileManager.fileExists(atPath: sidecarURL.path) {
-            try fileManager.removeItem(at: sidecarURL)
+        guard let type = attributes[.type] as? FileAttributeType else {
+            throw VaultWriterError.notOwnFile(url.lastPathComponent)
         }
-        try database.delete(itemID: itemID)
-        return true
+        return type
     }
 
     private func install(staged: URL, sha256: String, fileExtension: String, rendition: Rendition,
