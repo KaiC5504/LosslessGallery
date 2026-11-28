@@ -2,105 +2,75 @@ import Photos
 import SwiftUI
 import GalleryCore
 
-struct ItemDetailView: View {
+/// Everything known about the video: its file, its renditions and their verification, the
+/// albums it belongs to and whether the original is backed up on the PC.
+struct InfoPanel: View {
     let entry: LibraryEntry
-    let model: LibraryModel
+    let library: LibraryModel
+    let photos: PhotoLibrary
 
-    @State private var comparison: CompareTarget? = nil
-
-    init(entry: LibraryEntry, model: LibraryModel) {
-        self.entry = entry
-        self.model = model
-    }
+    @Environment(\.dismiss) private var dismiss
+    @State private var albums: [String] = []
 
     var body: some View {
-        VStack(spacing: 0) {
-            VideoPlayerView(source: playbackSource)
-                .aspectRatio(aspectRatio, contentMode: .fit)
-                .frame(maxWidth: .infinity, maxHeight: 440)
-                .background(Color.black)
+        NavigationStack {
             List {
                 switch entry {
                 case .inPhotos(let photo):
-                    PhotosItemDetails(asset: model.asset(localIdentifier: photo.localIdentifier))
+                    PhotosItemDetails(asset: library.asset(localIdentifier: photo.localIdentifier),
+                                      knownSize: library.byteSize(of: entry))
                 case .converted(let sidecar, let originalStillInPhotos):
-                    if let target = compareTarget {
-                        Section {
-                            Button {
-                                comparison = target
-                            } label: {
-                                Label("Compare with the original", systemImage: "rectangle.split.2x1")
-                            }
+                    VaultItemDetails(sidecar: sidecar, originalStillInPhotos: originalStillInPhotos)
+                }
+                if !albums.isEmpty {
+                    Section("Albums") {
+                        ForEach(albums, id: \.self) { title in
+                            Text(title)
                         }
                     }
-                    VaultItemDetails(sidecar: sidecar, originalStillInPhotos: originalStillInPhotos)
+                }
+            }
+            .navigationTitle(InfoFormat.date(entry.captureDate))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") {
+                        dismiss()
+                    }
                 }
             }
         }
-        .navigationTitle(DetailFormat.date(entry.captureDate))
-        .navigationBarTitleDisplayMode(.inline)
-        .fullScreenCover(item: $comparison) { target in
-            CompareView(asset: target.asset, rendition: target.rendition, master: target.master)
+        .task(id: entry.id) {
+            albums = albumTitles()
         }
     }
 
-    /// Only while the original is still in Photos, and not for a copy stored untouched: the same
-    /// bytes have nothing to compare.
-    private var compareTarget: CompareTarget? {
-        guard case .converted(let sidecar, true) = entry,
-              let identifier = sidecar.photosLocalIdentifier,
-              let asset = model.asset(localIdentifier: identifier),
-              let master = model.playableMaster(of: sidecar),
-              master.rendition.masterSHA256 != master.rendition.originalSHA256
-        else { return nil }
-        return CompareTarget(asset: asset, rendition: master.rendition, master: master.url)
-    }
-
-    private var playbackSource: PlaybackSource {
+    /// A converted video keeps the albums its original was in, even after the original is gone.
+    private func albumTitles() -> [String] {
+        var titles: [String] = []
+        var identifier: String?
         switch entry {
         case .inPhotos(let photo):
-            guard let asset = model.asset(localIdentifier: photo.localIdentifier) else {
-                return .unavailable("This video is no longer in Photos.")
-            }
-            return .photos(asset)
-        case .converted(let sidecar, _):
-            guard let master = model.playableMaster(of: sidecar) else {
-                return .unavailable("This item has no playable file in the vault.")
-            }
-            return .file(master.url)
-        }
-    }
-
-    private var aspectRatio: CGFloat {
-        var width = 0
-        var height = 0
-        switch entry {
-        case .inPhotos(let photo):
-            if let asset = model.asset(localIdentifier: photo.localIdentifier) {
-                width = asset.pixelWidth
-                height = asset.pixelHeight
-            }
-        case .converted(let sidecar, _):
-            if let rendition = sidecar.playableRendition {
-                width = rendition.pixelWidth
-                height = rendition.pixelHeight
+            identifier = photo.localIdentifier
+        case .converted(let sidecar, let originalStillInPhotos):
+            titles += sidecar.albums ?? []
+            if originalStillInPhotos {
+                identifier = sidecar.photosLocalIdentifier
             }
         }
-        guard width > 0, height > 0 else { return 16.0 / 9.0 }
-        return CGFloat(width) / CGFloat(height)
+        if let identifier, let asset = library.asset(localIdentifier: identifier) {
+            titles += photos.albumTitles(for: asset)
+        }
+        var seen = Set<String>()
+        return titles
+            .filter { seen.insert($0).inserted }
+            .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
     }
-}
-
-private struct CompareTarget: Identifiable {
-    let asset: PHAsset
-    let rendition: Rendition
-    let master: URL
-
-    var id: String { asset.localIdentifier }
 }
 
 private struct PhotosItemDetails: View {
     let asset: PHAsset?
+    let knownSize: Int64?
 
     @State private var filename = "…"
     @State private var size = "…"
@@ -110,7 +80,7 @@ private struct PhotosItemDetails: View {
         Section("In Photos") {
             if let asset {
                 LabeledContent("Filename", value: filename)
-                LabeledContent("Date", value: DetailFormat.date(asset.creationDate))
+                LabeledContent("Date", value: InfoFormat.date(asset.creationDate))
                 LabeledContent("Size", value: size)
                 LabeledContent("Codec", value: codec)
                 LabeledContent("Resolution", value: "\(asset.pixelWidth) × \(asset.pixelHeight)")
@@ -128,8 +98,8 @@ private struct PhotosItemDetails: View {
         guard let asset else { return }
         let resource = OriginalReader.resource(for: asset, role: .original)
         filename = resource?.originalFilename ?? "Unknown"
-        if let resource, let bytes = OriginalReader.fileSize(of: resource) {
-            size = DetailFormat.bytes(bytes)
+        if let bytes = knownSize ?? resource.flatMap(OriginalReader.fileSize(of:)) {
+            size = InfoFormat.bytes(bytes)
         } else {
             size = "Unknown"
         }
@@ -152,7 +122,7 @@ private struct VaultItemDetails: View {
     var body: some View {
         Section("In the vault") {
             LabeledContent("Filename", value: sidecar.originalFilename)
-            LabeledContent("Date", value: DetailFormat.date(sidecar.captureDate))
+            LabeledContent("Date", value: InfoFormat.date(sidecar.captureDate))
             LabeledContent("Original in Photos", value: originalStillInPhotos ? "Yes" : "No")
         }
         ForEach(renditions, id: \.role) { rendition in
@@ -173,13 +143,18 @@ private struct RenditionSection: View {
 
     var body: some View {
         Section(rendition.role == .edited ? "Edited" : "Original") {
-            LabeledContent("Size", value: DetailFormat.bytes(rendition.masterSize))
+            LabeledContent("Size", value: InfoFormat.bytes(rendition.masterSize))
             if rendition.originalSize != rendition.masterSize {
-                LabeledContent("Size in Photos", value: DetailFormat.bytes(rendition.originalSize))
+                LabeledContent("Size in Photos", value: InfoFormat.bytes(rendition.originalSize))
             }
             LabeledContent("Codec", value: rendition.codec)
             LabeledContent("Resolution", value: "\(rendition.pixelWidth) × \(rendition.pixelHeight)")
             LabeledContent("Duration", value: DurationText.format(rendition.durationSeconds))
+            if let backup = rendition.originalBackup {
+                LabeledContent("PC backup", value: "Original backed up on \(backup.pcName)")
+            } else {
+                LabeledContent("PC backup", value: "None")
+            }
             if let record = rendition.verification {
                 VerificationRows(record: record)
             } else if rendition.level == .untouched {
@@ -218,7 +193,7 @@ private struct VerificationRows: View {
     }
 }
 
-private enum DetailFormat {
+private enum InfoFormat {
     static func date(_ date: Date?) -> String {
         date?.formatted(date: .abbreviated, time: .shortened) ?? "Unknown date"
     }

@@ -45,20 +45,26 @@ struct VideoPlayerView: View {
         switch source {
         case .file(let url):
             if FileManager.default.fileExists(atPath: url.path) {
-                player = AVPlayer(url: url)
+                player = Self.localOnly(AVPlayer(url: url))
             } else {
                 failure = "The video file is missing from the vault."
             }
         case .photos(let asset):
             switch await PhotosPlayback.playerItem(for: asset) {
             case .success(let item):
-                player = AVPlayer(playerItem: item)
+                player = Self.localOnly(AVPlayer(playerItem: item))
             case .failure(let error):
                 failure = error.localizedDescription
             }
         case .unavailable(let reason):
             failure = reason
         }
+    }
+
+    /// AirPlay would send the video to a device that is not the paired PC.
+    private static func localOnly(_ player: AVPlayer) -> AVPlayer {
+        player.allowsExternalPlayback = false
+        return player
     }
 }
 
@@ -79,7 +85,7 @@ enum PhotosPlayback {
     static func playerItem(for asset: PHAsset) async -> Result<AVPlayerItem, PhotosPlaybackError> {
         let options = PHVideoRequestOptions()
         options.version = .current
-        options.deliveryMode = .automatic
+        options.deliveryMode = .highQualityFormat
         options.isNetworkAccessAllowed = false
         return await withCheckedContinuation { continuation in
             _ = PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { item, info in
