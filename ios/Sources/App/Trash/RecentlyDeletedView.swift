@@ -222,18 +222,38 @@ private final class RecentlyDeletedModel: ObservableObject {
     }
 
     func restore(_ item: TrashedItem) {
-        guard let vault, !busy else { return }
+        guard let vault, let layout, !busy else { return }
         let id = item.id
         let name = item.name
+        let record = item.record
         busy = true
         notice = nil
         Task {
-            let result = await Task.detached(priority: .userInitiated) {
-                Result { try vault.restore(itemID: id) }
+            let result = await Task.detached(priority: .userInitiated) { () -> Result<[RenditionRole], Error> in
+                Result {
+                    try vault.restore(itemID: id)
+                    // The writer restores an item that still has some of its files, so the owner
+                    // hears here which one is gone.
+                    return record.sidecar.renditions.filter { rendition in
+                        guard let master = layout.masterURL(named: rendition.masterFilename,
+                                                            besideSidecarAt: record.sidecarRelativePath)
+                        else { return true }
+                        return !FileManager.default.fileExists(atPath: master.path)
+                    }.map(\.role)
+                }
             }.value
             busy = false
-            if case .failure(let error) = result {
+            switch result {
+            case .failure(let error):
                 notice = "\(name) could not be restored: \(error.localizedDescription)"
+            case .success(let missing) where !missing.isEmpty:
+                let which = missing.contains(.edited) && missing.contains(.original)
+                    ? "some of its files are"
+                    : missing.contains(.edited) ? "its edited version is" : "its original version is"
+                notice = "\(name) is back in the library, but \(which) missing from the vault. "
+                    + "Vault health in Storage lists it."
+            case .success:
+                break
             }
         }
     }

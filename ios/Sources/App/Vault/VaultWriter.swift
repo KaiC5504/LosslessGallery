@@ -55,7 +55,7 @@ enum VaultWriterError: LocalizedError {
             return "The sidecar names \(name), which does not look like this video's own file, so nothing "
                 + "was deleted. Check the sidecar in Files."
         case .filesMissing:
-            return "Part of this video has already been deleted for good, so it cannot be restored. "
+            return "None of this video's files are left in the vault, so it cannot be restored. "
                 + "Delete it now to finish removing it."
         }
     }
@@ -224,8 +224,8 @@ final class VaultWriter: Sendable {
             else {
                 throw VaultWriterError.onlyCopy
             }
-            let masters = try ownMasters(named: Set(record.sidecar.renditions.map(\.masterFilename)),
-                                         of: record, onDisk: nil, others: records)
+            let masters = try ownMasters(of: record.sidecar.renditions, record: record, onDisk: nil,
+                                         others: records)
             let sidecarURL = try ownSidecar(of: record)
             let fileManager = FileManager.default
             for master in masters {
@@ -312,8 +312,10 @@ final class VaultWriter: Sendable {
         }
     }
 
-    /// Refuses an item a purge has already started on: back in the grid it would have no file
-    /// to play. Waits behind a commit's hashing: not for the main actor.
+    /// Refuses only an item none of whose masters is left: back in the grid it would have nothing
+    /// to play. With some left it is restored, so that `purgeExpired` cannot later remove a
+    /// surviving master that may be the only copy; the vault scan reports the missing file.
+    /// Waits behind a commit's hashing: not for the main actor.
     func restore(itemID: UUID) throws {
         try serialized {
             let record = try requireIndexRecord(itemID: itemID)
@@ -321,13 +323,12 @@ final class VaultWriter: Sendable {
             let current = onDisk ?? record.sidecar
             guard current.trashedAt != nil || record.sidecar.trashedAt != nil else { return }
             let fileManager = FileManager.default
-            for rendition in current.renditions {
+            let anyLeft = current.renditions.contains { rendition in
                 guard let master = layout.masterURL(named: rendition.masterFilename,
-                                                    besideSidecarAt: record.sidecarRelativePath),
-                      fileManager.fileExists(atPath: master.path) else {
-                    throw VaultWriterError.filesMissing
-                }
+                                                    besideSidecarAt: record.sidecarRelativePath) else { return false }
+                return fileManager.fileExists(atPath: master.path)
             }
+            guard anyLeft else { throw VaultWriterError.filesMissing }
             _ = try apply({ $0.trashedAt = nil }, to: record, onDisk: onDisk)
         }
     }
@@ -459,8 +460,8 @@ final class VaultWriter: Sendable {
 
         // A master named only by the index's copy may still exist if the file was rewritten
         // after the row, so both lists are removed.
-        let names = Set(current.renditions.map(\.masterFilename) + record.sidecar.renditions.map(\.masterFilename))
-        let masters = try ownMasters(named: names, of: record, onDisk: onDisk, others: others)
+        let masters = try ownMasters(of: current.renditions + record.sidecar.renditions, record: record,
+                                     onDisk: onDisk, others: others)
         let sidecarURL = try ownSidecar(of: record)
         let fileManager = FileManager.default
         for master in masters {
@@ -473,13 +474,17 @@ final class VaultWriter: Sendable {
         return true
     }
 
-    /// The masters behind `names` that exist, checked as a whole before anything is deleted.
+    /// The masters of `renditions` that exist, checked as a whole before anything is deleted.
     /// Sidecars can be edited in Files, so a name could point at another item's master, at a
-    /// sidecar, or at a folder, which `removeItem` would empty. A name passes only if it carries
-    /// this item's own base name, is not a sidecar, is a regular file (not a folder or a link),
-    /// and no other item in the index lists it.
-    private func ownMasters(named names: Set<String>, of record: ItemRecord, onDisk: Sidecar?,
+    /// sidecar, or at a folder, which `removeItem` would empty. A name passes only if it has the
+    /// exact shape the layout gives this item's master for that role, is not a sidecar, is a
+    /// regular file (not a folder or a link), and no other item in the index lists it.
+    private func ownMasters(of renditions: [Rendition], record: ItemRecord, onDisk: Sidecar?,
                             others: [ItemRecord]) throws -> [URL] {
+        var roles: [String: Set<RenditionRole>] = [:]
+        for rendition in renditions {
+            roles[rendition.masterFilename, default: []].insert(rendition.role)
+        }
         let itemID = record.sidecar.itemID
         // The owner may have renamed `originalFilename`; either version's base name still holds
         // this item's ID.
@@ -497,12 +502,16 @@ final class VaultWriter: Sendable {
             }
         }
         var found: [URL] = []
-        for name in names.sorted() {
+        for (name, nameRoles) in roles.sorted(by: { $0.key < $1.key }) {
             guard let url = layout.masterURL(named: name, besideSidecarAt: record.sidecarRelativePath) else {
                 throw VaultWriterError.outsideVault(name)
             }
-            guard !name.lowercased().hasSuffix(".json"),
-                  stems.contains(where: { name.contains($0) }),
+            // "Contains the stem" would also pass another item whose name embeds this one's, such
+            // as a vault master exported and imported back into Photos.
+            let shaped = stems.contains { stem in
+                nameRoles.contains { Self.isMasterName(name, stem: stem, role: $0) }
+            }
+            guard !name.lowercased().hasSuffix(".json"), shaped,
                   !claimed.contains(url.standardizedFileURL.path.lowercased())
             else {
                 throw VaultWriterError.notOwnFile(name)
@@ -512,6 +521,17 @@ final class VaultWriter: Sendable {
             found.append(url)
         }
         return found
+    }
+
+    /// The shapes `VaultLayout.masterURL(for:role:fileExtension:)` produces: `<stem>.<ext>` for
+    /// the original and `<stem>.edited.<ext>` for the edit, the extension ASCII letters and digits.
+    private static func isMasterName(_ name: String, stem: String, role: RenditionRole) -> Bool {
+        let prefix = role == .edited ? "\(stem).edited." : "\(stem)."
+        guard name.hasPrefix(prefix) else { return false }
+        let fileExtension = name.dropFirst(prefix.count)
+        return !fileExtension.isEmpty && fileExtension.unicodeScalars.allSatisfy {
+            $0.isASCII && CharacterSet.alphanumerics.contains($0)
+        }
     }
 
     /// The item's sidecar file, or nil when it is already gone.
