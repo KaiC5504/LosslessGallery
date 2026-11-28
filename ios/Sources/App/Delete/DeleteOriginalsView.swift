@@ -28,7 +28,7 @@ private struct DeleteOriginalsScreen: View {
     @StateObject private var model = DeleteOriginalsModel()
     @State private var showBlocked = false
     @State private var compareTarget: DeletionCompareTarget?
-    @State private var withoutBackup: Int?
+    @State private var backupWarning: BackupWarning?
 
     var body: some View {
         Group {
@@ -67,14 +67,17 @@ private struct DeleteOriginalsScreen: View {
         .safeAreaInset(edge: .bottom) {
             deleteBar
         }
-        .alert(backupWarningTitle, isPresented: showsBackupWarning) {
+        .alert(backupWarningTitle, isPresented: showsBackupWarning, presenting: backupWarning) { warning in
             Button("Delete Anyway", role: .destructive) {
-                model.deleteSelected()
+                model.deleteSelected(warning.ids)
             }
             Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Once Recently Deleted in Photos is emptied, the vault holds the only copy of "
-                 + (withoutBackup == 1 ? "its original." : "their originals."))
+        } message: { warning in
+            Text(warning.withoutBackup == 1
+                 ? "Once Recently Deleted in Photos is emptied, its original is gone and only the converted "
+                    + "copy in Lossless Gallery remains."
+                 : "Once Recently Deleted in Photos is emptied, their originals are gone and only the converted "
+                    + "copies in Lossless Gallery remain.")
         }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
@@ -188,11 +191,13 @@ private struct DeleteOriginalsScreen: View {
     private var deleteBar: some View {
         if !model.eligible.isEmpty {
             Button(role: .destructive) {
-                let count = model.selectedWithoutBackup
+                // The ids counted here are the ones deleted, whatever the selection does meanwhile.
+                let ids = model.selectedIDs
+                let count = model.countWithoutBackup(ids)
                 if count > 0 {
-                    withoutBackup = count
+                    backupWarning = BackupWarning(ids: ids, withoutBackup: count)
                 } else {
-                    model.deleteSelected()
+                    model.deleteSelected(ids)
                 }
             } label: {
                 Text(deleteTitle)
@@ -217,12 +222,12 @@ private struct DeleteOriginalsScreen: View {
     }
 
     private var showsBackupWarning: Binding<Bool> {
-        Binding(get: { withoutBackup != nil }, set: { if !$0 { withoutBackup = nil } })
+        Binding(get: { backupWarning != nil }, set: { if !$0 { backupWarning = nil } })
     }
 
     private var backupWarningTitle: String {
-        let count = withoutBackup ?? 0
-        let selected = model.selectedIDs.count
+        let count = backupWarning?.withoutBackup ?? 0
+        let selected = backupWarning?.ids.count ?? 0
         if count == selected {
             return count == 1 ? "This video has no backup on a PC" : "None of these \(count) videos has a backup on a PC"
         }
@@ -273,9 +278,8 @@ private final class DeleteOriginalsModel: ObservableObject {
     var isRunning: Bool { phase != .idle }
     var selectedIDs: Set<UUID> { selection.intersection(eligible.map(\.id)) }
     var allSelected: Bool { !eligible.isEmpty && selectedIDs.count == eligible.count }
-    var selectedWithoutBackup: Int {
-        let ids = selectedIDs
-        return eligible.filter { ids.contains($0.id) && DeletionChecks.backup(of: $0.sidecar) == nil }.count
+    func countWithoutBackup(_ ids: Set<UUID>) -> Int {
+        eligible.filter { ids.contains($0.id) && DeletionChecks.backupPCName(of: $0.sidecar) == nil }.count
     }
 
     func start(environment: AppEnvironment) {
@@ -336,8 +340,8 @@ private final class DeleteOriginalsModel: ObservableObject {
         selection = []
     }
 
-    func deleteSelected() {
-        let ids = selectedIDs
+    /// `ids` are the items the owner confirmed; each is checked in full whatever the list shows now.
+    func deleteSelected(_ ids: Set<UUID>) {
         guard let dependencies, !isRunning, !ids.isEmpty else { return }
         let database = dependencies.database
         let layout = dependencies.layout
@@ -355,7 +359,7 @@ private final class DeleteOriginalsModel: ObservableObject {
                 self?.report(done: done, total: total, run: run)
             }
         }
-        let names = Dictionary(eligible.map { ($0.id, $0.sidecar.originalFilename) },
+        let names = Dictionary((eligible + blocked).map { ($0.id, $0.sidecar.originalFilename) },
                                uniquingKeysWith: { first, _ in first })
         let check = Task.detached(priority: .userInitiated) { () throws -> DeletionEvaluation in
             let checked = try DeletionChecks.checkMasters(of: ids, database: database, layout: layout,
@@ -371,8 +375,8 @@ private final class DeleteOriginalsModel: ObservableObject {
         }
     }
 
-    /// Only while files are being hashed: once Photos has been asked, its own dialog is the
-    /// owner's way out.
+    /// Only while files are being hashed and albums noted: once Photos has been asked, its own
+    /// dialog is the owner's way out.
     func cancelCheck() {
         guard case .checking = phase else { return }
         cancelRequested = true
@@ -408,11 +412,9 @@ private final class DeleteOriginalsModel: ObservableObject {
 
         // Photos forgets which albums an original was in once it is deleted, so they are copied
         // into the vault first. An item whose albums could not be noted stays in Photos.
-        let albums = Dictionary(evaluation.survivors.map {
-            ($0.record.sidecar.itemID, photos.albumTitles(for: $0.asset))
-        }, uniquingKeysWith: { first, _ in first })
+        let checked = evaluation.survivors
         let albumFailures = await Task.detached(priority: .userInitiated) {
-            DeletionChecks.recordAlbums(albums, vault: vault)
+            DeletionChecks.refreshAlbums(of: checked, photos: photos, vault: vault)
         }.value
         if cancelRequested {
             end(DeletionOutcome(notice: Self.cancelledNotice))
@@ -426,7 +428,8 @@ private final class DeleteOriginalsModel: ObservableObject {
                                         + DeleteFormat.sentence(message))
         }
         guard !survivors.isEmpty else {
-            end(DeletionOutcome(notice: "Nothing passed the check, so nothing was deleted.", kept: kept))
+            end(DeletionOutcome(notice: "Albums could not be noted in the vault for what passed the check, so nothing was deleted.",
+                                kept: kept))
             return
         }
 
@@ -529,6 +532,11 @@ private struct DeletionOutcome {
     var recordFailures: [DeletionRecordFailure] = []
 }
 
+private struct BackupWarning {
+    let ids: Set<UUID>
+    let withoutBackup: Int
+}
+
 private struct DeletionCompareTarget: Identifiable {
     let itemID: UUID
     let asset: PHAsset
@@ -568,18 +576,29 @@ private enum DeletionChecks {
         sidecar.renditions.reduce(0) { $0 + $1.masterSize }
     }
 
-    /// The PC's backup of the item's original, counted only while its hash is the original's.
-    static func backup(of sidecar: Sidecar) -> OriginalBackup? {
-        guard let original = sidecar.renditions.first(where: { $0.role == .original }),
-              let backup = original.originalBackup,
-              backup.sha256.lowercased() == original.originalSHA256.lowercased() else { return nil }
-        return backup
+    /// The PC holding the item's backup, or nil unless every rendition has one of its own original:
+    /// deleting the asset removes the edit along with the original.
+    static func backupPCName(of sidecar: Sidecar) -> String? {
+        guard !sidecar.renditions.isEmpty else { return nil }
+        var names: Set<String> = []
+        for rendition in sidecar.renditions {
+            guard let backup = rendition.originalBackup,
+                  backup.sha256.lowercased() == rendition.originalSHA256.lowercased() else { return nil }
+            names.insert(backup.pcName)
+        }
+        return names.sorted().joined(separator: " and ")
     }
 
-    /// Returns the error message for each item whose albums could not be written.
-    static func recordAlbums(_ albums: [UUID: [String]], vault: VaultWriter) -> [UUID: String] {
+    /// Returns the error message for each item whose albums could not be written. An empty answer
+    /// looks the same as a failed fetch and the titles cannot be read once the original is gone,
+    /// so it leaves the stored titles alone.
+    static func refreshAlbums(of survivors: [DeletionSurvivor], photos: PhotoLibrary,
+                              vault: VaultWriter) -> [UUID: String] {
         var failures: [UUID: String] = [:]
-        for (itemID, titles) in albums {
+        for survivor in survivors {
+            let titles = photos.albumTitles(for: survivor.asset)
+            guard !titles.isEmpty else { continue }
+            let itemID = survivor.record.sidecar.itemID
             do {
                 try vault.setAlbums(itemID: itemID, titles)
             } catch {
@@ -873,8 +892,8 @@ private struct DeletionCandidateRow: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
-                if let backup = DeletionChecks.backup(of: candidate.sidecar) {
-                    Text("Original backed up on \(backup.pcName)")
+                if let pcName = DeletionChecks.backupPCName(of: candidate.sidecar) {
+                    Text("Original backed up on \(pcName)")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

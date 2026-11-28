@@ -90,6 +90,12 @@ actor JobRunner {
         var size: Int64
     }
 
+    /// A job status with the name of the PC that sent it, which a pairing made since may not share.
+    private struct Report: Sendable {
+        var status: RemoteJobStatus
+        var pcName: String
+    }
+
     private struct Batch {
         let identifier: String
         let submittedAt: Date
@@ -128,7 +134,7 @@ actor JobRunner {
 
     /// Read in this run of the app; a stored hash from an earlier run is never passed on.
     private var originals: [UUID: Original] = [:]
-    private var reports: [UUID: RemoteJobStatus] = [:]
+    private var reports: [UUID: Report] = [:]
     private var phoneEncoders: [UUID: String] = [:]
     private var converting: Set<UUID> = []
 
@@ -501,11 +507,11 @@ actor JobRunner {
         if job.state == .verifying {
             // Only the advisory VMAF numbers come from the PC here; the check runs without them.
             var report = reports[id]
-            if report == nil, let paired {
-                report = try? await paired.jobStatus(id)
+            if report == nil, let paired, let status = try? await paired.jobStatus(id) {
+                report = Report(status: status, pcName: paired.pairing.name)
             }
             try await verify(job, asset: asset, staged: stagedResult(id, fileExtension: "mp4"), codec: "av1",
-                             encoder: Self.encoderName(report), helper: report)
+                             encoder: Self.encoderName(report?.status), helper: report)
             return
         }
         guard let client = paired else {
@@ -522,7 +528,7 @@ actor JobRunner {
         }
         if job.state == .uploading {
             setStep(id, "Sending to \(pcName)")
-            let albums = await albumTitles(of: asset)
+            let albums = albumTitles(of: asset)
             let sent = try await PCTransfer.upload(asset: asset, role: job.role, job: job, client: client,
                                                    progress: Self.bytesReporter(self, id), albums: albums)
             originals[id] = Original(sha256: sent.sha256, size: sent.size)
@@ -533,19 +539,20 @@ actor JobRunner {
         }
         if job.state == .encodingOnPC {
             setStep(id, "Converting on \(pcName)")
-            reports[id] = try await waitForResult(id, client: client)
+            let status = try await waitForResult(id, client: client)
+            reports[id] = Report(status: status, pcName: client.pairing.name)
             job = try transition(.encodeFinished, id)
         }
         if job.state == .downloading {
             let status = try await waitForResult(id, client: client)
-            reports[id] = status
+            reports[id] = Report(status: status, pcName: client.pairing.name)
             try await download(id, status: status, client: client)
             job = try transition(.downloadFinished, id)
         }
         if job.state == .verifying {
             let report = reports[id]
             try await verify(job, asset: asset, staged: stagedResult(id, fileExtension: "mp4"), codec: "av1",
-                             encoder: Self.encoderName(report), helper: report)
+                             encoder: Self.encoderName(report?.status), helper: report)
         }
     }
 
@@ -590,7 +597,7 @@ actor JobRunner {
                 return
             } catch HelperError.notReady {
                 current = try await waitForResult(id, client: client)
-                reports[id] = current
+                reports[id] = Report(status: current, pcName: client.pairing.name)
             } catch let error as HelperError where (error == .badRange || error == .resultMismatch) && !restarted {
                 // The client has deleted what it had; one fresh start is worth a try.
                 restarted = true
@@ -655,7 +662,7 @@ actor JobRunner {
     }
 
     private func verify(_ job: Job, asset: PHAsset, staged: URL, codec: String, encoder: String,
-                        helper: RemoteJobStatus?) async throws {
+                        helper: Report?) async throws {
         let original = try await originalOfThisRun(job, asset: asset)
         let fileManager = FileManager.default
         guard fileManager.fileExists(atPath: staged.path) else {
@@ -664,8 +671,8 @@ actor JobRunner {
             try transition(.verificationPassed, job.id)
             wrapUp(job)
             if let itemID = try? database.item(photosLocalIdentifier: job.photosLocalIdentifier)?.sidecar.itemID {
-                await recordDetails(of: job, itemID: itemID, asset: asset, helper: helper,
-                                    originalSHA256: original.sha256)
+                recordDetails(of: job, itemID: itemID, asset: asset, helper: helper,
+                              originalSHA256: original.sha256)
             }
             return
         }
@@ -688,7 +695,7 @@ actor JobRunner {
         do {
             outcome = try await finisher.finish(stagedFile: handed, asset: asset, role: job.role, codec: codec,
                                                 encoder: encoder, originalSHA256: original.sha256,
-                                                originalSize: original.size, helper: helper,
+                                                originalSize: original.size, helper: helper?.status,
                                                 policy: AppSettings.verificationPolicy)
         } catch {
             if Task.isCancelled || error is CancellationError { throw CancellationError() }
@@ -705,12 +712,10 @@ actor JobRunner {
         }
         switch outcome {
         case .committed(let sidecar):
-            // Recorded only once the job is committed: an await before that would let a cancel
-            // mark a video that is in the vault as untouched.
             try transition(.verificationPassed, job.id)
             wrapUp(job)
-            await recordDetails(of: job, itemID: sidecar.itemID, asset: asset, helper: helper,
-                                originalSHA256: original.sha256)
+            recordDetails(of: job, itemID: sidecar.itemID, asset: asset, helper: helper,
+                          originalSHA256: original.sha256)
         case .rejected(let record):
             // A check cut short by a cancel or by the lock screen says nothing about the result.
             if Task.isCancelled { throw CancellationError() }
@@ -755,12 +760,13 @@ actor JobRunner {
     /// Notes the item's albums, and on the PC route its backup when the PC reports one of the
     /// bytes hashed in this run. The video is in the vault whatever happens here, so a failure
     /// leaves a note on the job and nothing else.
-    private func recordDetails(of job: Job, itemID: UUID, asset: PHAsset, helper: RemoteJobStatus?,
-                               originalSHA256: String) async {
+    private func recordDetails(of job: Job, itemID: UUID, asset: PHAsset, helper: Report?,
+                               originalSHA256: String) {
         guard let vault else { return }
         var missed: [String] = []
-        if job.route == .pcAV1, let helper,
-           let backup = BackupCheck.record(for: helper, originalSHA256: originalSHA256, pcName: pcName, now: Date()) {
+        if job.route == .pcAV1, let helper, !helper.pcName.trimmingCharacters(in: .whitespaces).isEmpty,
+           let backup = BackupCheck.record(for: helper.status, originalSHA256: originalSHA256,
+                                           pcName: helper.pcName, now: Date()) {
             do {
                 try vault.recordBackup(itemID: itemID, role: job.role, backup)
             } catch {
@@ -768,7 +774,8 @@ actor JobRunner {
                 missed.append("its backup on \(backup.pcName)")
             }
         }
-        if let albums = await albumTitles(of: asset) {
+        // An empty answer looks the same as a failed fetch, so it never replaces stored titles.
+        if let albums = albumTitles(of: asset), !albums.isEmpty {
             do {
                 try vault.setAlbums(itemID: itemID, albums)
             } catch {
@@ -781,9 +788,8 @@ actor JobRunner {
         publish()
     }
 
-    private func albumTitles(of asset: PHAsset) async -> [String]? {
-        guard let photos else { return nil }
-        return await photos.albumTitles(for: asset)
+    private func albumTitles(of asset: PHAsset) -> [String]? {
+        photos?.albumTitles(for: asset)
     }
 
     private func handle(_ error: Error, jobID id: UUID) async {
@@ -1273,7 +1279,9 @@ actor JobRunner {
             }
         }
         if status.isUnsupported {
-            let detail = (status.error ?? "").dropFirst("unsupported:".count)
+            // With the error code the message may not carry the old "unsupported:" prefix.
+            let prefix = "unsupported:"
+            let detail = (reason.hasPrefix(prefix) ? String(reason.dropFirst(prefix.count)) : reason)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return JobRunnerError.leftUntouched(detail.isEmpty ? "the PC cannot convert this video" : detail)
         }
