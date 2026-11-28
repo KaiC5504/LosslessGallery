@@ -1,0 +1,198 @@
+# Ad hoc signed IPA for the owner's iPhone, built on GitHub Actions: free and queue-free on
+# a public repo. This is the only workflow and it runs only when dispatched.
+#
+# Start it with `python scripts/ipa.py build`, never by hand: that hands main's exact head
+# to this workflow and checks the environment first.
+#
+# The repo is public, so this log and every artifact are public too. Secrets live in the
+# `signing` environment, which only main can use, and reach only the steps that need them.
+# The IPA leaves the runner only encrypted with IPA_PASSPHRASE. Never upload it in the
+# clear or Xcode logs, never `set -x`.
+name: IPA
+run-name: IPA ${{ inputs.checks_only && 'checks' || 'build' }} ${{ inputs.sha }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Head of main to build"
+        required: true
+        type: string
+      create_signing:
+        description: "Register the bundle id and create the certificate/profile if missing (first build, renewal)"
+        required: true
+        type: boolean
+        default: false
+      checks_only:
+        description: "Run the checks and stop before signing"
+        required: true
+        type: boolean
+        default: false
+
+concurrency:
+  group: ipa
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+# This job holds the signing key: never restore a cache another workflow wrote.
+cache-mode: none
+
+env:
+  # cli-tools otherwise caches an App Store Connect token in $TMPDIR, where the build's
+  # third-party code could read it.
+  APP_STORE_CONNECT_DISABLE_JWT_CACHE: "1"
+  BUNDLE_ID: com.kaichuan.losslessgallery
+  PROJECT: ios/LosslessGallery.xcodeproj
+  SCHEME: LosslessGallery
+
+jobs:
+  build:
+    name: Checks and signed build
+    if: github.ref == 'refs/heads/main'
+    runs-on: macos-26
+    timeout-minutes: 60
+    environment: signing
+    steps:
+      - name: Build only the checked commit
+        env:
+          WANT: ${{ inputs.sha }}
+        run: |
+          if [ "$WANT" != "$GITHUB_SHA" ]; then
+            echo "main is at $GITHUB_SHA, not $WANT. Start again on the new head."
+            exit 1
+          fi
+
+      # Every action is pinned to a commit SHA, with its release in the trailing comment.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      # No secrets here, and it runs before anything touches the signing key: swift test
+      # builds and runs package code and its dependencies.
+      - name: Checks
+        run: |
+          python scripts/check_no_network.py
+          for package in GalleryCore GalleryStore; do
+            if [ -d "Packages/$package" ]; then
+              swift test --package-path "Packages/$package"
+            fi
+          done
+
+      - name: Toolchain
+        if: ${{ !inputs.checks_only }}
+        run: |
+          # Newest Xcode on the image; the app targets iOS 26. Pin a version (and check
+          # `xcodebuild -version`'s build number) once the app is stable.
+          NEWEST=$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)
+          sudo xcode-select -s "$NEWEST"
+          xcodebuild -version
+          # cli-tools shells out to `openssl smime`, and the IPA is encrypted with PBKDF2;
+          # keep OpenSSL 3 first on PATH.
+          if [ -d /opt/homebrew/opt/openssl@3/bin ]; then
+            echo /opt/homebrew/opt/openssl@3/bin >> "$GITHUB_PATH"
+          fi
+          # Homebrew's Python refuses global installs (PEP 668), hence setup-python.
+          python -m pip install --quiet --require-hashes -r scripts/ipa-requirements.txt
+
+      - name: Generate the Xcode project
+        if: ${{ !inputs.checks_only }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+        run: |
+          brew install xcodegen
+          cd ios && xcodegen generate
+
+      - name: Create signing files
+        if: ${{ !inputs.checks_only }}
+        env:
+          APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
+          APP_STORE_CONNECT_KEY_IDENTIFIER: ${{ secrets.APP_STORE_CONNECT_KEY_IDENTIFIER }}
+          APP_STORE_CONNECT_PRIVATE_KEY: ${{ secrets.APP_STORE_CONNECT_PRIVATE_KEY }}
+          CERT_KEY_B64: ${{ secrets.CERT_KEY_B64 }}
+          # The legal name in the certificate, which cli-tools prints. As a secret it is
+          # masked; unset, the public log shows it.
+          SIGNING_NAME: ${{ secrets.SIGNING_NAME }}
+          CREATE: ${{ inputs.create_signing }}
+        run: |
+          set -e
+          umask 077
+          key="$RUNNER_TEMP/cert_key.pem"
+          trap 'rm -f "$key"' EXIT
+          # Not cli-tools' empty default: with it, anything that copies the keychain
+          # file can decrypt the signing key offline.
+          KEYCHAIN_PASSWORD=$(openssl rand -hex 16)
+          echo "::add-mask::$KEYCHAIN_PASSWORD"
+          export KEYCHAIN_PASSWORD
+          keychain initialize --password @env:KEYCHAIN_PASSWORD
+          # Carried base64 because a PEM pasted into a web form loses its line breaks.
+          printf '%s' "$CERT_KEY_B64" | openssl base64 -d -A > "$key"
+          # The runner only knows this key in its base64 form.
+          grep -v -e '-----' "$key" | while IFS= read -r line; do echo "::add-mask::$line"; done
+          p12_password=$(openssl rand -hex 16)
+          echo "::add-mask::$p12_password"
+          # Normally this only finds the existing certificate and profile, so a wrong key
+          # fails here instead of minting certificates. create_signing registers a new
+          # bundle id and profile (first build) or renews an expired certificate. The ad hoc
+          # profile lists the devices registered in the developer portal.
+          create=""
+          if [ "$CREATE" = true ]; then create="--create"; fi
+          app-store-connect fetch-signing-files "$BUNDLE_ID" \
+            --type IOS_APP_ADHOC $create \
+            --certificate-key "@file:$key" \
+            --p12-password "$p12_password"
+          rm -f "$key"
+          keychain add-certificates --certificate-password "$p12_password"
+          rm -f "$HOME/Library/Developer/Xcode/UserData/Certificates/"*.p12 \
+            "$HOME/Library/MobileDevice/Certificates/"*.p12
+          # Lets codesign use the key without a GUI prompt on a headless runner.
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" \
+            "$(security default-keychain | sed -e 's/^ *"//' -e 's/"$//')" > /dev/null
+
+      - name: Apply signing settings
+        if: ${{ !inputs.checks_only }}
+        run: |
+          xcode-project use-profiles \
+            --project "$PROJECT" \
+            --code-signing-setup-verbose-logging
+
+      - name: Build IPA
+        if: ${{ !inputs.checks_only }}
+        run: |
+          # The timestamp always rises, so a newer build installs over an older one.
+          BUILD_NUMBER=$(date -u +%y%m%d%H%M)
+          # A command-line build setting outranks the project, which is how the build
+          # number gets in. For big SPM apps add to --archive-flags:
+          # "-destination 'generic/platform=iOS' -skipPackagePluginValidation -skipMacroValidation"
+          xcode-project build-ipa \
+            --project "$PROJECT" \
+            --scheme "$SCHEME" \
+            --archive-xcargs "COMPILER_INDEX_STORE_ENABLE=NO CURRENT_PROJECT_VERSION=$BUILD_NUMBER"
+          set -- build/ios/ipa/*.ipa
+          if [ $# -ne 1 ] || [ ! -f "$1" ]; then
+            echo "expected exactly one IPA, found: $*"
+            exit 1
+          fi
+          echo "IPA=$1" >> "$GITHUB_ENV"
+          echo "### $BUILD_NUMBER from ${GITHUB_SHA:0:8}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Encrypt the IPA
+        if: ${{ !inputs.checks_only }}
+        env:
+          IPA_PASSPHRASE: ${{ secrets.IPA_PASSPHRASE }}
+        run: |
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt \
+            -in "$IPA" -out "$RUNNER_TEMP/LosslessGallery.ipa.enc" -pass env:IPA_PASSPHRASE
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !inputs.checks_only }}
+        with:
+          name: ipa-encrypted
+          path: ${{ runner.temp }}/LosslessGallery.ipa.enc
+          if-no-files-found: error
+          retention-days: 7

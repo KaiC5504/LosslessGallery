@@ -1,0 +1,10 @@
+samples/
+build/
+*.xcodeproj/
+ios/Generated/
+.build/
+.venv/
+__pycache__/
+*.ipa
+*.ipa.enc
+.pytest_cache/

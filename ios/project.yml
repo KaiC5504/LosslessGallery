@@ -1,0 +1,80 @@
+name: LosslessGallery
+
+options:
+  bundleIdPrefix: com.kaichuan
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+  groupSortPosition: top
+
+# No `configFiles:`. A project-level xcconfig comes out of XcodeGen as a file reference
+# with no parent group, and the signing step (`xcode-project use-profiles`) dies reading
+# it. The team is written
+# in by `xcode-project use-profiles`; the build number comes from the command line.
+
+settings:
+  base:
+    # Swift 5 language mode on purpose: strict concurrency turns first bring-up into a
+    # wall of actor-isolation errors that cannot be iterated on without a Mac.
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    # A default only. CI overrides this per build with a timestamp, so a newer build
+    # always installs over an older one.
+    CURRENT_PROJECT_VERSION: "1"
+    TARGETED_DEVICE_FAMILY: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: YES
+    CODE_SIGN_STYLE: Automatic
+
+# Pure-Swift logic goes in local packages: they are the only code `swift test` can run
+# on Windows. The workflow's Checks step runs the tests of each package folder that exists.
+# packages:
+#   GalleryCore:
+#     path: ../Packages/GalleryCore
+
+targets:
+  LosslessGallery:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/App
+    # dependencies:
+    #   - package: GalleryCore
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kaichuan.losslessgallery
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    info:
+      path: Generated/LosslessGallery-Info.plist
+      properties:
+        CFBundleDisplayName: Lossless Gallery
+        # XcodeGen's defaults are the literals "1.0" and "1"; referencing the build
+        # settings is what lets CI vary the build number.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundleIconName: AppIcon
+        # Only the OS's own cryptography is used.
+        ITSAppUsesNonExemptEncryption: false
+        # Together these show Documents (the vault) in the Files app.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+        # Upload validation demands all four for iPad regardless of device family.
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+
+# Declared so `xcodebuild -scheme LosslessGallery` works without Xcode ever having opened
+# the project to autocreate one.
+schemes:
+  LosslessGallery:
+    build:
+      targets:
+        LosslessGallery: all
+    run:
+      config: Debug
+    archive:
+      config: Release
