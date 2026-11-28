@@ -146,8 +146,12 @@ actor JobRunner {
     /// The PC had no room for another original while it held other jobs; uploads wait for room.
     private var uploadHold: Hold?
     private var pollMisses = 0
+    /// System uptime when the last poll of the PC ended.
+    private var lastPollAt: TimeInterval?
     /// Jobs in `encodingOnPC` whose result the helper reported done; after a relaunch polling finds them again.
     private var readyOnPC: Set<UUID> = []
+    /// What the PC last said about each job on it, put back when a hold's note goes.
+    private var pcNotes: [UUID: String] = [:]
     /// The jobs held in the last round.
     private var heldIDs: Set<UUID> = []
     /// Jobs whose note is a hold's, which goes when the hold does.
@@ -289,6 +293,8 @@ actor JobRunner {
         pcHold = nil
         uploadHold = nil
         pollMisses = 0
+        // Back from the background, the PC has had time to finish things.
+        lastPollAt = nil
         refreshJobs()
         publish()
         drive()
@@ -421,22 +427,23 @@ actor JobRunner {
             let id: UUID
             switch step {
             case .idle:
-                if !inForeground, live.allSatisfy({ waitingForForeground.contains($0.id) }) {
-                    // Nothing can move until the app is open; hand the background time back. A job
-                    // on the PC is never in that set, so while one is there the time is kept.
+                // A result ready on the PC that is idle here waits only for checks that wait for the
+                // app; a job still converting on the PC makes the step a poll, so it keeps the time.
+                if !inForeground, pcHold == nil, live.allSatisfy({
+                    waitingForForeground.contains($0.id) || readyOnPC.contains($0.id) || $0.state == .downloading
+                }) {
+                    // Nothing can move until the app is open; hand the background time back.
                     finishBatch(success: true)
                 }
                 await nap(napSeconds())
                 continue
             case .pollPC:
-                var foundReady = false
-                if let inputs {
-                    foundReady = await pollPC(inputs)
+                if let inputs, isPollDue() {
+                    await pollPC(inputs)
+                    // The next round decides; when polling is all that is left it waits below.
+                    continue
                 }
-                // A result is ready: bring it back now rather than after a nap.
-                if !foundReady {
-                    await nap(Self.pollSeconds)
-                }
+                await nap(secondsUntilPollDue())
                 continue
             case .check(let picked), .download(let picked), .upload(let picked), .convertOnPhone(let picked):
                 id = picked
@@ -511,9 +518,15 @@ actor JobRunner {
                 held.insert(job.id)
                 setNote(job.id, hold)
                 holdNotes.insert(job.id)
-            } else if holdNotes.remove(job.id) != nil || job.state != .encodingOnPC {
-                // A job on the PC keeps the progress its last poll reported while others take steps.
-                setNote(job.id, nil)
+            } else {
+                let hadHoldNote = holdNotes.remove(job.id) != nil
+                if job.state != .encodingOnPC {
+                    setNote(job.id, nil)
+                } else if hadHoldNote {
+                    // Its progress bar stays, so it needs words until the next poll brings new ones.
+                    setNote(job.id, pcNotes[job.id] ?? "Waiting for news from \(pcName)")
+                }
+                // Otherwise a job on the PC keeps what its last poll reported while others take steps.
             }
         }
         heldIDs = held
@@ -523,7 +536,18 @@ actor JobRunner {
             gateOpen = false
         }
         return PipelineInputs(jobs: live, held: held, pcHeld: pcHold != nil, readyOnPC: readyOnPC,
-                              phoneGateOpen: gateOpen, maxOnPC: Self.maxOnPC)
+                              phoneGateOpen: gateOpen, maxOnPC: Self.maxOnPC, pollDue: isPollDue())
+    }
+
+    /// True until the first poll of this run, so a relaunch learns at once what the PC finished.
+    private func isPollDue() -> Bool {
+        guard let lastPollAt else { return true }
+        return ProcessInfo.processInfo.systemUptime - lastPollAt >= Self.pollSeconds
+    }
+
+    private func secondsUntilPollDue() -> TimeInterval {
+        guard let lastPollAt else { return 0.5 }
+        return max(Self.pollSeconds - (ProcessInfo.processInfo.systemUptime - lastPollAt), 0.5)
     }
 
     private func isHeld(_ job: Job) -> Bool {
@@ -634,6 +658,8 @@ actor JobRunner {
 
         if job.state == .queued {
             job = try transition(.start, id)
+            // A count left from an earlier attempt would say the helper holds bytes it does not.
+            try? database.updateProgress(job: id, bytesDone: 0, bytesTotal: job.bytesTotal)
         }
         setStep(id, "Sending to \(pcName)")
         let albums = albumTitles(of: asset)
@@ -656,23 +682,29 @@ actor JobRunner {
         try transition(.uploadFinished, id)
         sentAt[id] = Date()
         holdNotes.remove(id)
-        setActivity(id, fraction: nil, note: "Waiting its turn on \(pcName)")
+        setPCNote(id, fraction: nil, note: "Waiting its turn on \(pcName)")
     }
 
     private func othersOnPC(_ id: UUID) -> Bool {
-        let states: Set<JobState> = [.uploading, .encodingOnPC, .downloading, .verifying]
-        return ((try? database.jobs(in: states)) ?? []).contains { $0.id != id && $0.route == .pcAV1 }
+        PipelineScheduler.othersHoldRoomOnPC((try? database.jobs(in: Self.liveStates)) ?? [], besides: id)
     }
 
-    /// Asks the helper once about each job converting there. Returns whether a result became ready.
-    private func pollPC(_ inputs: PipelineInputs) async -> Bool {
+    /// Activity for a job on the PC, kept to be shown again after a hold.
+    private func setPCNote(_ id: UUID, fraction: Double?, note: String) {
+        pcNotes[id] = note
+        setActivity(id, fraction: fraction, note: note)
+    }
+
+    /// Asks the helper once about each unheld job converting there whose result is not known to be ready.
+    private func pollPC(_ inputs: PipelineInputs) async {
+        defer { lastPollAt = ProcessInfo.processInfo.systemUptime }
         let waiting = inputs.jobs.filter {
             $0.route == .pcAV1 && $0.state == .encodingOnPC && !inputs.held.contains($0.id)
+                && !readyOnPC.contains($0.id)
         }
-        guard let first = waiting.first, let client = await pairedClient(for: first.id) else { return false }
-        var foundReady = false
+        guard let first = waiting.first, let client = await pairedClient(for: first.id) else { return }
         for job in waiting {
-            if Task.isCancelled { return foundReady }
+            if Task.isCancelled { return }
             let status: RemoteJobStatus
             do {
                 status = try await client.jobStatus(job.id)
@@ -684,12 +716,19 @@ actor JobRunner {
                     setNote(job.id, HelperError.unreachable.message(pcName: pcName))
                     publish()
                 }
-                return foundReady
+                return
             } catch {
                 pollMisses = 0
-                // The same handling as a step's error: an unreachable PC holds every PC job, a lost one starts again.
-                await handle(error, jobID: job.id)
-                if pcHold != nil { return foundReady }
+                if Task.isCancelled || error is CancellationError { return }
+                if (try? stored(job.id))?.state == .encodingOnPC {
+                    // The same handling as a step's error: an unreachable PC holds every PC job, a lost one starts again.
+                    await handle(error, jobID: job.id)
+                } else if let error = error as? HelperError, error == .unreachable || error == .untrusted {
+                    // Cancelled, and perhaps retried under the same id, while the answer was on its way: the
+                    // answer says nothing about the job now, but a PC that cannot be reached is still held.
+                    holdPC(error, noting: nil)
+                }
+                if pcHold != nil { return }
                 continue
             }
             pollMisses = 0
@@ -697,16 +736,13 @@ actor JobRunner {
             guard (try? stored(job.id))?.state == .encodingOnPC else { continue }
             if status.isDone {
                 reports[job.id] = Report(status: status, pcName: client.pairing.name)
-                if readyOnPC.insert(job.id).inserted {
-                    notePCTime(job.id, status)
-                    foundReady = true
-                }
-                setActivity(job.id, fraction: 1, note: "Ready to come back from \(pcName)")
+                readyOnPC.insert(job.id)
+                notePCTime(job.id, status)
+                setPCNote(job.id, fraction: 1, note: "Ready to come back from \(pcName)")
             } else {
-                setActivity(job.id, fraction: status.progress, note: Self.remoteNote(status, pcName: pcName))
+                setPCNote(job.id, fraction: status.progress, note: Self.remoteNote(status, pcName: pcName))
             }
         }
-        return foundReady
     }
 
     /// Brings a finished result back; a job still in `encodingOnPC` is moved on first.
@@ -715,11 +751,11 @@ actor JobRunner {
         guard job.route == .pcAV1, job.state == .encodingOnPC || job.state == .downloading else { return }
         guard Self.asset(for: job) != nil else { throw JobRunnerError.notInPhotos }
         guard let client = await pairedClient(for: id) else { return }
-        let status = try await client.jobStatus(id)
+        let status = try await statusWaitingOutShortDrops(id, client: client)
         if status.state == "failed" { throw Self.failure(of: status) }
         guard status.isDone else {
             readyOnPC.remove(id)
-            setActivity(id, fraction: status.progress, note: Self.remoteNote(status, pcName: pcName))
+            setPCNote(id, fraction: status.progress, note: Self.remoteNote(status, pcName: pcName))
             return
         }
         reports[id] = Report(status: status, pcName: client.pairing.name)
@@ -730,9 +766,22 @@ actor JobRunner {
         let downloaded = try await download(id, status: status, client: client)
         guard downloaded else { return }
         readyOnPC.remove(id)
-        // A result off the PC is room on it again.
-        uploadHold = nil
         try transition(.downloadFinished, id)
+    }
+
+    /// A short drop is waited out, as the wait before a download always did, before the PC is held.
+    private func statusWaitingOutShortDrops(_ id: UUID, client: HelperClient) async throws -> RemoteJobStatus {
+        var misses = 0
+        while true {
+            do {
+                return try await client.jobStatus(id)
+            } catch HelperError.unreachable where misses < Self.allowedPollMisses {
+                misses += 1
+                setNote(id, HelperError.unreachable.message(pcName: pcName))
+                publish()
+                try await Task.sleep(nanoseconds: UInt64(Self.pollSeconds * 1_000_000_000))
+            }
+        }
     }
 
     /// False when the helper said the result was not ready after all; the job stays in `downloading`.
@@ -979,10 +1028,7 @@ actor JobRunner {
             switch error {
             case .unreachable, .untrusted:
                 // Not the job's fault: it waits in its state, and the queue moves on to what it can do.
-                let hold = Hold(until: Date().addingTimeInterval(Self.holdSeconds), reason: error.message(pcName: pcName))
-                pcHold = hold
-                setNote(id, hold.reason)
-                publish()
+                holdPC(error, noting: id)
             case .unknownJob where [.uploading, .encodingOnPC, .downloading].contains(job.state):
                 await lost(job)
             default:
@@ -1002,6 +1048,15 @@ actor JobRunner {
         }
         Self.log.error("Job \(id.uuidString, privacy: .public) failed: \(String(describing: error), privacy: .public)")
         await fail(job, (error as? LocalizedError)?.errorDescription ?? error.localizedDescription)
+    }
+
+    private func holdPC(_ error: HelperError, noting id: UUID?) {
+        let hold = Hold(until: Date().addingTimeInterval(Self.holdSeconds), reason: error.message(pcName: pcName))
+        pcHold = hold
+        if let id {
+            setNote(id, hold.reason)
+        }
+        publish()
     }
 
     private func fail(_ job: Job, _ message: String, keepHelperJob: Bool = false) async {
@@ -1026,6 +1081,7 @@ actor JobRunner {
         // A failed job may still be on the helper, and an upload under the same id would find it.
         if let client = await pairing.client() {
             try? await client.deleteJob(job.id)
+            helperCopyReleased()
         }
         forget(job.id)
         removeStaging(job.id)
@@ -1033,6 +1089,8 @@ actor JobRunner {
             let failed = try database.apply(.error("PC lost the job"), toJob: job.id)
             if LostJobPolicy.shouldRetry(attempts: failed.attempts) {
                 _ = try database.apply(.retry, toJob: job.id)
+                // Started again, as an owner's retry would be.
+                dropTimes(job.id)
             }
         } catch {
             Self.log.error("Could not requeue a lost job: \(error.localizedDescription, privacy: .public)")
@@ -1084,10 +1142,19 @@ actor JobRunner {
     /// removes jobs older than a week by itself if this never arrives.
     private func discardOnHelper(_ id: UUID) {
         let pairing = self.pairing
+        let runner = self
         pendingDeletes[id] = Task.detached {
             guard let client = await pairing.client() else { return }
             try? await client.deleteJob(id)
+            await runner.helperCopyReleased()
         }
+    }
+
+    /// Room on the PC comes back once a job's copy there is gone, so uploads waiting for room may try again.
+    private func helperCopyReleased() {
+        guard uploadHold != nil else { return }
+        uploadHold = nil
+        wakeNap()
     }
 
     /// Submitted only from the owner's own action in the foreground, as the API requires. If the
@@ -1387,6 +1454,7 @@ actor JobRunner {
         waitingForForeground.remove(id)
         readyOnPC.remove(id)
         holdNotes.remove(id)
+        pcNotes[id] = nil
         sentAt[id] = nil
         activity[id] = nil
         progressStoredAt[id] = nil
