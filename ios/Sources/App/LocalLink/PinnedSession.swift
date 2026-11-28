@@ -14,6 +14,7 @@ final class PinnedSession: NSObject, URLSessionDataDelegate, @unchecked Sendable
     private let fingerprint: String
     private let lock = NSLock()
     private var exchanges: [Int: Exchange] = [:]
+    private var trustRejections = 0
     private var session: URLSession!
 
     init(fingerprint: String) {
@@ -58,7 +59,8 @@ final class PinnedSession: NSObject, URLSessionDataDelegate, @unchecked Sendable
             return try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
                     lock.lock()
-                    exchanges[task.taskIdentifier] = Exchange(continuation: continuation, sink: sink)
+                    exchanges[task.taskIdentifier] = Exchange(continuation: continuation, sink: sink,
+                                                              rejectionsBefore: trustRejections)
                     lock.unlock()
                     task.resume()
                 }
@@ -71,23 +73,15 @@ final class PinnedSession: NSObject, URLSessionDataDelegate, @unchecked Sendable
         }
     }
 
-    // Implemented at task level only: without the session-level method, URLSession hands the
-    // server-trust challenge here too, which tells us which request it belonged to.
+    // Server trust normally arrives here, at session level, without the task it is for.
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+                    completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        answer(challenge, task: nil, completionHandler: completionHandler)
+    }
+
     func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge,
                     completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        let space = challenge.protectionSpace
-        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
-            completionHandler(.cancelAuthenticationChallenge, nil)
-            return
-        }
-        // The certificate is self-signed and the PC's address may change, so default evaluation
-        // would fail; the fingerprint is the whole decision, with no fallback.
-        if let trust = space.serverTrust, matchesPin(trust) {
-            completionHandler(.useCredential, URLCredential(trust: trust))
-        } else {
-            exchange(for: task)?.rejectedTrust = true
-            completionHandler(.cancelAuthenticationChallenge, nil)
-        }
+        answer(challenge, task: task, completionHandler: completionHandler)
     }
 
     // A redirect could point off the LAN; the 3xx itself is returned and treated as an error.
@@ -104,7 +98,10 @@ final class PinnedSession: NSObject, URLSessionDataDelegate, @unchecked Sendable
         if let failure = exchange.failure {
             exchange.continuation.resume(throwing: failure)
         } else if let error {
-            exchange.continuation.resume(throwing: exchange.rejectedTrust ? HelperError.untrusted : Self.transportError(error))
+            lock.lock()
+            let rejected = exchange.rejectedTrust || trustRejections > exchange.rejectionsBefore
+            lock.unlock()
+            exchange.continuation.resume(throwing: rejected ? HelperError.untrusted : Self.transportError(error))
         } else if let response = exchange.response {
             exchange.continuation.resume(returning: (response, exchange.body))
         } else {
@@ -162,6 +159,29 @@ final class PinnedSession: NSObject, URLSessionDataDelegate, @unchecked Sendable
         return exchanges[task.taskIdentifier]
     }
 
+    /// The certificate is self-signed and the PC's address may change, so default evaluation would
+    /// fail; the fingerprint is the whole decision, with no fallback. Every other kind of challenge
+    /// is refused.
+    private func answer(_ challenge: URLAuthenticationChallenge, task: URLSessionTask?,
+                        completionHandler: (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        let space = challenge.protectionSpace
+        guard space.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
+            completionHandler(.cancelAuthenticationChallenge, nil)
+            return
+        }
+        if let trust = space.serverTrust, matchesPin(trust) {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        lock.lock()
+        trustRejections += 1
+        lock.unlock()
+        if let task {
+            exchange(for: task)?.rejectedTrust = true
+        }
+        completionHandler(.cancelAuthenticationChallenge, nil)
+    }
+
     private func matchesPin(_ trust: SecTrust) -> Bool {
         guard let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
               let leaf = chain.first else { return false }
@@ -211,9 +231,14 @@ private final class Exchange {
     var body = Data()
     var failure: Error?
     var rejectedTrust = false
+    /// The session's count of refused certificates when this request started; any rise means this
+    /// request may have met one.
+    let rejectionsBefore: Int
 
-    init(continuation: CheckedContinuation<(HTTPURLResponse, Data), Error>, sink: PinnedSession.Sink?) {
+    init(continuation: CheckedContinuation<(HTTPURLResponse, Data), Error>, sink: PinnedSession.Sink?,
+         rejectionsBefore: Int) {
         self.continuation = continuation
         self.sink = sink
+        self.rejectionsBefore = rejectionsBefore
     }
 }

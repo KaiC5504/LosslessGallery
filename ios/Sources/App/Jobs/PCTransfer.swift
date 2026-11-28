@@ -58,9 +58,9 @@ enum PCTransfer {
                 try await client.createJob(id: job.id, filename: filename, size: total, preset: job.preset)
             }
             progress(min(offset, total), total)
-            let pass: Pass
+            let sha256: String
             do {
-                pass = try await send(resource: resource, total: total, from: offset, jobID: job.id,
+                sha256 = try await send(resource: resource, total: total, from: offset, jobID: job.id,
                                       client: client, progress: progress)
             } catch Rewind.needed {
                 // The helper holds less than was already streamed past; only a fresh read can go back.
@@ -70,9 +70,9 @@ enum PCTransfer {
             }
             do {
                 try await withRetries {
-                    try await client.completeUpload(jobID: job.id, sha256: pass.sha256)
+                    try await client.completeUpload(jobID: job.id, sha256: sha256)
                 }
-                return (pass.sha256, total)
+                return (sha256, total)
             } catch HelperError.conflict(let received) where received == 0 {
                 // The helper's copy did not match and was dropped.
                 guard !hashRetried else { throw PCTransferError.helperCopyDiffers }
@@ -84,19 +84,15 @@ enum PCTransfer {
         }
     }
 
-    private struct Pass {
-        var sha256: String
-    }
-
     private enum Rewind: Error {
         case needed
     }
 
-    /// One read of the original. Pieces arrive aligned to `chunkSize`; a resync may leave the
+    /// One read of the original; returns its hash. Pieces arrive aligned to `chunkSize`; a resync may leave the
     /// helper's offset anywhere, so each piece is sent from wherever the helper stands within it.
     private static func send(resource: PHAssetResource, total: Int64, from start: Int64, jobID: UUID,
                              client: HelperClient,
-                             progress: @escaping (Int64, Int64) -> Void) async throws -> Pass {
+                             progress: @escaping (Int64, Int64) -> Void) async throws -> String {
         var hasher = SHA256Stream()
         var offset = start
         var read: Int64 = 0
@@ -130,7 +126,7 @@ enum PCTransfer {
             // The helper confirmed less than was sent and the read is over.
             throw Rewind.needed
         }
-        return Pass(sha256: hasher.finalizeHex())
+        return hasher.finalizeHex()
     }
 
     /// Retries only when the PC could not be reached; every answer it gives is final here.

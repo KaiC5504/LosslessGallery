@@ -25,11 +25,19 @@ struct QRScannerView: UIViewControllerRepresentable {
             isGuidanceEnabled: true,
             isHighlightingEnabled: true)
         scanner.delegate = context.coordinator
+        // Scanning can only start once the view is on screen, which is after this returns.
+        Task { @MainActor in
+            Self.startIfNeeded(scanner)
+        }
         return scanner
     }
 
     func updateUIViewController(_ scanner: DataScannerViewController, context: Context) {
         context.coordinator.onCode = onCode
+        Self.startIfNeeded(scanner)
+    }
+
+    private static func startIfNeeded(_ scanner: DataScannerViewController) {
         if !scanner.isScanning {
             try? scanner.startScanning()
         }
