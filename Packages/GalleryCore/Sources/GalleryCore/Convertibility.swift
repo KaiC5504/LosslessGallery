@@ -69,3 +69,57 @@ public enum ConvertibilityRule {
         return .convertible
     }
 }
+
+/// What Photos holds for a video now, as far as "is it already converted" needs.
+public struct PhotosVersion: Equatable, Sendable {
+    /// Photos has an edited video besides the original.
+    public var hasEdit: Bool
+    public var modifiedAt: Date?
+
+    public init(hasEdit: Bool, modifiedAt: Date?) {
+        self.hasEdit = hasEdit
+        self.modifiedAt = modifiedAt
+    }
+
+    /// The renditions a conversion of this video makes, the original first.
+    public var roles: [RenditionRole] {
+        hasEdit ? [.original, .edited] : [.original]
+    }
+}
+
+/// Whether a video still needs converting. Converting a rendition again replaces its verified
+/// copy in the vault, so the queue, the Convert sheet and the grid's seal all ask this.
+public enum ConversionCoverage {
+    /// The vault holds a conversion of `role` (not a copy stored untouched) that passed its check
+    /// no earlier than the video last changed in Photos, the date rule deletion uses. An unknown
+    /// modification date counts as changed. A trashed item counts as not converted: converting
+    /// it again is how the owner keeps it.
+    public static func isConverted(_ role: RenditionRole, in sidecar: Sidecar?, modifiedAt: Date?) -> Bool {
+        guard let sidecar, sidecar.trashedAt == nil, let modifiedAt else { return false }
+        return sidecar.renditions.contains { rendition in
+            guard rendition.role == role, let verification = rendition.verification else { return false }
+            return isConversion(rendition) && verification.verifiedAt >= modifiedAt
+        }
+    }
+
+    /// The renditions Photos has now that the vault holds no current conversion of, original first.
+    public static func rolesToConvert(sidecar: Sidecar?, photos: PhotosVersion) -> [RenditionRole] {
+        photos.roles.filter { !isConverted($0, in: sidecar, modifiedAt: photos.modifiedAt) }
+    }
+
+    /// Every current rendition is converted. With the video gone from Photos (`photos` nil) the
+    /// vault's own renditions are all there is: each must be a verified conversion, the
+    /// original's among them.
+    public static func isFullyConverted(_ sidecar: Sidecar?, photos: PhotosVersion?) -> Bool {
+        guard let sidecar, sidecar.trashedAt == nil else { return false }
+        guard let photos else {
+            return sidecar.renditions.contains { $0.role == .original }
+                && sidecar.renditions.allSatisfy(isConversion)
+        }
+        return rolesToConvert(sidecar: sidecar, photos: photos).isEmpty
+    }
+
+    private static func isConversion(_ rendition: Rendition) -> Bool {
+        rendition.level != .untouched && rendition.verification?.passed == true
+    }
+}

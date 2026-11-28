@@ -30,7 +30,7 @@ public struct Job: Identifiable, Codable, Equatable, Sendable {
     public var photosLocalIdentifier: String
     public var role: RenditionRole
     public var route: JobRoute
-    /// "balanced" or "smaller".
+    /// The PC preset, "balanced" or "smaller"; "phone" on the phone route, whose encoder has one setting.
     public var preset: String
     public var state: JobState
     public var bytesDone: Int64

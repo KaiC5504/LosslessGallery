@@ -93,3 +93,106 @@ final class ConvertibilityTests: XCTestCase {
         XCTAssertEqual(TrackInventory.codecName(videoCode: "apch"), "apch")
     }
 }
+
+final class ConversionCoverageTests: XCTestCase {
+    private let verifiedAt = Fixtures.verification().verifiedAt
+
+    private func rendition(_ role: RenditionRole, level: CompressionLevel = .looksIdentical,
+                           passed: Bool? = true, verifiedAt: Date? = nil) -> Rendition {
+        var made = Fixtures.rendition(role: role, verification: nil)
+        made.level = level
+        if let passed {
+            var record = Fixtures.verification(passed: passed)
+            record.verifiedAt = verifiedAt ?? self.verifiedAt
+            made.verification = record
+        }
+        return made
+    }
+
+    private func sidecar(_ renditions: [Rendition], trashed: Bool = false) -> Sidecar {
+        var made = Fixtures.sidecar(renditions: renditions)
+        made.trashedAt = trashed ? verifiedAt.addingTimeInterval(60) : nil
+        return made
+    }
+
+    private func photos(edited: Bool = false, modifiedSecondsBeforeCheck: TimeInterval = 600) -> PhotosVersion {
+        PhotosVersion(hasEdit: edited, modifiedAt: verifiedAt.addingTimeInterval(-modifiedSecondsBeforeCheck))
+    }
+
+    func testNothingInTheVaultNeedsEveryRendition() {
+        XCTAssertEqual(ConversionCoverage.rolesToConvert(sidecar: nil, photos: photos()), [.original])
+        XCTAssertEqual(ConversionCoverage.rolesToConvert(sidecar: nil, photos: photos(edited: true)),
+                       [.original, .edited])
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(nil, photos: photos()))
+    }
+
+    func testVerifiedOriginalIsFullyConverted() {
+        let s = sidecar([rendition(.original)])
+        XCTAssertEqual(ConversionCoverage.rolesToConvert(sidecar: s, photos: photos()), [])
+        XCTAssertTrue(ConversionCoverage.isFullyConverted(s, photos: photos()))
+    }
+
+    func testEditedVideoWithOnlyTheOriginalConvertedStillNeedsTheEdit() {
+        let s = sidecar([rendition(.original)])
+        XCTAssertEqual(ConversionCoverage.rolesToConvert(sidecar: s, photos: photos(edited: true)), [.edited])
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(s, photos: photos(edited: true)))
+    }
+
+    func testEditedVideoWithOnlyTheEditConvertedStillNeedsTheOriginal() {
+        let s = sidecar([rendition(.edited)])
+        XCTAssertEqual(ConversionCoverage.rolesToConvert(sidecar: s, photos: photos(edited: true)), [.original])
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(s, photos: photos(edited: true)))
+    }
+
+    func testEditedVideoWithBothConvertedIsFullyConverted() {
+        let s = sidecar([rendition(.original), rendition(.edited)])
+        XCTAssertTrue(ConversionCoverage.isFullyConverted(s, photos: photos(edited: true)))
+    }
+
+    func testAChangeInPhotosAfterTheCheckNeedsConvertingAgain() {
+        let s = sidecar([rendition(.original)])
+        let changed = photos(modifiedSecondsBeforeCheck: -1)
+        XCTAssertEqual(ConversionCoverage.rolesToConvert(sidecar: s, photos: changed), [.original])
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(s, photos: changed))
+    }
+
+    func testAChangeAtTheSameSecondAsTheCheckStillCounts() {
+        let s = sidecar([rendition(.original)])
+        XCTAssertTrue(ConversionCoverage.isFullyConverted(s, photos: photos(modifiedSecondsBeforeCheck: 0)))
+    }
+
+    func testUnknownModificationDateCountsAsChanged() {
+        let s = sidecar([rendition(.original)])
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(s, photos: PhotosVersion(hasEdit: false, modifiedAt: nil)))
+    }
+
+    func testFailedOrUncheckedConversionDoesNotCount() {
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(sidecar([rendition(.original, passed: false)]),
+                                                           photos: photos()))
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(sidecar([rendition(.original, passed: nil)]),
+                                                           photos: photos()))
+    }
+
+    func testCopyStoredUntouchedIsNotAConversion() {
+        let s = sidecar([rendition(.original, level: .untouched, passed: nil)])
+        XCTAssertEqual(ConversionCoverage.rolesToConvert(sidecar: s, photos: photos()), [.original])
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(s, photos: nil))
+    }
+
+    func testTrashedItemCountsAsNotConverted() {
+        let s = sidecar([rendition(.original)], trashed: true)
+        XCTAssertEqual(ConversionCoverage.rolesToConvert(sidecar: s, photos: photos()), [.original])
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(s, photos: photos()))
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(s, photos: nil))
+    }
+
+    func testGoneFromPhotosIsJudgedByTheVaultAlone() {
+        XCTAssertTrue(ConversionCoverage.isFullyConverted(sidecar([rendition(.original)]), photos: nil))
+        XCTAssertTrue(ConversionCoverage.isFullyConverted(sidecar([rendition(.original), rendition(.edited)]),
+                                                          photos: nil))
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(sidecar([rendition(.edited)]), photos: nil))
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(
+            sidecar([rendition(.original), rendition(.edited, passed: false)]), photos: nil))
+        XCTAssertFalse(ConversionCoverage.isFullyConverted(sidecar([]), photos: nil))
+    }
+}
