@@ -8,7 +8,8 @@ import secrets
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,6 +19,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+LOCK_TIMEOUT_SECONDS = 10
 CODE_LIFETIME_SECONDS = 10 * 60
 CERT_LIFETIME_DAYS = 3650
 PAYLOAD_VERSION = 1
@@ -38,6 +40,50 @@ def _write_atomic(path: Path, text: str) -> None:
     temp = path.with_name(f".{path.name}.tmp")
     temp.write_text(text, encoding="utf-8")
     os.replace(temp, path)
+
+
+@contextmanager
+def _locked(path: Path) -> Iterator[None]:
+    """Hold an exclusive lock on `path`'s lock file, so `serve` and the CLI never overwrite each other's change."""
+    lock_path = path.with_name(path.name + ".lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b") as handle:
+        if lock_path.stat().st_size == 0:
+            handle.write(b"\0")
+            handle.flush()
+        deadline = time.monotonic() + LOCK_TIMEOUT_SECONDS
+        while True:
+            try:
+                _lock(handle)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"Could not lock {lock_path.name}; is another helper command stuck?") from None
+                time.sleep(0.02)
+        try:
+            yield
+        finally:
+            _unlock(handle)
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _lock(handle) -> None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+
+    def _unlock(handle) -> None:
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _lock(handle) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock(handle) -> None:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _restrict_to_user(path: Path) -> None:
@@ -130,12 +176,22 @@ def _sha256(text: str) -> str:
 
 @dataclass(frozen=True)
 class Device:
+    id: str
     name: str
     created: str
 
 
+def _device_id(entry: dict) -> str:
+    # Entries written before ids existed get a stable one from their token hash.
+    return entry.get("id") or entry["token_sha256"][:8]
+
+
 class DeviceStore:
-    """Paired phones in devices.json. Only a hash of each token is kept, so the file cannot be replayed."""
+    """Paired phones in devices.json. Only a hash of each token is kept, so the file cannot be replayed.
+
+    Names are labels, not keys: iOS reports the same generic name for every iPhone, so two
+    phones may share one and are told apart by id.
+    """
 
     def __init__(self, path: Path):
         self.path = path
@@ -154,23 +210,33 @@ class DeviceStore:
         _write_atomic(self.path, json.dumps(entries, indent=2))
 
     def devices(self) -> list[Device]:
-        return [Device(e["name"], e["created"]) for e in self._load()]
+        return [Device(_device_id(e), e["name"], e["created"]) for e in self._load()]
 
-    def add(self, name: str, token: str) -> None:
-        entries = [e for e in self._load() if e["name"] != name]
-        entries.append({
-            "name": name,
-            "token_sha256": _sha256(token),
-            "created": datetime.now(UTC).isoformat(timespec="seconds"),
-        })
-        self._save(entries)
+    def find(self, ref: str) -> list[Device]:
+        """The device with this id, or else every device with this name."""
+        everyone = self.devices()
+        by_id = [d for d in everyone if d.id == ref]
+        return by_id or [d for d in everyone if d.name == ref]
 
-    def remove(self, name: str) -> bool:
-        entries = self._load()
-        kept = [e for e in entries if e["name"] != name]
-        if len(kept) == len(entries):
-            return False
-        self._save(kept)
+    def add(self, name: str, token: str) -> Device:
+        with _locked(self.path):
+            entries = self._load()
+            taken = {_device_id(e) for e in entries}
+            device_id = secrets.token_hex(4)
+            while device_id in taken:
+                device_id = secrets.token_hex(4)
+            created = datetime.now(UTC).isoformat(timespec="seconds")
+            entries.append({"id": device_id, "name": name, "token_sha256": _sha256(token), "created": created})
+            self._save(entries)
+        return Device(device_id, name, created)
+
+    def remove(self, device_id: str) -> bool:
+        with _locked(self.path):
+            entries = self._load()
+            kept = [e for e in entries if _device_id(e) != device_id]
+            if len(kept) == len(entries):
+                return False
+            self._save(kept)
         return True
 
     def verify(self, token: str) -> str | None:
@@ -205,22 +271,24 @@ class PairingCodes:
 
     def issue(self) -> str:
         code = secrets.token_hex(16)
-        codes = self._load()
-        codes[_sha256(code)] = self.clock() + CODE_LIFETIME_SECONDS
-        self._save(codes)
+        with _locked(self.path):
+            codes = self._load()
+            codes[_sha256(code)] = self.clock() + CODE_LIFETIME_SECONDS
+            self._save(codes)
         return code
 
     def consume(self, code: str) -> bool:
-        codes = self._load()
         digest = _sha256(code)
-        hit = None
-        for stored in codes:
-            if hmac.compare_digest(digest, stored):
-                hit = stored
-        if hit is None:
-            return False
-        del codes[hit]
-        self._save(codes)
+        with _locked(self.path):
+            codes = self._load()
+            hit = None
+            for stored in codes:
+                if hmac.compare_digest(digest, stored):
+                    hit = stored
+            if hit is None:
+                return False
+            del codes[hit]
+            self._save(codes)
         return True
 
 

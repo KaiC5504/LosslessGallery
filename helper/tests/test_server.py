@@ -37,6 +37,7 @@ class FakeEncoder:
         self.started = threading.Event()
         self.fail: Exception | None = None
         self.report_progress: list[float] = []
+        self.report_stages: list[str] = []
         self.spin_until_stopped = False
         self.calls: list[tuple] = []
         self.stopped = threading.Event()
@@ -44,18 +45,21 @@ class FakeEncoder:
         self.max_active = 0
         self._lock = threading.Lock()
 
-    def __call__(self, src, dst, preset, encoder, full_speed, on_progress):
+    def __call__(self, src, dst, preset, encoder, full_speed, on_progress, on_stage):
         with self._lock:
             self._active += 1
             self.max_active = max(self.max_active, self._active)
         self.calls.append((src.name, preset, encoder, full_speed))
         try:
             self.started.set()
+            for stage in self.report_stages:
+                on_stage(stage)
             for fraction in self.report_progress:
                 on_progress(fraction)
             if self.spin_until_stopped:
                 try:
                     while True:
+                        on_stage("encoding")
                         on_progress(0.1)
                         time.sleep(0.005)
                 except BaseException:
@@ -209,7 +213,7 @@ async def test_routes_need_a_valid_token(client, env, headers):
 async def test_a_removed_device_loses_access(client, env):
     auth = await pair(client, env, "iPhone")
     assert (await client.get("/v1/status", headers=auth)).status == 200
-    env.devices.remove("iPhone")
+    env.devices.remove(env.devices.devices()[0].id)
     assert (await client.get("/v1/status", headers=auth)).status == 401
 
 
@@ -455,6 +459,7 @@ async def test_one_encode_runs_at_a_time_in_the_order_they_were_queued(client, a
 
 async def test_progress_and_state_follow_the_encoder(client, auth, env):
     env.encoder.gate.clear()
+    env.encoder.report_stages = ["encoding"]
     env.encoder.report_progress = [0.25, 0.5]
     payload = b"progress"
     job_id = await upload_all(client, auth, payload)
@@ -464,7 +469,35 @@ async def test_progress_and_state_follow_the_encoder(client, auth, env):
     body = await (await client.get(f"/v1/jobs/{job_id}", headers=auth)).json()
     assert (body["state"], body["progress"]) == ("encoding", 0.5)
 
-    env.encoder.report_progress = []
+    env.encoder.gate.set()
+    await wait_for_state(client, auth, job_id, "done")
+
+
+async def test_the_scoring_state_comes_from_the_stage_hook_not_from_progress(client, auth, env):
+    env.encoder.gate.clear()
+    env.encoder.report_stages = ["encoding", "scoring"]
+    payload = b"score me"
+    job_id = await upload_all(client, auth, payload)
+    await complete(client, auth, job_id, payload)
+    await asyncio.to_thread(env.encoder.started.wait, 5)
+    await asyncio.sleep(0.05)
+    body = await (await client.get(f"/v1/jobs/{job_id}", headers=auth)).json()
+    assert body["state"] == "scoring"
+
+    env.encoder.gate.set()
+    await wait_for_state(client, auth, job_id, "done")
+
+
+async def test_a_retry_attempt_goes_back_to_encoding_with_zero_progress(client, auth, env):
+    env.encoder.gate.clear()
+    env.encoder.report_stages = ["encoding", "scoring", "encoding"]
+    payload = b"retry"
+    job_id = await upload_all(client, auth, payload)
+    await complete(client, auth, job_id, payload)
+    await asyncio.to_thread(env.encoder.started.wait, 5)
+    await asyncio.sleep(0.05)
+    body = await (await client.get(f"/v1/jobs/{job_id}", headers=auth)).json()
+    assert (body["state"], body["progress"]) == ("encoding", 0.0)
     env.encoder.gate.set()
     await wait_for_state(client, auth, job_id, "done")
 
@@ -694,13 +727,64 @@ def test_old_work_folders_are_purged_at_start_up(tmp_path):
     assert revived.get(fresh.id) is not None
 
 
-def test_a_job_folder_without_a_readable_state_is_ignored(tmp_path):
-    folder = tmp_path / str(uuid.uuid4())
-    folder.mkdir()
-    (folder / "state.json").write_text("{ nope")
+def test_start_up_removes_folders_that_have_no_live_state_at_once(tmp_path):
+    stateless = tmp_path / str(uuid.uuid4())
+    stateless.mkdir()
+    (stateless / "source.mov").write_bytes(b"private bytes")
+    unreadable = tmp_path / str(uuid.uuid4())
+    unreadable.mkdir()
+    (unreadable / "state.json").write_text("{ nope")
+    (unreadable / "source.mov").write_bytes(b"private bytes")
+    foreign = tmp_path / "not-a-job"
+    foreign.mkdir()
+    (foreign / "keep.txt").write_text("mine")
+    live = jobs.JobStore(tmp_path).create(str(uuid.uuid4()), ".mov", 5, "balanced")
+
     store = jobs.JobStore(tmp_path)
     store.load()
-    assert store.get(folder.name) is None
+
+    assert not stateless.exists()
+    assert not unreadable.exists()
+    assert (foreign / "keep.txt").exists()
+    assert store.get(live.id) is not None
+
+
+def test_a_discarded_job_has_no_state_file_and_is_never_saved_again(tmp_path):
+    store = jobs.JobStore(tmp_path)
+    job = store.create(str(uuid.uuid4()), ".mov", 5, "balanced")
+    store.discard(job)
+    assert not job.state_path.exists()
+    assert store.get(job.id) is None
+    job.state = "done"
+    store.save(job)
+    assert not job.state_path.exists()
+
+
+def test_a_job_deleted_while_encoding_is_swept_at_the_next_start_even_if_the_helper_died(tmp_path):
+    store = jobs.JobStore(tmp_path)
+    job = store.create(str(uuid.uuid4()), ".mov", 5, "balanced")
+    job.state = "encoding"
+    store.save(job)
+    store.discard(job)
+    job.source_path.write_bytes(b"private bytes")
+
+    revived = jobs.JobStore(tmp_path)
+    revived.load()
+    assert not job.dir.exists()
+    assert revived.get(job.id) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to delete an open file")
+def test_a_folder_that_could_not_be_removed_is_removed_by_a_second_attempt(tmp_path):
+    store = jobs.JobStore(tmp_path)
+    job = store.create(str(uuid.uuid4()), ".mov", 5, "balanced")
+    store.discard(job)
+    with open(job.source_path, "rb"):
+        store.remove_folder(job)
+        assert job.dir.exists()
+        assert not job.state_path.exists()
+    store.remove_folder(job)
+    assert not job.dir.exists()
 
 
 async def test_the_tls_server_is_pinned_by_fingerprint(tmp_path, env):
@@ -724,3 +808,138 @@ async def test_the_tls_server_is_pinned_by_fingerprint(tmp_path, env):
                 await session.get(f"https://127.0.0.1:{port}/v1/status")
     finally:
         await runner.cleanup()
+
+
+async def wait_until(condition, timeout=5):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if condition():
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError("condition never became true")
+
+
+async def test_delete_while_complete_is_hashing_means_the_job_never_runs(client, auth, env, monkeypatch):
+    real = jobs.sha256_of_file
+    hashing, release = threading.Event(), threading.Event()
+
+    def hold_the_source_open(path):
+        with open(path, "rb"):
+            hashing.set()
+            assert release.wait(10)
+        return real(path)
+
+    monkeypatch.setattr(jobs, "sha256_of_file", hold_the_source_open)
+    payload = b"private video"
+    job_id = await upload_all(client, auth, payload)
+    task = asyncio.create_task(complete(client, auth, job_id, payload))
+    assert await asyncio.to_thread(hashing.wait, 5)
+
+    assert (await client.delete(f"/v1/jobs/{job_id}", headers=auth)).status == 200
+    assert not (env.work / job_id / "state.json").exists()
+
+    release.set()
+    assert (await task).status == 404
+    await wait_until(lambda: not (env.work / job_id).exists())
+    assert env.encoder.calls == []
+    assert env.runner.busy is False
+    assert (await client.get(f"/v1/jobs/{job_id}", headers=auth)).status == 404
+
+
+async def test_delete_during_an_upload_removes_everything_when_the_upload_ends(client, auth, env):
+    job_id, _ = await create_job(client, auth, 100)
+    first_sent, release = asyncio.Event(), asyncio.Event()
+
+    async def body():
+        yield b"a" * 40
+        first_sent.set()
+        await release.wait()
+        yield b"b" * 10
+
+    task = asyncio.create_task(put(client, auth, job_id, body(), 0))
+    await first_sent.wait()
+    await asyncio.sleep(0.2)
+
+    assert (await client.delete(f"/v1/jobs/{job_id}", headers=auth)).status == 200
+    assert not (env.work / job_id / "state.json").exists()
+
+    release.set()
+    assert (await task).status == 404
+    await wait_until(lambda: not (env.work / job_id).exists())
+    assert (await client.get(f"/v1/jobs/{job_id}", headers=auth)).status == 404
+
+
+async def test_delete_during_a_download_removes_everything_when_the_download_ends(client, auth, env):
+    payload = b"v" * (48 * 1024 * 1024)
+    job_id, done = await run_to_done(client, auth, payload)
+    assert done["state"] == "done"
+
+    response = await client.get(f"/v1/jobs/{job_id}/result", headers=auth)
+    first = await response.content.read(1024)
+    assert (await client.delete(f"/v1/jobs/{job_id}", headers=auth)).status == 200
+    assert not (env.work / job_id / "state.json").exists()
+
+    rest = await response.content.read()
+    assert len(first) + len(rest) == len(payload)
+    await wait_until(lambda: not (env.work / job_id).exists())
+    assert (await client.get(f"/v1/jobs/{job_id}/result", headers=auth)).status == 404
+
+
+async def test_a_deleted_job_is_never_saved_again_by_the_worker(client, auth, env):
+    env.encoder.gate.clear()
+    payload = b"going away"
+    job_id = await upload_all(client, auth, payload)
+    await complete(client, auth, job_id, payload)
+    await asyncio.to_thread(env.encoder.started.wait, 5)
+
+    assert (await client.delete(f"/v1/jobs/{job_id}", headers=auth)).status == 200
+    assert not (env.work / job_id / "state.json").exists()
+    env.encoder.gate.set()
+    await wait_until(lambda: not (env.work / job_id).exists())
+    assert env.runner.busy is False
+
+
+@pytest.mark.parametrize("failure", [None, HelperError("It failed.")])
+async def test_a_state_file_that_cannot_be_written_does_not_kill_the_worker(client, auth, env, monkeypatch, failure):
+    env.encoder.fail = failure
+    payload = b"disk full"
+    job_id = await upload_all(client, auth, payload)
+    real_save = env.store.save
+
+    def disk_full(job):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(env.store, "save", disk_full)
+    await complete(client, auth, job_id, payload)
+    body = await wait_for_state(client, auth, job_id, "done", "failed")
+    assert body["state"] == ("failed" if failure else "done")
+    await wait_until(lambda: env.runner.busy is False)
+
+    monkeypatch.setattr(env.store, "save", real_save)
+    env.encoder.fail = None
+    _, second = await run_to_done(client, auth, b"next one")
+    assert second["state"] == "done"
+    assert env.runner.busy is False
+
+
+async def test_a_failure_while_cleaning_up_after_a_deleted_job_does_not_kill_the_worker(
+    client, auth, env, monkeypatch
+):
+    env.encoder.spin_until_stopped = True
+    payload = b"first"
+    first = await upload_all(client, auth, payload)
+    await complete(client, auth, first, payload)
+    await wait_for_state(client, auth, first, "encoding")
+    real_remove = env.store.remove_folder
+
+    def broken(job):
+        raise PermissionError("antivirus has it")
+
+    monkeypatch.setattr(env.store, "remove_folder", broken)
+    env.encoder.spin_until_stopped = False
+    assert (await client.delete(f"/v1/jobs/{first}", headers=auth)).status == 200
+    await wait_until(lambda: env.runner.busy is False)
+
+    monkeypatch.setattr(env.store, "remove_folder", real_remove)
+    _, second = await run_to_done(client, auth, b"second")
+    assert second["state"] == "done"

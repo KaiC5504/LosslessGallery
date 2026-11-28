@@ -3,6 +3,7 @@ import hmac
 import json
 import re
 import sys
+import threading
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -75,13 +76,15 @@ def test_tokens_are_64_hex_characters_and_never_repeat():
 def test_a_device_token_is_stored_only_as_a_hash(tmp_path):
     store = pairing.DeviceStore(tmp_path / "devices.json")
     token = pairing.new_token()
-    store.add("Kai's iPhone", token)
+    device = store.add("Kai's iPhone", token)
 
     raw = (tmp_path / "devices.json").read_text()
     assert token not in raw
     entry = json.loads(raw)[0]
     assert entry["token_sha256"] == hashlib.sha256(token.encode()).hexdigest()
     assert entry["name"] == "Kai's iPhone"
+    assert entry["id"] == device.id
+    assert re.fullmatch(r"[0-9a-f]{8}", device.id)
     assert datetime.fromisoformat(entry["created"]).tzinfo is not None
 
 
@@ -105,23 +108,56 @@ def test_tokens_are_compared_in_constant_time(tmp_path, monkeypatch):
     assert calls
 
 
-def test_pairing_the_same_name_again_replaces_the_old_token(tmp_path):
+def test_two_phones_with_the_same_name_both_stay_paired(tmp_path):
     store = pairing.DeviceStore(tmp_path / "devices.json")
-    old, new = pairing.new_token(), pairing.new_token()
-    store.add("iPhone", old)
-    store.add("iPhone", new)
-    assert store.verify(old) is None
-    assert store.verify(new) == "iPhone"
-    assert [d.name for d in store.devices()] == ["iPhone"]
+    first, second = pairing.new_token(), pairing.new_token()
+    a = store.add("iPhone", first)
+    b = store.add("iPhone", second)
+    assert a.id != b.id
+    assert store.verify(first) == "iPhone"
+    assert store.verify(second) == "iPhone"
+    assert [d.id for d in store.devices()] == [a.id, b.id]
 
 
-def test_removing_a_device_revokes_its_token_and_other_stores_see_it(tmp_path):
+def test_removing_one_of_two_same_named_devices_by_id_revokes_only_that_one(tmp_path):
+    store = pairing.DeviceStore(tmp_path / "devices.json")
+    first, second = pairing.new_token(), pairing.new_token()
+    a = store.add("iPhone", first)
+    store.add("iPhone", second)
+    assert store.remove(a.id) is True
+    assert store.remove(a.id) is False
+    assert store.verify(first) is None
+    assert store.verify(second) == "iPhone"
+
+
+def test_find_matches_an_id_first_and_otherwise_every_device_with_that_name(tmp_path):
+    store = pairing.DeviceStore(tmp_path / "devices.json")
+    a = store.add("iPhone", pairing.new_token())
+    b = store.add("iPhone", pairing.new_token())
+    c = store.add("iPad", pairing.new_token())
+    assert [d.id for d in store.find(a.id)] == [a.id]
+    assert [d.id for d in store.find("iPhone")] == [a.id, b.id]
+    assert [d.id for d in store.find("iPad")] == [c.id]
+    assert store.find("nothing") == []
+
+
+def test_entries_from_before_ids_existed_get_a_stable_id(tmp_path):
+    path = tmp_path / "devices.json"
+    token = pairing.new_token()
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    path.write_text(json.dumps([{"name": "Old", "token_sha256": digest, "created": "2026-11-28T12:00:00+00:00"}]))
+    store = pairing.DeviceStore(path)
+    assert store.devices()[0].id == digest[:8]
+    assert store.verify(token) == "Old"
+    assert store.remove(digest[:8]) is True
+
+
+def test_other_stores_see_a_removal(tmp_path):
     path = tmp_path / "devices.json"
     server_side, cli_side = pairing.DeviceStore(path), pairing.DeviceStore(path)
     token = pairing.new_token()
-    server_side.add("iPhone", token)
-    assert cli_side.remove("iPhone") is True
-    assert cli_side.remove("iPhone") is False
+    device = server_side.add("iPhone", token)
+    assert cli_side.remove(device.id) is True
     assert server_side.verify(token) is None
     assert not server_side.devices()
 
@@ -214,3 +250,61 @@ def test_the_config_folder_follows_the_platform(monkeypatch, tmp_path):
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
     assert pairing.config_dir() == tmp_path / "LosslessGallery" / "helper"
+
+
+def test_a_used_code_cannot_come_back_when_pair_and_serve_overlap(tmp_path):
+    path = tmp_path / "codes.json"
+    clock = Clock()
+    code_a = pairing.PairingCodes(path, clock).issue()
+
+    pair_side, server_side = pairing.PairingCodes(path, clock), pairing.PairingCodes(path, clock)
+    loaded, go = threading.Event(), threading.Event()
+    real_save = pair_side._save
+
+    def slow_save(codes):
+        loaded.set()
+        go.wait(5)
+        real_save(codes)
+
+    pair_side._save = slow_save
+    issuing = threading.Thread(target=pair_side.issue)
+    issuing.start()
+    assert loaded.wait(5)
+
+    consumed = []
+    consuming = threading.Thread(target=lambda: consumed.append(server_side.consume(code_a)))
+    consuming.start()
+    consuming.join(0.5)
+    assert consuming.is_alive(), "consume must wait for the other process to finish its write"
+
+    go.set()
+    issuing.join(5)
+    consuming.join(5)
+    assert consumed == [True]
+    assert server_side.consume(code_a) is False
+
+
+def test_the_device_file_is_locked_the_same_way(tmp_path):
+    path = tmp_path / "devices.json"
+    adder, remover = pairing.DeviceStore(path), pairing.DeviceStore(path)
+    keep = adder.add("keep", pairing.new_token())
+    loaded, go = threading.Event(), threading.Event()
+    real_save = adder._save
+
+    def slow_save(entries):
+        loaded.set()
+        go.wait(5)
+        real_save(entries)
+
+    adder._save = slow_save
+    adding = threading.Thread(target=lambda: adder.add("new", pairing.new_token()))
+    adding.start()
+    assert loaded.wait(5)
+    removing = threading.Thread(target=lambda: remover.remove(keep.id))
+    removing.start()
+    removing.join(0.5)
+    assert removing.is_alive()
+    go.set()
+    adding.join(5)
+    removing.join(5)
+    assert [d.name for d in adder.devices()] == ["new"]

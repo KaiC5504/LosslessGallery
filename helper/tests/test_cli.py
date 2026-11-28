@@ -87,18 +87,47 @@ def test_pair_without_a_network_address_explains(tmp_path, capsys, monkeypatch):
     assert "--host" in capsys.readouterr().err
 
 
-def test_devices_lists_and_removes(tmp_path, capsys):
+def test_devices_lists_ids_names_and_times(tmp_path, capsys):
     store = cli.pairing.DeviceStore(tmp_path / "devices.json")
     assert cli.main(["devices", "--config-dir", str(tmp_path)]) == 0
     assert "No device is paired" in capsys.readouterr().out
 
-    store.add("Kai iPhone", "t" * 64)
+    device = store.add("Kai iPhone", "t" * 64)
     assert cli.main(["devices", "--config-dir", str(tmp_path)]) == 0
-    assert "Kai iPhone" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert device.id in out
+    assert "Kai iPhone" in out
+    assert device.created in out
 
+
+def test_devices_remove_by_id(tmp_path, capsys):
+    store = cli.pairing.DeviceStore(tmp_path / "devices.json")
+    keep = store.add("iPhone", "a" * 64)
+    drop = store.add("iPhone", "b" * 64)
+    assert cli.main(["devices", "--config-dir", str(tmp_path), "--remove", drop.id]) == 0
+    assert [d.id for d in store.devices()] == [keep.id]
+    assert drop.id in capsys.readouterr().out
+
+
+def test_devices_remove_by_a_unique_name(tmp_path):
+    store = cli.pairing.DeviceStore(tmp_path / "devices.json")
+    store.add("Kai iPhone", "a" * 64)
     assert cli.main(["devices", "--config-dir", str(tmp_path), "--remove", "Kai iPhone"]) == 0
     assert store.devices() == []
-    assert cli.main(["devices", "--config-dir", str(tmp_path), "--remove", "Kai iPhone"]) == 1
+
+
+def test_devices_remove_by_a_shared_name_lists_the_ids_and_removes_nothing(tmp_path, capsys):
+    store = cli.pairing.DeviceStore(tmp_path / "devices.json")
+    first = store.add("iPhone", "a" * 64)
+    second = store.add("iPhone", "b" * 64)
+    assert cli.main(["devices", "--config-dir", str(tmp_path), "--remove", "iPhone"]) == 1
+    err = capsys.readouterr().err
+    assert first.id in err and second.id in err
+    assert len(store.devices()) == 2
+
+
+def test_devices_remove_of_nothing_is_an_error(tmp_path, capsys):
+    assert cli.main(["devices", "--config-dir", str(tmp_path), "--remove", "ghost"]) == 1
     assert "No paired device" in capsys.readouterr().err
 
 
@@ -165,3 +194,41 @@ def test_serve_without_a_network_address_explains(tmp_path, capsys, monkeypatch,
     monkeypatch.setattr(cli.netcheck, "lan_addresses", lambda: [])
     assert cli.main(["serve", "--config-dir", str(tmp_path)]) == 1
     assert "Wi-Fi" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("host", ["8.8.8.8", "::1", "fe80::1", "fd12::1", "127.0.0.1", "pc.local", "0.0.0.0"])
+def test_pair_only_advertises_a_private_ipv4_address(tmp_path, capsys, lan, host):
+    assert cli.main(["pair", "--config-dir", str(tmp_path), "--host", host]) == 1
+    assert "private IPv4" in capsys.readouterr().err
+    assert not lan
+
+
+@pytest.mark.parametrize("host", ["8.8.8.8", "fe80::1", "127.0.0.1", "pc.local"])
+def test_serve_refuses_a_bad_host_even_with_other_binds(tmp_path, capsys, lan, fake_serve, host):
+    assert cli.main(["serve", "--config-dir", str(tmp_path), "--host", host]) == 1
+    assert "private IPv4" in capsys.readouterr().err
+    assert not fake_serve
+
+
+def test_loopback_is_advertised_only_together_with_a_loopback_bind(tmp_path, capsys, lan, fake_serve):
+    args = ["serve", "--config-dir", str(tmp_path), "--host", "127.0.0.1"]
+    assert cli.main([*args, "--bind", "192.168.1.20"]) == 1
+    assert cli.main([*args, "--bind", "127.0.0.1"]) == 0
+    assert lan[0]["host"] == "127.0.0.1"
+
+
+def test_a_host_the_helper_is_not_listening_on_is_a_warning(tmp_path, capsys, lan, fake_serve):
+    assert cli.main(["serve", "--config-dir", str(tmp_path), "--host", "10.9.9.9", "--bind", "192.168.1.20"]) == 0
+    err = capsys.readouterr().err
+    assert "10.9.9.9" in err and "192.168.1.20" in err
+    assert lan[0]["host"] == "10.9.9.9"
+
+
+def test_a_host_the_helper_listens_on_is_not_a_warning(tmp_path, capsys, lan, fake_serve):
+    assert cli.main(["serve", "--config-dir", str(tmp_path), "--host", "10.0.0.4"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_pair_warns_when_the_host_is_not_an_address_of_this_pc(tmp_path, capsys, lan):
+    assert cli.main(["pair", "--config-dir", str(tmp_path), "--host", "10.9.9.9"]) == 0
+    assert "10.9.9.9" in capsys.readouterr().err

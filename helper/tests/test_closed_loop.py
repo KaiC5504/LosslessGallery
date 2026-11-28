@@ -98,6 +98,27 @@ def test_first_attempt_that_meets_the_target_is_returned_as_is(rig):
     assert rig.leftovers() == []
 
 
+def test_each_attempt_announces_encoding_then_scoring(rig):
+    rig.scores = [short(), good()]
+    stages = []
+    encode_to_target(rig.src, rig.dst, "balanced", on_stage=stages.append)
+    assert stages == ["encoding", "scoring", "encoding", "scoring"]
+
+
+def test_a_stage_hook_that_raises_stops_the_encode_and_cleans_up(rig):
+    class Stop(Exception):
+        pass
+
+    def hook(stage):
+        if stage == "scoring":
+            raise Stop
+
+    with pytest.raises(Stop):
+        encode_to_target(rig.src, rig.dst, "balanced", on_stage=hook)
+    assert rig.leftovers() == []
+    assert not rig.dst.exists()
+
+
 def test_missing_the_target_lowers_the_quality_number_by_three(rig):
     rig.scores = [short(), good()]
     report = encode_to_target(rig.src, rig.dst, "balanced")

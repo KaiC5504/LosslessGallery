@@ -113,6 +113,12 @@ def _lock(request: web.Request, job: jobs.Job) -> asyncio.Lock:
     return request.app[CONTEXT].locks.setdefault(job.id, asyncio.Lock())
 
 
+def _gone(request: web.Request, job: jobs.Job) -> ApiError:
+    """The phone deleted the job while this request was using it: finish removing what it left behind."""
+    request.app[CONTEXT].store.remove_folder(job)
+    return ApiError(404, "The helper has no such job.")
+
+
 def _extension(filename: object) -> str | None:
     if not isinstance(filename, str):
         return None
@@ -180,6 +186,8 @@ async def upload(request: web.Request) -> web.Response:
     offset = int(raw_offset)
 
     async with _lock(request, job):
+        if job.deleted:
+            raise ApiError(404, "The helper has no such job.")
         if job.state != jobs.RECEIVING:
             raise ApiError(409, "This job is no longer receiving its video.", received=job.received)
         if offset != job.received:
@@ -199,7 +207,10 @@ async def upload(request: web.Request) -> web.Response:
                     out.write(block)
                     total += len(block)
         finally:
-            job.received = job.source_path.stat().st_size
+            if not job.deleted:
+                job.received = job.source_path.stat().st_size
+    if job.deleted:
+        raise _gone(request, job)
     if overflow:
         raise ApiError(409, "This would be more bytes than the video has.", received=job.received)
     return web.json_response({"received": job.received})
@@ -214,13 +225,18 @@ async def complete(request: web.Request) -> web.Response:
     digest = digest.lower()
 
     async with _lock(request, job):
+        if job.deleted:
+            raise ApiError(404, "The helper has no such job.")
         if job.state != jobs.RECEIVING:
             if job.source_sha256 == digest:
                 return web.json_response({"state": "queued"})
             raise ApiError(409, "This video was already sent for conversion.", received=job.received)
         if job.received != job.size:
             raise ApiError(409, "The upload is not finished.", received=job.received)
-        if await asyncio.to_thread(jobs.sha256_of_file, job.source_path) != digest:
+        actual = await asyncio.to_thread(jobs.sha256_of_file, job.source_path)
+        if job.deleted:
+            raise _gone(request, job)
+        if actual != digest:
             job.source_path.write_bytes(b"")
             job.received = 0
             ctx.store.save(job)
@@ -234,19 +250,36 @@ async def job_status(request: web.Request) -> web.Response:
     return web.json_response(_job(request).status())
 
 
+class _Download(web.FileResponse):
+    """The result file; if the phone deletes the job mid-download, the folder goes once the file is closed."""
+
+    def __init__(self, job: jobs.Job, store: jobs.JobStore):
+        super().__init__(job.result_path, headers={"Content-Type": "video/mp4"})
+        self._job = job
+        self._store = store
+
+    async def prepare(self, request: web.BaseRequest):
+        try:
+            return await super().prepare(request)
+        finally:
+            if self._job.deleted:
+                self._store.remove_folder(self._job)
+
+
 async def result(request: web.Request) -> web.StreamResponse:
     job = _job(request)
     if job.state != jobs.DONE:
         raise ApiError(409, "The converted video is not ready.")
-    return web.FileResponse(job.result_path, headers={"Content-Type": "video/mp4"})
+    return _Download(job, request.app[CONTEXT].store)
 
 
 async def delete_job(request: web.Request) -> web.Response:
     ctx = request.app[CONTEXT]
     job = _job(request)
-    ctx.store.forget(job)
+    ctx.store.discard(job)
     ctx.locks.pop(job.id, None)
-    if not ctx.runner.cancel(job.id):
+    # Checked after the job is marked deleted: a worker that finishes later sees the mark and removes the folder.
+    if not ctx.runner.holds(job.id):
         await asyncio.to_thread(ctx.store.remove_folder, job)
     return web.json_response({})
 

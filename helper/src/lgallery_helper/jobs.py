@@ -8,7 +8,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
 from .encode import EncodeReport, UnsupportedInput
@@ -27,6 +27,7 @@ RECEIVING, QUEUED, ENCODING, SCORING, DONE, FAILED = (
 )
 _UNFINISHED = (QUEUED, ENCODING, SCORING)
 RESTART_ERROR = "The helper restarted during this job."
+UNEXPECTED_ERROR = "The helper hit an unexpected problem while converting this video."
 
 
 def free_bytes(path: Path) -> int:
@@ -75,6 +76,8 @@ class Job:
     vmaf_mean: float | None = None
     vmaf_p1: float | None = None
     error: str | None = None
+    # Set the moment the phone deletes the job; from then on nothing may write its state again.
+    deleted: bool = field(default=False, repr=False)
 
     @property
     def source_path(self) -> Path:
@@ -120,15 +123,19 @@ class JobStore:
 
     def _load_folder(self, folder: Path) -> None:
         state_file = folder / "state.json"
-        stamp = state_file.stat().st_mtime if state_file.exists() else folder.stat().st_mtime
-        if self._now() - stamp > MAX_AGE_SECONDS:
+        if not state_file.exists():
+            # No state file means the job was deleted (or never got one): nobody can ask for it again.
+            shutil.rmtree(folder, ignore_errors=True)
+            return
+        if self._now() - state_file.stat().st_mtime > MAX_AGE_SECONDS:
             shutil.rmtree(folder, ignore_errors=True)
             return
         try:
             raw = json.loads(state_file.read_text(encoding="utf-8"))
-            known = {f.name for f in fields(Job)} - {"dir"}
+            known = {f.name for f in fields(Job)} - {"dir", "deleted"}
             job = Job(dir=folder, **{k: v for k, v in raw.items() if k in known})
         except (OSError, ValueError, TypeError):
+            shutil.rmtree(folder, ignore_errors=True)
             return
         if job.state == RECEIVING:
             job.received = job.source_path.stat().st_size if job.source_path.exists() else 0
@@ -157,20 +164,31 @@ class JobStore:
 
     def save(self, job: Job) -> None:
         data = asdict(job)
-        del data["dir"]
+        del data["dir"], data["deleted"]
         with self._lock:
+            if job.deleted:
+                return
             temp = job.state_path.with_name("state.json.tmp")
             temp.write_text(json.dumps(data), encoding="utf-8")
             os.replace(temp, job.state_path)
 
-    def forget(self, job: Job) -> None:
+    def discard(self, job: Job) -> None:
+        """Delete the job as far as the phone can tell: it stops existing and its state file goes.
+
+        Removing the state file is what makes the delete durable, so a crash before the
+        folder is gone cannot bring the job back at the next start.
+        """
         with self._lock:
+            job.deleted = True
             self._jobs.pop(job.id, None)
+            try:
+                job.state_path.unlink(missing_ok=True)
+            except OSError:
+                log.warning("could not remove the state file of deleted job %s", job.id)
 
     @staticmethod
     def remove_folder(job: Job) -> None:
-        # state.json goes first: if a file is still held open (a download in progress on
-        # Windows), the leftovers are then not mistaken for a live job at the next start.
+        """Best effort: on Windows a file still held open survives, so whoever held it calls this again."""
         job.state_path.unlink(missing_ok=True)
         shutil.rmtree(job.dir, ignore_errors=True)
 
@@ -192,7 +210,6 @@ class JobRunner:
         self.full_speed = full_speed
         self._queue: queue.Queue[Job | None] = queue.Queue()
         self._outstanding: set[str] = set()
-        self._cancelled: set[str] = set()
         self._stopping = False
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
@@ -213,45 +230,65 @@ class JobRunner:
             self._thread.join(timeout)
 
     def submit(self, job: Job) -> None:
+        if job.deleted:
+            return
         job.state, job.progress = QUEUED, 0.0
-        self.store.save(job)
+        self._save(job)
         with self._lock:
             self._outstanding.add(job.id)
         self._queue.put(job)
 
-    def cancel(self, job_id: str) -> bool:
-        """Mark a queued or running job as deleted; its folder is removed once the worker lets go of it."""
+    def holds(self, job_id: str) -> bool:
+        """True while the job is queued or running; the worker then removes the folder of a deleted job."""
         with self._lock:
-            if job_id in self._outstanding:
-                self._cancelled.add(job_id)
-                return True
-            return False
+            return job_id in self._outstanding
+
+    def _save(self, job: Job) -> None:
+        # A full disk must not take the worker down: the in-memory state stays right for the phone.
+        try:
+            self.store.save(job)
+        except OSError:
+            log.exception("could not save the state of job %s", job.id)
 
     def _work(self) -> None:
         while (job := self._queue.get()) is not None:
-            if not self._stopping and job.id not in self._cancelled:
-                self._run(job)
-            with self._lock:
-                self._outstanding.discard(job.id)
-                doomed = job.id in self._cancelled
-                self._cancelled.discard(job.id)
-            if doomed:
-                self.store.remove_folder(job)
+            try:
+                if not self._stopping and not job.deleted:
+                    self._run(job)
+            except Exception:
+                log.exception("job %s failed unexpectedly", job.id)
+                self._fail(job, UNEXPECTED_ERROR)
+            finally:
+                with self._lock:
+                    self._outstanding.discard(job.id)
+                if job.deleted:
+                    try:
+                        self.store.remove_folder(job)
+                    except Exception:
+                        log.exception("could not remove the folder of deleted job %s", job.id)
             if self._stopping:
                 return
 
     def _run(self, job: Job) -> None:
-        def on_progress(fraction: float) -> None:
-            if self._stopping or job.id in self._cancelled:
+        def stop_if_asked() -> None:
+            if self._stopping or job.deleted:
                 raise Cancelled
+
+        def on_stage(stage: str) -> None:
+            stop_if_asked()
+            job.state = SCORING if stage == "scoring" else ENCODING
+            job.progress = 1.0 if stage == "scoring" else 0.0
+
+        def on_progress(fraction: float) -> None:
+            stop_if_asked()
             job.progress = fraction
-            job.state = SCORING if fraction >= 1.0 else ENCODING
 
         job.state = ENCODING
-        self.store.save(job)
+        self._save(job)
         try:
             report = self.encode(
-                job.source_path, job.result_path, job.preset, self.encoder_name, self.full_speed, on_progress
+                job.source_path, job.result_path, job.preset, self.encoder_name, self.full_speed,
+                on_progress, on_stage,
             )
             job.result_sha256 = sha256_of_file(job.result_path)
         except Cancelled:
@@ -262,14 +299,14 @@ class JobRunner:
             self._fail(job, str(exc))
         except Exception:
             log.exception("job %s failed unexpectedly", job.id)
-            self._fail(job, "The helper hit an unexpected problem while converting this video.")
+            self._fail(job, UNEXPECTED_ERROR)
         else:
             job.result_size, job.encoder, job.quality = report.size, report.encoder, report.quality
             job.met_target, job.vmaf_mean, job.vmaf_p1 = report.met_target, report.vmaf_mean, report.vmaf_p1
             job.state, job.progress = DONE, 1.0
             job.source_path.unlink(missing_ok=True)
-            self.store.save(job)
+            self._save(job)
 
     def _fail(self, job: Job, message: str) -> None:
         job.state, job.error = FAILED, message
-        self.store.save(job)
+        self._save(job)

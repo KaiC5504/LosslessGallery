@@ -155,6 +155,7 @@ class _Job:
     threads: int
     full_speed: bool
     on_progress: Callable[[float], None] | None
+    on_stage: Callable[[str], None] | None
     started: float
 
 
@@ -169,6 +170,8 @@ def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
             attempt += 1
             part = dst.with_name(f".{dst.stem}.attempt{attempt}{dst.suffix}")
             attempt_files.append(part)
+            if job.on_stage:
+                job.on_stage("encoding")
             _run_encode(
                 build_command(job.tools, job.info, job.src, part, encoder, quality, job.threads),
                 job.info.duration, popen_kwargs, job.on_progress,
@@ -179,6 +182,8 @@ def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
                     f"The encoded video has {frames} frames but the original has {job.info.frame_count}; "
                     "the result was discarded."
                 )
+            if job.on_stage:
+                job.on_stage("scoring")
             result = vmaf.score(job.tools, part, job.src, job.threads, full_speed=job.full_speed)
             met = result.mean >= job.target.vmaf_mean and result.p1 >= job.target.vmaf_p1
             if met or attempt == MAX_ATTEMPTS or quality <= QUALITY_FLOOR:
@@ -209,11 +214,14 @@ def encode_to_target(
     encoder: str = "auto",
     full_speed: bool = False,
     on_progress: Callable[[float], None] | None = None,
+    on_stage: Callable[[str], None] | None = None,
 ) -> EncodeReport:
     """Encode `src` to AV1 at `dst`, lowering the quality number until VMAF meets the preset.
 
     With encoder="auto" an encoder whose encode fails hands over to the next usable one; a
-    named encoder never does. `on_progress` gets 0..1 for the encode of the attempt in progress.
+    named encoder never does. `on_progress` gets 0..1 for the encode of the attempt in progress;
+    `on_stage` gets "encoding" as each attempt starts and "scoring" before each quality check.
+    An exception raised by either callback stops the work and propagates.
     """
     src, dst = Path(src), Path(dst)
     if preset not in TARGETS:
@@ -232,7 +240,7 @@ def encode_to_target(
     job = _Job(
         tools=tools, info=info, src=src, dst=dst, target=TARGETS[preset], preset=preset,
         threads=worker_threads(full_speed), full_speed=full_speed, on_progress=on_progress,
-        started=time.monotonic(),
+        on_stage=on_stage, started=time.monotonic(),
     )
     for name in candidates[:-1]:
         try:

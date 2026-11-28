@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import ipaddress
 import json
 import logging
 import socket
@@ -50,7 +51,9 @@ def _parser() -> argparse.ArgumentParser:
     commands.add_parser("pair", parents=[common, network], help="show a new QR code for pairing an iPhone")
 
     devices = commands.add_parser("devices", parents=[common], help="list the paired iPhones")
-    devices.add_argument("--remove", metavar="NAME", help="forget a paired iPhone; its token stops working")
+    devices.add_argument(
+        "--remove", metavar="ID", help="forget a paired iPhone by its id (or its name, if only one has it); its token stops working"
+    )
     return parser
 
 
@@ -83,18 +86,42 @@ def _certificate(config: Path, addresses: list[str]) -> pairing.CertInfo:
     return pairing.ensure_certificate(config, socket.gethostname(), addresses)
 
 
+def _check_host(host: str, binds: list[str] | None) -> None:
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if isinstance(address, ipaddress.IPv4Address):
+        if netcheck.is_private_address(host):
+            return
+        if address.is_loopback and any(netcheck.is_allowed_peer(b) and ipaddress.ip_address(b).is_loopback for b in binds or []):
+            return
+    raise HelperError(f"--host must be a private IPv4 address of this PC such as 192.168.1.20, not '{host}'.")
+
+
 def _advertised_host(args: argparse.Namespace, candidates: list[str]) -> str:
     if args.host:
-        _check_private([args.host], "The host")
+        _check_host(args.host, getattr(args, "bind", None))
         return args.host
     if not candidates:
         raise HelperError("This PC has no private network address. Connect to your Wi-Fi, or pass --host.")
     return candidates[0]
 
 
+def _warn_if_unreachable(args: argparse.Namespace, listening: list[str]) -> None:
+    if args.host and args.host not in listening:
+        print(
+            f"warning: {args.host} is not one of this PC's addresses the helper listens on "
+            f"({', '.join(listening) or 'none'}); the phone may not reach it.",
+            file=sys.stderr,
+        )
+
+
 def _pair(args: argparse.Namespace) -> None:
     config = args.config_dir or pairing.config_dir()
-    host = _advertised_host(args, netcheck.lan_addresses())
+    lan = netcheck.lan_addresses()
+    host = _advertised_host(args, lan)
+    _warn_if_unreachable(args, lan)
     cert = _certificate(config, [host])
     code = pairing.PairingCodes(config / "pairing-codes.json").issue()
     _show_qr(host, args.port, cert, code, socket.gethostname())
@@ -103,15 +130,22 @@ def _pair(args: argparse.Namespace) -> None:
 def _devices(args: argparse.Namespace) -> None:
     store = pairing.DeviceStore((args.config_dir or pairing.config_dir()) / "devices.json")
     if args.remove:
-        if not store.remove(args.remove):
-            raise HelperError(f"No paired device is called '{args.remove}'.")
-        print(f"Removed {args.remove}.")
+        matches = store.find(args.remove)
+        if not matches:
+            raise HelperError(
+                f"No paired device has the id or name '{args.remove}'. Run `lgallery-helper devices` to see them."
+            )
+        if len(matches) > 1:
+            listed = "; ".join(f"{d.id} (paired {d.created})" for d in matches)
+            raise HelperError(f"More than one device is called '{args.remove}'. Remove one by its id: {listed}.")
+        store.remove(matches[0].id)
+        print(f"Removed {matches[0].name} ({matches[0].id}).")
         return
     paired = store.devices()
     if not paired:
         print("No device is paired. Run `lgallery-helper pair` to pair one.")
     for device in paired:
-        print(f"{device.name}  (paired {device.created})")
+        print(f"{device.id}  {device.name}  (paired {device.created})")
 
 
 def _serve(args: argparse.Namespace) -> None:
@@ -123,6 +157,7 @@ def _serve(args: argparse.Namespace) -> None:
         raise HelperError("This PC has no private network address. Connect to your Wi-Fi, or pass --bind.")
     _check_private(addresses, "The address")
     host = _advertised_host(args, addresses)
+    _warn_if_unreachable(args, addresses)
     name = socket.gethostname()
     cert = _certificate(config, sorted({*addresses, host}))
 
