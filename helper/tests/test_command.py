@@ -231,3 +231,40 @@ def test_a_real_encode_keeps_every_frame_time_of_a_variable_frame_timing_origina
     result = _frame_times(dst)
     assert len(result) == len(source)
     assert max(abs(a - b) for a, b in zip(result, source)) < 0.001
+
+
+def _has_x265() -> bool:
+    if FFMPEG is None:
+        return False
+    out = subprocess.run([FFMPEG, "-hide_banner", "-encoders"], capture_output=True, text=True).stdout
+    return " libx265 " in out
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not _has_x265(), reason="needs ffmpeg with libx265 to make an HLG original")
+@pytest.mark.parametrize("gpu_decode", [True, False], ids=["gpu decode", "cpu decode"])
+def test_a_real_ten_bit_hlg_original_stays_ten_bit_with_its_colour_tags(tmp_path, gpu_decode):
+    from lgallery_helper.encode import _run_encode
+    from lgallery_helper.ffmpeg import Tools as RealTools, _test_encode, find_tools, probe
+
+    if not _test_encode(RealTools(Path(FFMPEG), Path(FFPROBE)), "av1_nvenc"):
+        pytest.skip("needs a working av1_nvenc")
+    src, dst = tmp_path / "hlg.mov", tmp_path / "out.mp4"
+    subprocess.run(
+        [FFMPEG, "-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i",
+         "testsrc2=size=1280x720:rate=30:duration=2", "-c:v", "libx265", "-pix_fmt", "yuv420p10le",
+         "-x265-params", "log-level=error:colorprim=bt2020:transfer=arib-std-b67:colormatrix=bt2020nc:range=limited",
+         "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc", "-color_range", "tv",
+         "-tag:v", "hvc1", str(src)],
+        check=True,
+    )
+    info = probe(src)
+    assert (info.color_primaries, info.color_trc, info.colorspace) == ("bt2020", "arib-std-b67", "bt2020nc")
+
+    _run_encode(build_command(find_tools(), info, src, dst, "av1_nvenc", 31, 4, gpu_decode=gpu_decode), 2, {}, None)
+    out = probe(dst)
+    assert (out.video_codec, out.pix_fmt) == ("av1", "yuv420p10le")
+    assert (out.color_primaries, out.color_trc, out.colorspace, out.color_range) == (
+        "bt2020", "arib-std-b67", "bt2020nc", "tv"
+    )
+    assert out.frame_count == info.frame_count

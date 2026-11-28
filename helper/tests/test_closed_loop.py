@@ -535,7 +535,7 @@ class Quick:
                 out[q].append((path, start, length))
         return out
 
-    def _score(self, tools, samples, reference, threads, full_speed):
+    def _score(self, tools, samples, reference, threads, full_speed, before_each=None):
         self.stages_seen.append(self._stage())
         quality = int(samples[0][0].name[1:].split("-")[0])
         self.scored.append(quality)
@@ -574,11 +574,63 @@ def test_clearing_the_target_without_the_margin_is_not_enough(rig, monkeypatch):
     real_score = quick._score
     monkeypatch.setattr(
         encode.vmaf, "score_samples",
-        lambda tools, samples, *a: exact if samples[0][0].name.startswith("q29") else real_score(tools, samples, *a),
+        lambda tools, samples, *a, **k: exact if samples[0][0].name.startswith("q29") else real_score(tools, samples, *a),
     )
     rig.scores = [good()]
     quick_run(rig)
     assert rig.qualities() == [26]
+
+
+def test_at_the_presets_start_meeting_the_target_is_enough(rig, monkeypatch):
+    quick = Quick(rig, monkeypatch, edge=23)
+    exact = VmafScore(mean=BALANCED[0], p1=BALANCED[1], frames=100)
+    real_score = quick._score
+    monkeypatch.setattr(
+        encode.vmaf, "score_samples",
+        lambda tools, samples, *a, **k: exact if samples[0][0].name.startswith("q26") else real_score(tools, samples, *a),
+    )
+    rig.scores = [good()]
+    quick_run(rig)
+    assert rig.qualities() == [26]
+
+
+def test_a_stop_between_sample_encodes_stops_the_job(rig, monkeypatch):
+    class Stop(Exception):
+        pass
+
+    rig.duration = 600.0
+    monkeypatch.setattr(encode, "_sample_windows", lambda tools, src, duration: [(30.0, 3.0), (300.0, 3.0)])
+    calls = []
+
+    def on_progress(fraction):
+        calls.append(fraction)
+        if len(calls) >= 2:
+            raise Stop
+
+    with pytest.raises(Stop):
+        encode_to_target(rig.src, rig.dst, "balanced", on_progress=on_progress)
+    assert len(rig.commands) == 1 and "-ss" in rig.commands[0]
+    assert rig.leftovers() == []
+
+
+def test_the_quick_test_time_adds_up_over_every_encoder_tried(rig, monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(encode.time, "monotonic", lambda: clock[0])
+    quick = Quick(rig, monkeypatch, edge=40)
+    real_encode = quick._encode
+
+    def slow_encode(*args):
+        clock[0] += 5.0
+        return real_encode(*args)
+
+    monkeypatch.setattr(encode, "_encode_samples", slow_encode)
+    rig.usable = ["av1_nvenc", "libsvtav1"]
+    rig.fail_encoders = {"av1_nvenc"}
+    rig.scores = [good()]
+    report = quick_run(rig)
+    assert len(quick.encoded) == 2
+    assert report.encoder == "libsvtav1"
+    assert report.probe_seconds == pytest.approx(10.0)
 
 
 @pytest.mark.parametrize("where", ["score", "encode"])

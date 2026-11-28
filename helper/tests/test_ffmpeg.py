@@ -15,6 +15,45 @@ def test_missing_ffmpeg_says_what_to_install(monkeypatch, tmp_path):
         ffmpeg.find_tools()
 
 
+def _fake_ffmpeg_build(monkeypatch, keeps_frame_times: bool):
+    monkeypatch.setattr(ffmpeg, "_locate", lambda name: Path(name))
+    seen = []
+
+    def capture(cmd, what):
+        seen.append(cmd)
+        if "-filters" in cmd:
+            return subprocess.CompletedProcess(cmd, 0, " ... libvmaf  VV->V  Calculate the VMAF\n", "")
+        ok = keeps_frame_times or "demux" not in cmd
+        return subprocess.CompletedProcess(cmd, 0 if ok else 1, "", "" if ok else "Invalid encoder timebase")
+
+    monkeypatch.setattr(ffmpeg, "_capture", capture)
+    return seen
+
+
+def test_an_ffmpeg_older_than_6_1_is_refused_with_its_reason(monkeypatch):
+    _fake_ffmpeg_build(monkeypatch, keeps_frame_times=False)
+    with pytest.raises(ffmpeg.HelperError) as caught:
+        ffmpeg.find_tools()
+    assert str(caught.value) == ffmpeg.TOO_OLD
+    assert "6.1" in ffmpeg.TOO_OLD
+
+
+def test_a_current_ffmpeg_is_accepted_after_trying_the_frame_time_option(monkeypatch):
+    seen = _fake_ffmpeg_build(monkeypatch, keeps_frame_times=True)
+    assert ffmpeg.find_tools() == ffmpeg.Tools(Path("ffmpeg"), Path("ffprobe"))
+    assert any(list(ffmpeg.KEEP_FRAME_TIMES) == cmd[i:i + 2] for cmd in seen for i in range(len(cmd)))
+
+
+def test_the_encoder_self_test_uses_the_frame_time_option(monkeypatch):
+    seen = []
+    monkeypatch.setattr(
+        ffmpeg.subprocess, "run", lambda cmd, **kw: seen.append(cmd) or subprocess.CompletedProcess(cmd, 0)
+    )
+    assert ffmpeg._test_encode(ffmpeg.Tools(Path("ffmpeg"), Path("ffprobe")), "av1_nvenc")
+    cmd = seen[0]
+    assert cmd[cmd.index("-enc_time_base") + 1] == "demux"
+
+
 def test_probe_of_a_missing_file_names_it(tmp_path):
     with pytest.raises(ffmpeg.HelperError, match="missing.mp4"):
         ffmpeg.probe(tmp_path / "missing.mp4")

@@ -10,8 +10,8 @@ from pathlib import Path
 
 from . import vmaf
 from .ffmpeg import (
-    INPUT_FORMAT, NO_AV1_ENCODER, SOFTWARE_ENCODER, HelperError, MediaInfo, Tools, find_tools, probe,
-    usable_av1_encoders, video_packets,
+    INPUT_FORMAT, KEEP_FRAME_TIMES, NO_AV1_ENCODER, SOFTWARE_ENCODER, HelperError, MediaInfo, Tools, find_tools,
+    probe, usable_av1_encoders, video_packets,
 )
 from .priority import background_popen_kwargs, worker_threads
 
@@ -134,9 +134,7 @@ def _video_args(
         cmd += ["-vf", "scale_cuda=format=p010le"]
     else:
         cmd += ["-pix_fmt", "yuv420p10le" if encoder == "libsvtav1" else "p010le"]
-    # Without enc_time_base the encoder works on a 1/frame-rate grid, which moves every frame of
-    # a variable-frame-timing original by up to half a frame; the phone checks each frame's time.
-    cmd += ["-g", "300", "-fps_mode", "passthrough", "-enc_time_base", "demux"]
+    cmd += ["-g", "300", "-fps_mode", "passthrough", *KEEP_FRAME_TIMES]
     for flag, value in (
         ("-color_primaries", info.color_primaries),
         ("-color_trc", info.color_trc),
@@ -318,12 +316,19 @@ def _sample_windows(tools: Tools, src: Path, duration: float) -> list[tuple[floa
     return [(slot * length, length) for slot in sorted(chosen)]
 
 
+def _check_stop(job: _Job, fraction: float) -> None:
+    """Between samples: the progress callback is where a stop or a delete of the job surfaces."""
+    if job.on_progress:
+        job.on_progress(fraction)
+
+
 def _encode_samples(
     job: _Job, encoder: str, windows: list[tuple[float, float]], qualities: list[int], folder: Path
 ) -> dict[int, list[tuple[Path, float, float]]]:
     samples: dict[int, list[tuple[Path, float, float]]] = {q: [] for q in qualities}
     popen_kwargs = background_popen_kwargs(job.full_speed)
     for i, window in enumerate(windows):
+        _check_stop(job, i / len(windows))
         outputs = [(folder / f"q{q}-{i}.mp4", q) for q in qualities]
         cmd = sample_command(
             job.tools, job.info, job.src, window, outputs, encoder, job.threads, gpu_decode=job.gpu_decode
@@ -337,8 +342,9 @@ def _encode_samples(
 def _quick_start(job: _Job, encoder: str, start: int) -> int | None:
     """The start the samples point to, or None to keep the preset's start.
 
-    It is never more than one step above `start`, and it is the lowest value tried when even
-    that does not clear the target with margin. Not an attempt: nothing it makes is kept.
+    It goes one step above `start` only when the samples clear the target there with margin;
+    at `start` and below, meeting the target is enough. It is the lowest value tried when none
+    meets it. Not an attempt: nothing it makes is kept.
     """
     if job.info.duration < QUICK_MIN_DURATION:
         return None
@@ -348,15 +354,22 @@ def _quick_start(job: _Job, encoder: str, start: int) -> int | None:
         windows = _sample_windows(job.tools, job.src, job.info.duration)
         if not windows:
             return None
-        with tempfile.TemporaryDirectory(prefix=f".{job.dst.stem}.quick-", dir=job.dst.parent) as folder:
+        # A virus scanner may still hold a sample for a moment; a leftover folder must not fail the job.
+        with tempfile.TemporaryDirectory(
+            prefix=f".{job.dst.stem}.quick-", dir=job.dst.parent, ignore_cleanup_errors=True
+        ) as folder:
             job.announce("encoding")
             samples = _encode_samples(job, encoder, windows, qualities, Path(folder))
             job.announce("scoring")
             for quality in qualities:
-                result = vmaf.score_samples(job.tools, samples[quality], job.src, job.threads, job.full_speed)
+                result = vmaf.score_samples(
+                    job.tools, samples[quality], job.src, job.threads, job.full_speed,
+                    before_each=lambda: _check_stop(job, 1.0),
+                )
+                above = quality > start
                 if (
-                    result.mean >= job.target.vmaf_mean + QUICK_MARGIN_MEAN
-                    and result.p1 >= job.target.vmaf_p1 + QUICK_MARGIN_P1
+                    result.mean >= job.target.vmaf_mean + (QUICK_MARGIN_MEAN if above else 0)
+                    and result.p1 >= job.target.vmaf_p1 + (QUICK_MARGIN_P1 if above else 0)
                 ):
                     return quality
             return qualities[-1]
@@ -364,7 +377,8 @@ def _quick_start(job: _Job, encoder: str, start: int) -> int | None:
         log.warning("the quick test failed, so the encode starts from the preset's value: %s", exc)
         return None
     finally:
-        job.probe_seconds = time.monotonic() - began
+        # Summed over every encoder tried, like the attempts' times.
+        job.probe_seconds = (job.probe_seconds or 0.0) + time.monotonic() - began
 
 
 def _closed_loop(job: _Job, encoder: str) -> EncodeReport:

@@ -87,9 +87,13 @@ The gate runs found two bugs that the old helper also had:
   one cq 31 encode scored mean 71.29, worst 1% 0.00 that way, and 97.10 / 94.14 with frames
   paired by position. Such a clip "missed" every attempt and grew past its original (three
   encodes, cq 31, 25 and 19, 665 MB from 471 MB). VMAF now pairs frames by position
-  (`settb=1/30,setpts=N`, `shortest=1`), and a run that scored the wrong number of frames fails
-  instead of giving a number. The frame-count check before scoring proves the result has the
-  original's frames in order.
+  (`settb=1/30,setpts=N`, `shortest=1`). Before scoring, both files must list the same number of
+  packets. With `shortest=1` libvmaf stops at the end of the shorter side, so the number of
+  frame pairs ffmpeg's `-progress` reports out of libvmaf is the smaller of the two decoded
+  counts. The score fails unless that number equals the packet count. So one frame lost in
+  decoding on either side fails the score, even where every-5th-frame scoring would hide it
+  (199 pairs still give 40 scored frames, as 200 do). Quick-test samples get the same check
+  against the sample's packet count.
 - **The encoder moved frame times.** With `-fps_mode passthrough` ffmpeg still gave the encoder
   a 1/frame-rate time base. On `20548_raw.mp4` (stream time base 1/1000000, guessed rate
   60000/1001) the result's times sat on a 1001/30000 grid: 500 of the first 601 frames were off

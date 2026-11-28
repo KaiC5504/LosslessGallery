@@ -13,6 +13,14 @@ NO_AV1_ENCODER = (
     "No AV1 encoder is available in your ffmpeg. Install a build with SVT-AV1 (libsvtav1)."
 )
 
+TOO_OLD = (
+    "Your ffmpeg is too old: the helper needs ffmpeg 6.1 or later to keep every frame's time. "
+    "Install a current ffmpeg (on Windows, the 'full' build from gyan.dev)."
+)
+
+# The encoder otherwise rounds frame times to a 1/frame-rate grid; the phone checks each one.
+KEEP_FRAME_TIMES = ("-enc_time_base", "demux")
+
 # Tried in this order; the software encoder is the fallback and always comes last.
 _HARDWARE_ENCODERS = ("av1_nvenc", "av1_qsv", "av1_amf")
 SOFTWARE_ENCODER = "libsvtav1"
@@ -84,6 +92,15 @@ def find_tools() -> Tools:
             "Your ffmpeg was built without libvmaf, which the helper needs to measure quality. "
             "Install a full ffmpeg build (on Windows, the 'full' build from gyan.dev)."
         )
+    # "-enc_time_base demux" arrived in ffmpeg 6.1; without it every encode would stop with an
+    # option error, so an older ffmpeg is refused here with a message that says so.
+    timing = _capture(
+        [str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-f", "lavfi", "-i",
+         "nullsrc=size=16x16:duration=0.1", *KEEP_FRAME_TIMES, "-f", "null", "-"],
+        "ffmpeg",
+    )
+    if timing.returncode != 0:
+        raise HelperError(TOO_OLD)
     return tools
 
 
@@ -194,7 +211,7 @@ def _test_encode(tools: Tools, encoder: str) -> bool:
     cmd = [
         str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin",
         "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=1",
-        "-c:v", encoder, "-pix_fmt", "p010le", "-f", "null", "-",
+        "-c:v", encoder, "-pix_fmt", "p010le", *KEEP_FRAME_TIMES, "-f", "null", "-",
     ]
     try:
         return subprocess.run(cmd, capture_output=True, stdin=subprocess.DEVNULL, timeout=60).returncode == 0

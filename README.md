@@ -119,12 +119,15 @@ You need a PC on the same Wi-Fi as the iPhone: Windows, macOS or Linux.
 
 1. Install [uv](https://docs.astral.sh/uv/). It also fetches the Python version the helper
    needs (3.12 or later).
-2. Install ffmpeg yourself. The helper needs `ffmpeg` and `ffprobe` on your `PATH`, and the
-   ffmpeg must have been built with libvmaf and with an AV1 encoder: `libsvtav1`
-   (software), or one of `av1_nvenc` (NVIDIA), `av1_qsv` (Intel) and `av1_amf` (AMD).
+2. Install ffmpeg yourself, version 6.1 or later. The helper needs `ffmpeg` and `ffprobe` on
+   your `PATH`, and the ffmpeg must have been built with libvmaf and with an AV1 encoder:
+   `libsvtav1` (software), or one of `av1_nvenc` (NVIDIA), `av1_qsv` (Intel) and `av1_amf` (AMD).
    On Windows, use the "full" build from gyan.dev. To check any build, run
    `ffmpeg -hide_banner -filters` and look for `libvmaf`, then
-   `ffmpeg -hide_banner -encoders` and look for your AV1 encoder.
+   `ffmpeg -hide_banner -encoders` and look for your AV1 encoder. With an older ffmpeg, which
+   cannot keep each frame's exact time, `serve` lists no AV1 encoders when it starts.
+   `lgallery-helper encode` and every job then stop with "Your ffmpeg is too old: the helper
+   needs ffmpeg 6.1 or later".
 3. Get this repository and install the helper from its root folder:
 
    ```
