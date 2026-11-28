@@ -246,8 +246,6 @@ struct LibraryVideoGrid: View {
     }
 }
 
-/// The list as it was when the video was tapped, so the viewer pages in that order while the
-/// library keeps changing underneath.
 /// The sheet is handed its videos with the request: a sheet shown by a flag is built from the
 /// state as it was before the tap, and opened on an empty selection.
 private struct ConvertRequest: Identifiable {
@@ -255,6 +253,8 @@ private struct ConvertRequest: Identifiable {
     let assets: [PHAsset]
 }
 
+/// The list as it was when the video was tapped, so the viewer pages in that order while the
+/// library keeps changing underneath.
 private struct ViewerRequest: Identifiable {
     let id = UUID()
     let entries: [LibraryEntry]

@@ -5,6 +5,8 @@ public enum PhotosResourceMatch: Equatable, Sendable {
     case same
     case different
     case unknown
+    /// Could not be read because Photos keeps the file in iCloud only. Counts as unknown.
+    case onlyInICloud
 
     /// `renditions` are the item's renditions of one role; each must have been made from these bytes.
     public static func content(sha256: String?, renditions: [Rendition]) -> PhotosResourceMatch {
@@ -61,7 +63,8 @@ public enum Eligibility: Equatable, Sendable {
 public enum DeletionEligibility {
     /// Anything the facts do not vouch for blocks: a role missing from `masterExists` or
     /// `masterHashMatches` counts as missing or damaged, and one missing from `photosResources` as
-    /// unknown, which blocks before deleting. Photos' modification date is not used: iOS moves it
+    /// unknown, which blocks before deleting. `photosResources[.edited]` only counts while Photos
+    /// reports an edit. Photos' modification date is not used: iOS moves it
     /// with no change to the video. Deleting the asset also deletes its unedited original, so a
     /// copy of that must exist.
     public static func evaluate(_ s: Sidecar, facts: DeletionFacts) -> Eligibility {
@@ -80,9 +83,16 @@ public enum DeletionEligibility {
         if s.renditions.contains(where: { !isVerified($0) }) {
             return .blocked("not verified")
         }
-        let resources = s.renditions.map { facts.photosResources[$0.role] ?? .unknown }
+        // An edit reverted in Photos no longer exists there to lose, so only the original's bytes
+        // have to be the ones converted; the vault keeps the edited master.
+        let resources = s.renditions
+            .filter { facts.assetHasEdit || $0.role != .edited }
+            .map { facts.photosResources[$0.role] ?? .unknown }
         if resources.contains(.different) {
             return .blocked("changed in Photos since it was converted — convert it again")
+        }
+        if facts.stage == .beforeDelete, resources.contains(.onlyInICloud) {
+            return .blocked("its original is only in iCloud: open it in Photos to download it, then try again")
         }
         if facts.stage == .beforeDelete, resources.contains(.unknown) {
             return .blocked("its original could not be read from Photos")

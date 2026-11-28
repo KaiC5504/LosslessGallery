@@ -55,6 +55,7 @@ final class DeletionEligibilityTests: XCTestCase {
 
     private let changed = "changed in Photos since it was converted — convert it again"
     private let unread = "its original could not be read from Photos"
+    private let inICloud = "its original is only in iCloud: open it in Photos to download it, then try again"
 
     func testAVerifiedIntactItemIsEligible() {
         XCTAssertEqual(DeletionEligibility.evaluate(sidecar([rendition()]), facts: facts()), .eligible)
@@ -196,6 +197,50 @@ final class DeletionEligibilityTests: XCTestCase {
         let s = sidecar([rendition(level: .untouched, verified: nil)])
         XCTAssertEqual(DeletionEligibility.evaluate(s, facts: facts(resource: .different)), .blocked(changed))
         XCTAssertEqual(DeletionEligibility.evaluate(s, facts: facts(resource: .unknown)), .blocked(unread))
+    }
+
+    // Reverted in Photos: the edit the vault holds no longer exists there, so only the original
+    // has to be the bytes converted.
+    func testARevertedEditDoesNotBlockAVerifiedOriginal() {
+        let s = sidecar([rendition(.original), rendition(.edited)])
+        for stage in [DeletionStage.listing, .beforeDelete] {
+            var f = facts(hasEdit: false, roles: [.original, .edited], stage: stage)
+            f.photosResources[.edited] = .different
+            XCTAssertEqual(DeletionEligibility.evaluate(s, facts: f), .eligible)
+            f.photosResources[.edited] = nil
+            XCTAssertEqual(DeletionEligibility.evaluate(s, facts: f), .eligible)
+            f.photosResources[.original] = .different
+            XCTAssertEqual(DeletionEligibility.evaluate(s, facts: f), .blocked(changed))
+        }
+        var f = facts(hasEdit: false, roles: [.original, .edited])
+        f.photosResources[.original] = .unknown
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: f), .blocked(unread))
+    }
+
+    func testAnEditWhoseVideoCannotBeReadStillBlocks() {
+        let s = sidecar([rendition(.original), rendition(.edited)])
+        for stage in [DeletionStage.listing, .beforeDelete] {
+            var f = facts(hasEdit: true, roles: [.original, .edited], stage: stage)
+            f.photosResources[.edited] = .different
+            XCTAssertEqual(DeletionEligibility.evaluate(s, facts: f), .blocked(changed))
+        }
+        var f = facts(hasEdit: true, roles: [.original, .edited])
+        f.photosResources[.edited] = .unknown
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: f), .blocked(unread))
+    }
+
+    func testAnOriginalOnlyInICloudSaysHowToFixIt() {
+        let s = sidecar([rendition(.original), rendition(.edited)])
+        var f = facts(hasEdit: true, roles: [.original, .edited])
+        f.photosResources[.edited] = .onlyInICloud
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: f), .blocked(inICloud))
+        f.photosResources[.original] = .unknown
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: f), .blocked(inICloud))
+        f.photosResources[.original] = .different
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: f), .blocked(changed))
+        f.photosResources[.original] = .same
+        f.stage = .listing
+        XCTAssertEqual(DeletionEligibility.evaluate(s, facts: f), .eligible)
     }
 
     func testAnEditWithoutAnEditedRenditionBlocksInTheListToo() {

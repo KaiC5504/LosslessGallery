@@ -21,8 +21,12 @@ enum OriginalReadError: LocalizedError {
 /// Every read is local only: an original that lives in iCloud is reported, never downloaded.
 enum OriginalReader {
     static func resource(for asset: PHAsset, role: RenditionRole) -> PHAssetResource? {
+        resource(in: PHAssetResource.assetResources(for: asset), role: role)
+    }
+
+    private static func resource(in resources: [PHAssetResource], role: RenditionRole) -> PHAssetResource? {
         let type: PHAssetResourceType = role == .original ? .video : .fullSizeVideo
-        return PHAssetResource.assetResources(for: asset).first { $0.type == type }
+        return resources.first { $0.type == type }
     }
 
     /// PhotoKit has no public size property. "fileSize" is the long-standing key-value name; the
@@ -32,10 +36,12 @@ enum OriginalReader {
         return (resource.value(forKey: "fileSize") as? NSNumber)?.int64Value
     }
 
-    /// What the queue and the library's seal judge "already converted" by.
+    /// What the queue and the library's seal judge "already converted" by. The library asks this
+    /// on the main actor, so the resources are listed once.
     static func photosVersion(of asset: PHAsset) -> PhotosVersion {
-        let original = resource(for: asset, role: .original)
-        let edited = resource(for: asset, role: .edited)
+        let resources = PHAssetResource.assetResources(for: asset)
+        let original = resource(in: resources, role: .original)
+        let edited = resource(in: resources, role: .edited)
         var sizes: [RenditionRole: Int64] = [:]
         sizes[.original] = original.flatMap(fileSize(of:))
         sizes[.edited] = edited.flatMap(fileSize(of:))

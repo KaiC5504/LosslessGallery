@@ -539,8 +539,14 @@ private struct OriginalToRead {
     let role: RenditionRole
     let renditions: [Rendition]
     let resource: PHAssetResource?
-    /// For progress only.
-    let size: Int64
+    /// The size PhotoKit reports, when it does.
+    let expected: Int64?
+
+    /// What the read adds to the progress bar; a role with no resource is not read.
+    var progressBytes: Int64 {
+        guard resource != nil else { return 0 }
+        return expected ?? renditions.first?.originalSize ?? 0
+    }
 }
 
 private struct DeletionEvaluation: Sendable {
@@ -721,14 +727,14 @@ private enum DeletionChecks {
             return roles(of: record.sidecar).map { role in
                 let renditions = record.sidecar.renditions.filter { $0.role == role }
                 let resource = OriginalReader.resource(for: asset, role: role)
-                let size = resource.flatMap(OriginalReader.fileSize(of:)) ?? renditions.first?.originalSize ?? 0
-                return OriginalToRead(role: role, renditions: renditions, resource: resource, size: size)
+                return OriginalToRead(role: role, renditions: renditions, resource: resource,
+                                      expected: resource.flatMap(OriginalReader.fileSize(of:)))
             }
         }
         let masterBytes = urls.joined().reduce(Int64(0)) { sum, url in
             sum + (url.flatMap(fileSize(at:)) ?? 0)
         }
-        let total = originals.joined().reduce(masterBytes) { $0 + $1.size }
+        let total = originals.joined().reduce(masterBytes) { $0 + $1.progressBytes }
         var done: Int64 = 0
         var reported: Int64 = 0
         progress(0, total)
@@ -763,25 +769,34 @@ private enum DeletionChecks {
         for ((record, masterURLs), (matches, toRead)) in zip(zip(records, urls), zip(masterMatches, originals)) {
             var found: [RenditionRole: PhotosResourceMatch] = [:]
             for original in toRead {
-                // The resource it was made from has gone, as when an edit is reverted in Photos.
+                // The resource it was made from has gone. GalleryCore ignores that for the edited
+                // role once Photos reports no edit (a reverted edit) and blocks on it otherwise.
                 guard let resource = original.resource else {
                     found[original.role] = .different
                     continue
                 }
                 do {
-                    let digest = try await originalSHA256(of: resource) { count in
+                    let read = try await originalSHA256(of: resource) { count in
                         done += Int64(count)
                         if done - reported >= progressStep {
                             reported = done
                             progress(done, total)
                         }
                     }
-                    found[original.role] = PhotosResourceMatch.content(sha256: digest, renditions: original.renditions)
+                    // A read that stops early without an error hashes differently, which would
+                    // wrongly tell the owner the video changed.
+                    if read.bytes == 0 || (original.expected.map { $0 != read.bytes } ?? false) {
+                        found[original.role] = .unknown
+                    } else {
+                        found[original.role] = PhotosResourceMatch.content(sha256: read.sha256,
+                                                                           renditions: original.renditions)
+                    }
                 } catch {
                     if error is CancellationError || Task.isCancelled {
                         throw CancellationError()
                     }
-                    found[original.role] = .unknown
+                    let onlyInICloud = (error as? OriginalReadError) == .notOnDevice
+                    found[original.role] = onlyInICloud ? .onlyInICloud : .unknown
                 }
             }
             checked.append(DeletionCheckedItem(record: record, masterURLs: masterURLs, hashMatches: matches,
@@ -985,15 +1000,18 @@ private enum DeletionChecks {
 
     /// Through the same local-only reader the conversion used, so an original in iCloud fails
     /// instead of downloading.
-    private static func originalSHA256(of resource: PHAssetResource, onChunk: (Int) -> Void) async throws -> String {
+    private static func originalSHA256(of resource: PHAssetResource,
+                                       onChunk: (Int) -> Void) async throws -> (sha256: String, bytes: Int64) {
         var stream = SHA256Stream()
+        var bytes: Int64 = 0
         for try await piece in OriginalReader.chunks(of: resource) {
             try Task.checkCancellation()
             stream.update(piece)
+            bytes += Int64(piece.count)
             onChunk(piece.count)
         }
         try Task.checkCancellation()
-        return stream.finalizeHex()
+        return (stream.finalizeHex(), bytes)
     }
 }
 
