@@ -43,6 +43,8 @@ class Rig:
         self.commands: list[list[str]] = []
         self.popen_kwargs: list[dict] = []
         self.stages: list[str] = []
+        self.duration = 3.0
+        self.frame_counts: list[int] = []
 
         monkeypatch.setattr(encode, "find_tools", lambda: Tools(Path("ffmpeg"), Path("ffprobe")))
         monkeypatch.setattr(encode, "probe", self._probe)
@@ -55,7 +57,10 @@ class Rig:
         return list(self.usable)
 
     def _probe(self, path):
-        return make_info() if Path(path) == self.src else make_info(frame_count=self.frames, video_codec="av1")
+        if Path(path) == self.src:
+            return make_info(duration=self.duration)
+        frames = self.frame_counts.pop(0) if self.frame_counts else self.frames
+        return make_info(frame_count=frames, video_codec="av1")
 
     def _run_encode(self, cmd, duration, popen_kwargs, on_progress):
         encoder = cmd[cmd.index("-c:v") + 1]
@@ -89,7 +94,7 @@ def good():
     return VmafScore(mean=98.0, p1=96.0, frames=18)
 
 
-def short(mean=96.0, p1=93.0):
+def short(mean=96.8, p1=94.2):
     return VmafScore(mean=mean, p1=p1, frames=18)
 
 
@@ -125,7 +130,7 @@ def test_a_stage_hook_that_raises_stops_the_encode_and_cleans_up(rig):
     assert not rig.dst.exists()
 
 
-def test_missing_the_target_lowers_the_quality_number_by_three(rig):
+def test_a_narrow_miss_lowers_the_quality_number_by_one_step(rig):
     rig.scores = [short(), good()]
     report = encode_to_target(rig.src, rig.dst, "balanced")
     assert rig.qualities() == [26, 23]
@@ -142,11 +147,11 @@ def test_third_attempt_can_still_meet_the_target(rig):
 
 
 def test_target_never_met_returns_the_last_attempt_and_says_so(rig):
-    rig.scores = [short(95.0, 92.0), short(95.5, 92.5), short(96.5, 93.0)]
+    rig.scores = [short(96.5, 94.0), short(96.6, 94.1), short(96.7, 94.2)]
     report = encode_to_target(rig.src, rig.dst, "balanced")
     assert rig.qualities() == [26, 23, 20]
     assert (report.attempts, report.quality, report.met_target) == (3, 20, False)
-    assert (report.vmaf_mean, report.vmaf_p1) == (96.5, 93.0)
+    assert (report.vmaf_mean, report.vmaf_p1) == (96.7, 94.2)
     assert rig.dst.read_bytes() == b"libsvtav1-q20"
     assert rig.leftovers() == []
 
@@ -265,7 +270,7 @@ def test_auto_falls_back_to_the_next_encoder_when_the_gpu_fails(rig):
     rig.fail_encoders = {"av1_nvenc"}
     rig.scores = [good()]
     report = encode_to_target(rig.src, rig.dst, "balanced")
-    assert rig.encodes == [("av1_nvenc", NVENC_START), ("libsvtav1", 26)]
+    assert rig.encodes == [("av1_nvenc", NVENC_START), ("av1_nvenc", NVENC_START), ("libsvtav1", 26)]
     assert report.encoder == "libsvtav1"
     assert (report.quality, report.attempts) == (26, 1)
     assert rig.dst.read_bytes() == b"libsvtav1-q26"
@@ -285,7 +290,7 @@ def test_a_named_encoder_never_falls_back(rig):
     rig.fail_encoders = {"av1_nvenc"}
     with pytest.raises(HelperError, match="boom"):
         encode_to_target(rig.src, rig.dst, "balanced", encoder="av1_nvenc")
-    assert rig.encodes == [("av1_nvenc", NVENC_START)]
+    assert rig.encodes == [("av1_nvenc", NVENC_START), ("av1_nvenc", NVENC_START)]
     assert rig.usable_calls == 0
     assert not rig.dst.exists()
 
@@ -295,7 +300,7 @@ def test_when_every_encoder_fails_the_last_error_is_raised(rig):
     rig.fail_encoders = {"av1_nvenc", "libsvtav1"}
     with pytest.raises(HelperError, match="boom"):
         encode_to_target(rig.src, rig.dst, "balanced")
-    assert [e for e, _ in rig.encodes] == ["av1_nvenc", "libsvtav1"]
+    assert [e for e, _ in rig.encodes] == ["av1_nvenc", "av1_nvenc", "libsvtav1"]
     assert rig.leftovers() == []
 
 
@@ -414,3 +419,235 @@ def test_the_flag_does_not_make_other_unknown_presets_valid(rig):
     with pytest.raises(HelperError, match="Unknown preset 'tiny'"):
         encode_to_target(rig.src, rig.dst, "tiny", allow_debug_presets=True)
     assert rig.encodes == []
+
+
+def gpu_decoded(cmd):
+    return "-hwaccel" in cmd
+
+
+def test_a_failed_gpu_decode_runs_the_same_attempt_again_decoding_on_the_cpu(rig):
+    rig.usable = ["av1_nvenc", "libsvtav1"]
+    rig.fail_on_call = 1
+    rig.scores = [good()]
+    report = encode_to_target(rig.src, rig.dst, "balanced")
+    assert rig.encodes == [("av1_nvenc", NVENC_START), ("av1_nvenc", NVENC_START)]
+    assert [gpu_decoded(c) for c in rig.commands] == [True, False]
+    assert (report.encoder, report.attempts, report.met_target) == ("av1_nvenc", 1, True)
+    assert len(report.encode_seconds) == 1
+    assert rig.dst.read_bytes() == f"av1_nvenc-q{NVENC_START}".encode()
+    assert rig.leftovers() == []
+
+
+def test_after_a_failed_gpu_decode_the_job_keeps_decoding_on_the_cpu(rig):
+    rig.usable = ["av1_nvenc"]
+    rig.fail_on_call = 1
+    rig.scores = [short(), good()]
+    report = encode_to_target(rig.src, rig.dst, "balanced")
+    assert [gpu_decoded(c) for c in rig.commands] == [True, False, False]
+    assert rig.qualities() == [NVENC_START, NVENC_START, NVENC_START - encode.QUALITY_STEP]
+    assert report.attempts == 2
+
+
+def test_a_gpu_decode_that_loses_frames_is_retried_on_the_cpu(rig):
+    rig.usable = ["av1_nvenc"]
+    rig.frame_counts = [SOURCE_FRAMES - 1]
+    rig.scores = [good()]
+    report = encode_to_target(rig.src, rig.dst, "balanced")
+    assert [gpu_decoded(c) for c in rig.commands] == [True, False]
+    assert (report.attempts, report.frames) == (1, SOURCE_FRAMES)
+
+
+def test_the_cpu_decode_failing_too_fails_the_job(rig):
+    rig.usable = ["av1_nvenc"]
+    rig.fail_encoders = {"av1_nvenc"}
+    with pytest.raises(EncodeFailed, match="boom"):
+        encode_to_target(rig.src, rig.dst, "balanced")
+    assert [gpu_decoded(c) for c in rig.commands] == [True, False]
+    assert not rig.dst.exists()
+    assert rig.leftovers() == []
+
+
+def test_a_large_miss_steps_down_further(rig):
+    rig.scores = [short(95.0, 92.0), good()]
+    encode_to_target(rig.src, rig.dst, "balanced")
+    assert rig.qualities() == [26, 26 - 2 * encode.QUALITY_STEP]
+
+
+def test_a_large_worst_moments_miss_alone_steps_down_further(rig):
+    rig.scores = [short(98.0, 92.5), good()]
+    encode_to_target(rig.src, rig.dst, "balanced")
+    assert rig.qualities() == [26, 26 - 2 * encode.QUALITY_STEP]
+
+
+def test_the_step_down_is_capped(rig):
+    rig.scores = [short(80.0, 60.0), short(80.0, 60.0), good()]
+    encode_to_target(rig.src, rig.dst, "balanced")
+    step = encode.MAX_STEPS_PER_MISS * encode.QUALITY_STEP
+    assert rig.qualities() == [26, 26 - step, 26 - 2 * step]
+
+
+def test_a_large_step_still_stops_at_the_floor(rig, monkeypatch):
+    monkeypatch.setitem(encode.START_QUALITY, "libsvtav1", {"balanced": 14, "smaller": 14})
+    rig.scores = [short(90.0, 80.0), short()]
+    report = encode_to_target(rig.src, rig.dst, "balanced")
+    assert rig.qualities() == [14, encode.QUALITY_FLOOR]
+    assert report.attempts == 2
+
+
+def test_each_full_attempt_is_timed(rig):
+    rig.scores = [short(), short(), good()]
+    report = encode_to_target(rig.src, rig.dst, "balanced")
+    assert len(report.encode_seconds) == len(report.score_seconds) == 3
+    assert all(isinstance(t, float) and t >= 0 for t in report.encode_seconds + report.score_seconds)
+    assert report.probe_seconds is None  # too short a video for the quick test
+
+
+class Quick:
+    """Fakes the quick test's sample encodes and scores: samples at or below `edge` clear with margin."""
+
+    def __init__(self, rig, monkeypatch, edge):
+        self.rig = rig
+        self.edge = edge
+        self.encoded: list[list[int]] = []
+        self.scored: list[int] = []
+        self.fail: Exception | None = None
+        self.encode_fail: Exception | None = None
+        self.stages_seen: list[str | None] = []
+        rig.duration = 600.0
+        monkeypatch.setattr(encode, "_sample_windows", lambda tools, src, duration: [(30.0, 3.0), (300.0, 3.0)])
+        monkeypatch.setattr(encode, "_encode_samples", self._encode)
+        monkeypatch.setattr(encode.vmaf, "score_samples", self._score)
+
+    def _stage(self):
+        return self.rig.stages[-1] if self.rig.stages else None
+
+    def _encode(self, job, encoder, windows, qualities, folder):
+        self.stages_seen.append(self._stage())
+        self.encoded.append(list(qualities))
+        if self.encode_fail:
+            raise self.encode_fail
+        out = {}
+        for q in qualities:
+            out[q] = []
+            for i, (start, length) in enumerate(windows):
+                path = folder / f"q{q}-{i}.mp4"
+                path.write_bytes(b"sample")
+                out[q].append((path, start, length))
+        return out
+
+    def _score(self, tools, samples, reference, threads, full_speed):
+        self.stages_seen.append(self._stage())
+        quality = int(samples[0][0].name[1:].split("-")[0])
+        self.scored.append(quality)
+        if self.fail:
+            raise self.fail
+        return good() if quality <= self.edge else short()
+
+
+def quick_run(rig, **kwargs):
+    return encode_to_target(rig.src, rig.dst, "balanced", on_stage=rig.stages.append, **kwargs)
+
+
+@pytest.mark.parametrize("edge,chosen", [(40, 29), (29, 29), (27, 26), (26, 26), (23, 23), (0, 23)])
+def test_the_quick_test_picks_the_highest_value_that_clears_with_margin(rig, monkeypatch, edge, chosen):
+    quick = Quick(rig, monkeypatch, edge)
+    rig.scores = [good()]
+    report = quick_run(rig)
+    assert quick.encoded == [[29, 26, 23]]
+    assert rig.qualities() == [chosen]
+    assert (report.quality, report.attempts) == (chosen, 1)
+    assert isinstance(report.probe_seconds, float)
+
+
+def test_the_quick_test_never_goes_below_the_floor(rig, monkeypatch):
+    monkeypatch.setitem(encode.START_QUALITY, "libsvtav1", {"balanced": 12, "smaller": 12})
+    quick = Quick(rig, monkeypatch, edge=0)
+    rig.scores = [good()]
+    quick_run(rig)
+    assert quick.encoded == [[15, 12, encode.QUALITY_FLOOR]]
+    assert rig.qualities() == [encode.QUALITY_FLOOR]
+
+
+def test_clearing_the_target_without_the_margin_is_not_enough(rig, monkeypatch):
+    quick = Quick(rig, monkeypatch, edge=26)
+    exact = VmafScore(mean=BALANCED[0], p1=BALANCED[1], frames=100)
+    real_score = quick._score
+    monkeypatch.setattr(
+        encode.vmaf, "score_samples",
+        lambda tools, samples, *a: exact if samples[0][0].name.startswith("q29") else real_score(tools, samples, *a),
+    )
+    rig.scores = [good()]
+    quick_run(rig)
+    assert rig.qualities() == [26]
+
+
+@pytest.mark.parametrize("where", ["score", "encode"])
+def test_a_failed_quick_test_falls_back_to_the_preset_start(rig, monkeypatch, where):
+    quick = Quick(rig, monkeypatch, edge=40)
+    if where == "score":
+        quick.fail = HelperError("Measuring quality with VMAF failed: boom")
+    else:
+        quick.encode_fail = EncodeFailed("ffmpeg stopped with an error while encoding: boom")
+    rig.scores = [good()]
+    report = quick_run(rig)
+    assert rig.qualities() == [26]
+    assert report.met_target is True
+    assert rig.leftovers() == []
+
+
+def test_the_quick_test_is_not_an_attempt(rig, monkeypatch):
+    Quick(rig, monkeypatch, edge=40)
+    rig.scores = [short(), short(), short()]
+    report = quick_run(rig)
+    assert rig.qualities() == [29, 26, 23]
+    assert (report.attempts, report.met_target) == (3, False)
+    assert len(report.encode_seconds) == 3
+
+
+def test_the_quick_test_runs_inside_the_encoding_and_scoring_stages(rig, monkeypatch):
+    quick = Quick(rig, monkeypatch, edge=40)
+    rig.scores = [good()]
+    quick_run(rig)
+    assert rig.stages == ["encoding", "scoring", "encoding", "scoring"]
+    assert quick.stages_seen[0] == "encoding"
+    assert set(quick.stages_seen[1:]) == {"scoring"}
+
+
+def test_the_quick_test_samples_leave_nothing_behind(rig, monkeypatch):
+    Quick(rig, monkeypatch, edge=26)
+    rig.scores = [good()]
+    quick_run(rig)
+    assert rig.leftovers() == []
+
+
+def test_a_stop_during_the_quick_test_stops_the_job(rig, monkeypatch):
+    class Stop(Exception):
+        pass
+
+    quick = Quick(rig, monkeypatch, edge=40)
+
+    def hook(stage):
+        if stage == "scoring":
+            raise Stop
+
+    with pytest.raises(Stop):
+        encode_to_target(rig.src, rig.dst, "balanced", on_stage=hook)
+    assert quick.scored == []
+    assert rig.encodes == []
+    assert rig.leftovers() == []
+
+
+def test_the_quick_test_is_skipped_for_a_short_video(rig, monkeypatch):
+    quick = Quick(rig, monkeypatch, edge=40)
+    rig.duration = 30.0
+    rig.scores = [good()]
+    report = quick_run(rig)
+    assert quick.encoded == []
+    assert rig.qualities() == [26]
+    assert report.probe_seconds is None
+
+
+def test_the_debug_preset_has_no_quick_test(rig, monkeypatch):
+    quick = Quick(rig, monkeypatch, edge=40)
+    debug(rig)
+    assert quick.encoded == []

@@ -1,22 +1,42 @@
+import logging
+import math
 import os
 import subprocess
 import tempfile
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import vmaf
 from .ffmpeg import (
     INPUT_FORMAT, NO_AV1_ENCODER, SOFTWARE_ENCODER, HelperError, MediaInfo, Tools, find_tools, probe,
-    usable_av1_encoders,
+    usable_av1_encoders, video_packets,
 )
 from .priority import background_popen_kwargs, worker_threads
+
+log = logging.getLogger("lgallery_helper.encode")
 
 MAX_ATTEMPTS = 3
 QUALITY_STEP = 3
 QUALITY_FLOOR = 10
 SVT_PRESET = 6
+NVENC_PRESET = "p5"
+
+# Roughly what one QUALITY_STEP buys back near the start values (CALIBRATION.md); a miss larger
+# than that steps down further, by at most MAX_STEPS_PER_MISS steps.
+MEAN_GAIN_PER_STEP = 1.0
+P1_GAIN_PER_STEP = 1.3
+MAX_STEPS_PER_MISS = 2
+
+# The quick test: short samples, evenly spaced plus where the source spends the most bits,
+# encoded one step either side of the start and scored to pick the start of the full encode.
+QUICK_EVEN_SAMPLES = 4
+QUICK_BUSY_SAMPLES = 4
+QUICK_SAMPLE_SECONDS = 3.0
+QUICK_MIN_DURATION = 120.0
+QUICK_MARGIN_MEAN = 0.3
+QUICK_MARGIN_P1 = 0.5
 
 # Not a real target: one deliberately poor libsvtav1 pass so the phone can be shown rejecting it.
 # It is accepted only when the caller allows debug presets.
@@ -67,6 +87,9 @@ class EncodeReport:
     seconds: float  # the whole run: every attempt, quality check and encoder tried
     vmaf_mean: float | None
     vmaf_p1: float | None
+    probe_seconds: float | None = None  # the quick test, None when it did not run
+    encode_seconds: list[float] = field(default_factory=list)  # one per full encode, every encoder tried
+    score_seconds: list[float] = field(default_factory=list)
 
 
 def _quality_flags(encoder: str, quality: int, threads: int, svt_preset: int) -> list[str]:
@@ -75,7 +98,7 @@ def _quality_flags(encoder: str, quality: int, threads: int, svt_preset: int) ->
         case "libsvtav1":
             return ["-preset", str(svt_preset), "-crf", q, "-svtav1-params", f"lp={threads}"]
         case "av1_nvenc":
-            return ["-preset", "p7", "-tune", "hq", "-rc", "vbr", "-cq", q, "-b:v", "0", "-multipass", "fullres"]
+            return ["-preset", NVENC_PRESET, "-tune", "hq", "-rc", "vbr", "-cq", q, "-b:v", "0"]
         case "av1_qsv":
             return ["-global_quality", q]
         case "av1_amf":
@@ -83,23 +106,35 @@ def _quality_flags(encoder: str, quality: int, threads: int, svt_preset: int) ->
     raise HelperError(f"Unknown encoder '{encoder}'. Use one of: {', '.join(START_QUALITY)}.")
 
 
-def build_command(
-    tools: Tools, info: MediaInfo, src: Path, dst: Path, encoder: str, quality: int, threads: int,
-    svt_preset: int = SVT_PRESET,
+def _gpu_decodes(encoder: str, gpu_decode: bool) -> bool:
+    return gpu_decode and encoder == "av1_nvenc"
+
+
+def _input_args(
+    tools: Tools, src: Path, threads: int, gpu: bool, window: tuple[float, float] | None = None
 ) -> list[str]:
-    pix_fmt = "yuv420p10le" if encoder == "libsvtav1" else "p010le"
     cmd = [
         str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-filter_threads", str(threads), "-threads", str(threads),
-        # The display matrix stays in the file instead of being baked into the pixels.
-        "-noautorotate", "-f", INPUT_FORMAT, "-i", str(src),
-        "-map", "0:v:0", "-map", "0:a?", "-c:a", "copy",
-        "-c:v", encoder, *_quality_flags(encoder, quality, threads, svt_preset),
-        "-pix_fmt", pix_fmt, "-g", "300",
-        "-fps_mode", "passthrough", "-map_metadata", "0",
-        # Without use_metadata_tags the MP4 muxer drops QuickTime mdta keys (location, make, creation date).
-        "-movflags", "+faststart+use_metadata_tags",
     ]
+    if gpu:
+        cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    if window:
+        cmd += ["-ss", f"{window[0]:.3f}", "-t", f"{window[1]:.3f}"]
+    # The display matrix stays in the file instead of being baked into the pixels.
+    return [*cmd, "-noautorotate", "-f", INPUT_FORMAT, "-i", str(src)]
+
+
+def _video_args(
+    info: MediaInfo, encoder: str, quality: int, threads: int, svt_preset: int, gpu: bool
+) -> list[str]:
+    cmd = ["-c:v", encoder, *_quality_flags(encoder, quality, threads, svt_preset)]
+    if gpu:
+        # The decoded frames never leave the GPU; scale_cuda only converts them to 10-bit.
+        cmd += ["-vf", "scale_cuda=format=p010le"]
+    else:
+        cmd += ["-pix_fmt", "yuv420p10le" if encoder == "libsvtav1" else "p010le"]
+    cmd += ["-g", "300", "-fps_mode", "passthrough"]
     for flag, value in (
         ("-color_primaries", info.color_primaries),
         ("-color_trc", info.color_trc),
@@ -108,7 +143,37 @@ def build_command(
     ):
         if value:
             cmd += [flag, value]
-    return [*cmd, str(dst)]
+    return cmd
+
+
+def build_command(
+    tools: Tools, info: MediaInfo, src: Path, dst: Path, encoder: str, quality: int, threads: int,
+    svt_preset: int = SVT_PRESET, gpu_decode: bool = True,
+) -> list[str]:
+    """The full encode. `gpu_decode` only matters for av1_nvenc, which otherwise decodes on the GPU."""
+    gpu = _gpu_decodes(encoder, gpu_decode)
+    return [
+        *_input_args(tools, src, threads, gpu),
+        "-map", "0:v:0", "-map", "0:a?", "-c:a", "copy",
+        *_video_args(info, encoder, quality, threads, svt_preset, gpu),
+        "-map_metadata", "0",
+        # Without use_metadata_tags the MP4 muxer drops QuickTime mdta keys (location, make, creation date).
+        "-movflags", "+faststart+use_metadata_tags",
+        str(dst),
+    ]
+
+
+def sample_command(
+    tools: Tools, info: MediaInfo, src: Path, window: tuple[float, float], outputs: list[tuple[Path, int]],
+    encoder: str, threads: int, svt_preset: int = SVT_PRESET, gpu_decode: bool = True,
+) -> list[str]:
+    """One (start, length) window of `src` encoded as the full encode would, once per (file, quality)."""
+    gpu = _gpu_decodes(encoder, gpu_decode)
+    per_output = max(1, threads // len(outputs))
+    cmd = _input_args(tools, src, threads, gpu, window)
+    for dst, quality in outputs:
+        cmd += ["-map", "0:v:0", "-an", *_video_args(info, encoder, quality, per_output, svt_preset, gpu), str(dst)]
+    return cmd
 
 
 def _check_supported(info: MediaInfo) -> None:
@@ -170,10 +235,26 @@ class _Job:
     on_progress: Callable[[float], None] | None
     on_stage: Callable[[str], None] | None
     started: float
+    gpu_decode: bool = True  # cleared for the rest of the job once a GPU decode has failed
+    probe_seconds: float | None = None
+    encode_seconds: list[float] = field(default_factory=list)
+    score_seconds: list[float] = field(default_factory=list)
+
+    def announce(self, stage: str) -> None:
+        if self.on_stage:
+            self.on_stage(stage)
 
 
 def _attempt_path(dst: Path, attempt: int) -> Path:
     return dst.with_name(f".{dst.stem}.attempt{attempt}{dst.suffix}")
+
+
+def _timed(into: list[float], work: Callable[[], object]):
+    began = time.monotonic()
+    try:
+        return work()
+    finally:
+        into.append(time.monotonic() - began)
 
 
 def _count_frames(job: _Job, part: Path) -> int:
@@ -186,9 +267,110 @@ def _count_frames(job: _Job, part: Path) -> int:
     return frames
 
 
+def _encode_attempt(job: _Job, encoder: str, quality: int, part: Path, popen_kwargs: dict) -> int:
+    def run(gpu_decode: bool) -> int:
+        _run_encode(
+            build_command(job.tools, job.info, job.src, part, encoder, quality, job.threads, gpu_decode=gpu_decode),
+            job.info.duration, popen_kwargs, job.on_progress,
+        )
+        return _count_frames(job, part)
+
+    if _gpu_decodes(encoder, job.gpu_decode):
+        try:
+            return run(True)
+        except EncodeFailed as exc:
+            log.warning("decoding on the GPU failed, so this job decodes on the CPU instead: %s", exc)
+            job.gpu_decode = False
+            part.unlink(missing_ok=True)
+    return run(False)
+
+
+def _next_quality(quality: int, result: vmaf.VmafScore, target: Target) -> int:
+    shortfall = max(
+        (target.vmaf_mean - result.mean) / MEAN_GAIN_PER_STEP, (target.vmaf_p1 - result.p1) / P1_GAIN_PER_STEP
+    )
+    steps = min(MAX_STEPS_PER_MISS, max(1, math.ceil(shortfall - 1e-9)))
+    return max(QUALITY_FLOOR, quality - steps * QUALITY_STEP)
+
+
+def _sample_windows(tools: Tools, src: Path, duration: float) -> list[tuple[float, float]]:
+    """(start, length) of the quick test's samples, or none when the video is too short to sample."""
+    length = QUICK_SAMPLE_SECONDS
+    slots = int(duration // length)
+    # The first and last slot are never sampled: a fade or a cut-off frame says little about the rest.
+    if slots < 2 * (QUICK_EVEN_SAMPLES + QUICK_BUSY_SAMPLES) + 2:
+        return []
+    packets = video_packets(tools, src)
+    weight = [0] * slots
+    for pts, size in zip(packets.pts, packets.sizes):
+        slot = int((pts - packets.start_time) // length)
+        if 0 <= slot < slots:
+            weight[slot] += size
+    chosen = [1 + int((slots - 2) * (i + 0.5) / QUICK_EVEN_SAMPLES) for i in range(QUICK_EVEN_SAMPLES)]
+    busiest = sorted(range(1, slots - 1), key=lambda s: -weight[s])
+    for slot in busiest:
+        if len(chosen) == QUICK_EVEN_SAMPLES + QUICK_BUSY_SAMPLES:
+            break
+        if all(abs(slot - other) > 1 for other in chosen):
+            chosen.append(slot)
+    return [(slot * length, length) for slot in sorted(chosen)]
+
+
+def _encode_samples(
+    job: _Job, encoder: str, windows: list[tuple[float, float]], qualities: list[int], folder: Path
+) -> dict[int, list[tuple[Path, float, float]]]:
+    samples: dict[int, list[tuple[Path, float, float]]] = {q: [] for q in qualities}
+    popen_kwargs = background_popen_kwargs(job.full_speed)
+    for i, window in enumerate(windows):
+        outputs = [(folder / f"q{q}-{i}.mp4", q) for q in qualities]
+        cmd = sample_command(
+            job.tools, job.info, job.src, window, outputs, encoder, job.threads, gpu_decode=job.gpu_decode
+        )
+        _run_encode(cmd, 0, popen_kwargs, None)
+        for path, q in outputs:
+            samples[q].append((path, *window))
+    return samples
+
+
+def _quick_start(job: _Job, encoder: str, start: int) -> int | None:
+    """The start the samples point to, or None to keep the preset's start.
+
+    It is never more than one step above `start`, and it is the lowest value tried when even
+    that does not clear the target with margin. Not an attempt: nothing it makes is kept.
+    """
+    if job.info.duration < QUICK_MIN_DURATION:
+        return None
+    qualities = sorted({max(QUALITY_FLOOR, q) for q in (start + QUALITY_STEP, start, start - QUALITY_STEP)}, reverse=True)
+    began = time.monotonic()
+    try:
+        windows = _sample_windows(job.tools, job.src, job.info.duration)
+        if not windows:
+            return None
+        with tempfile.TemporaryDirectory(prefix=f".{job.dst.stem}.quick-", dir=job.dst.parent) as folder:
+            job.announce("encoding")
+            samples = _encode_samples(job, encoder, windows, qualities, Path(folder))
+            job.announce("scoring")
+            for quality in qualities:
+                result = vmaf.score_samples(job.tools, samples[quality], job.src, job.threads, job.full_speed)
+                if (
+                    result.mean >= job.target.vmaf_mean + QUICK_MARGIN_MEAN
+                    and result.p1 >= job.target.vmaf_p1 + QUICK_MARGIN_P1
+                ):
+                    return quality
+            return qualities[-1]
+    except HelperError as exc:
+        log.warning("the quick test failed, so the encode starts from the preset's value: %s", exc)
+        return None
+    finally:
+        job.probe_seconds = time.monotonic() - began
+
+
 def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
     popen_kwargs = background_popen_kwargs(job.full_speed)
     quality = START_QUALITY[encoder][job.preset]
+    picked = _quick_start(job, encoder, quality)
+    if picked is not None:
+        quality = picked
     dst = job.dst
     attempt_files: list[Path] = []
     try:
@@ -197,26 +379,23 @@ def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
             attempt += 1
             part = _attempt_path(dst, attempt)
             attempt_files.append(part)
-            if job.on_stage:
-                job.on_stage("encoding")
-            _run_encode(
-                build_command(job.tools, job.info, job.src, part, encoder, quality, job.threads),
-                job.info.duration, popen_kwargs, job.on_progress,
+            job.announce("encoding")
+            frames = _timed(job.encode_seconds, lambda: _encode_attempt(job, encoder, quality, part, popen_kwargs))
+            job.announce("scoring")
+            result = _timed(
+                job.score_seconds, lambda: vmaf.score(job.tools, part, job.src, job.threads, full_speed=job.full_speed)
             )
-            frames = _count_frames(job, part)
-            if job.on_stage:
-                job.on_stage("scoring")
-            result = vmaf.score(job.tools, part, job.src, job.threads, full_speed=job.full_speed)
             met = result.mean >= job.target.vmaf_mean and result.p1 >= job.target.vmaf_p1
             if met or attempt == MAX_ATTEMPTS or quality <= QUALITY_FLOOR:
                 os.replace(part, dst)
                 return EncodeReport(
                     encoder=encoder, quality=quality, attempts=attempt, met_target=met,
                     size=dst.stat().st_size, frames=frames, seconds=time.monotonic() - job.started,
-                    vmaf_mean=result.mean, vmaf_p1=result.p1,
+                    vmaf_mean=result.mean, vmaf_p1=result.p1, probe_seconds=job.probe_seconds,
+                    encode_seconds=list(job.encode_seconds), score_seconds=list(job.score_seconds),
                 )
             part.unlink()
-            quality = max(QUALITY_FLOOR, quality - QUALITY_STEP)
+            quality = _next_quality(quality, result, job.target)
     finally:
         for leftover in attempt_files:
             leftover.unlink(missing_ok=True)
@@ -225,15 +404,14 @@ def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
 def _debug_pass(job: _Job) -> EncodeReport:
     part = _attempt_path(job.dst, 1)
     try:
-        if job.on_stage:
-            job.on_stage("encoding")
-        _run_encode(
+        job.announce("encoding")
+        _timed(job.encode_seconds, lambda: _run_encode(
             build_command(
                 job.tools, job.info, job.src, part, SOFTWARE_ENCODER, DEBUG_QUALITY, job.threads,
                 svt_preset=DEBUG_SVT_PRESET,
             ),
             job.info.duration, background_popen_kwargs(job.full_speed), job.on_progress,
-        )
+        ))
         frames = _count_frames(job, part)
         os.replace(part, job.dst)
     finally:
@@ -241,7 +419,7 @@ def _debug_pass(job: _Job) -> EncodeReport:
     return EncodeReport(
         encoder=SOFTWARE_ENCODER, quality=DEBUG_QUALITY, attempts=1, met_target=None,
         size=job.dst.stat().st_size, frames=frames, seconds=time.monotonic() - job.started,
-        vmaf_mean=None, vmaf_p1=None,
+        vmaf_mean=None, vmaf_p1=None, encode_seconds=list(job.encode_seconds),
     )
 
 
@@ -265,7 +443,9 @@ def encode_to_target(
     """Encode `src` to AV1 at `dst`, lowering the quality number until VMAF meets the preset.
 
     With encoder="auto" an encoder whose encode fails hands over to the next usable one; a
-    named encoder never does. `on_progress` gets 0..1 for the encode of the attempt in progress;
+    named encoder never does. Before the first attempt a quick test on short samples may move
+    the start one step either way; it reports "encoding" while it encodes them and "scoring"
+    while it scores them. `on_progress` gets 0..1 for the encode of the attempt in progress;
     `on_stage` gets "encoding" as each attempt starts and "scoring" before each quality check.
     An exception raised by either callback stops the work and propagates.
 

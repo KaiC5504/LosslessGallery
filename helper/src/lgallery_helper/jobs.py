@@ -49,6 +49,10 @@ def _code_for_old_failure(error: str | None) -> str:
     return ENCODE_FAILED
 
 
+def _seconds(value: float | None) -> float | None:
+    return None if value is None else round(value, 1)
+
+
 def accepted_presets(allow_debug: bool) -> tuple[str, ...]:
     return (*PRESETS, DEBUG_PRESET) if allow_debug else PRESETS
 
@@ -104,6 +108,7 @@ class Job:
     capture_date: str | None = None
     albums: list[str] | None = None
     backup: dict | None = None
+    timings: dict | None = None
     # Set the moment the phone deletes the job; from then on nothing may write its state again.
     deleted: bool = field(default=False, repr=False)
 
@@ -125,7 +130,14 @@ class Job:
             "result_size": self.result_size, "result_sha256": self.result_sha256,
             "encoder": self.encoder, "quality": self.quality, "met_target": self.met_target,
             "vmaf_mean": self.vmaf_mean, "vmaf_p1": self.vmaf_p1, "error": self.error,
-            "backup": self.backup, "error_code": self.error_code,
+            "backup": self.backup, "error_code": self.error_code, "timings": self.timings_status(),
+        }
+
+    def timings_status(self) -> dict:
+        timings = self.timings if isinstance(self.timings, dict) else {}
+        return {
+            "backup_s": timings.get("backup_s"), "probe_s": timings.get("probe_s"),
+            "encode_s": list(timings.get("encode_s") or []), "score_s": list(timings.get("score_s") or []),
         }
 
 
@@ -353,12 +365,18 @@ class JobRunner:
         else:
             job.result_size, job.encoder, job.quality = report.size, report.encoder, report.quality
             job.met_target, job.vmaf_mean, job.vmaf_p1 = report.met_target, report.vmaf_mean, report.vmaf_p1
+            job.timings = {
+                **job.timings_status(), "probe_s": _seconds(report.probe_seconds),
+                "encode_s": [_seconds(s) for s in report.encode_seconds],
+                "score_s": [_seconds(s) for s in report.score_seconds],
+            }
             job.state, job.progress = DONE, 1.0
             job.source_path.unlink(missing_ok=True)
             self._save(job)
 
     def _back_up(self, job: Job, stop_if_asked: Callable[[], None]) -> Path | None:
         """The stored copy the encoder should read, or None when the job failed or was deleted."""
+        began = time.monotonic()
         try:
             info = self.backup.store(
                 job.source_path, sha256=job.source_sha256, size=job.size, job_id=job.id,
@@ -375,6 +393,7 @@ class JobRunner:
             self._fail(job, BACKUP_ERROR, BACKUP_FAILED)
             return None
         job.backup = info.as_dict()
+        job.timings = {**job.timings_status(), "backup_s": _seconds(time.monotonic() - began)}
         self._save(job)
         try:
             job.source_path.unlink(missing_ok=True)

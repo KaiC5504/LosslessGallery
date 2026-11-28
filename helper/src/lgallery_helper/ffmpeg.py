@@ -143,6 +143,36 @@ def probe(path: Path) -> MediaInfo:
     )
 
 
+@dataclass
+class Packets:
+    """A file's video packets in presentation order: one per frame, no decode needed."""
+
+    start_time: float  # what ffmpeg's -ss counts from
+    pts: list[float]
+    sizes: list[int]
+
+
+def video_packets(tools: Tools, path: Path) -> Packets:
+    result = _capture(
+        [
+            str(tools.ffprobe), "-v", "error", "-select_streams", "v:0",
+            "-show_entries", "packet=pts_time,size:format=start_time", "-of", "json",
+            "-f", INPUT_FORMAT, str(path),
+        ],
+        "ffprobe",
+    )
+    if result.returncode != 0:
+        detail = result.stderr.strip().splitlines()[-1:] or ["unknown error"]
+        raise HelperError(f"ffprobe could not read {Path(path).name}: {detail[0]}")
+    try:
+        data = json.loads(result.stdout)
+        frames = sorted((float(p["pts_time"]), int(p["size"])) for p in data.get("packets", []))
+        start = float(data.get("format", {}).get("start_time", 0) or 0)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HelperError(f"ffprobe could not list the frames of {Path(path).name}.") from exc
+    return Packets(start_time=start, pts=[t for t, _ in frames], sizes=[s for _, s in frames])
+
+
 def usable_av1_encoders(tools: Tools) -> list[str]:
     """Hardware encoders that really work on this PC, best first, then libsvtav1 if the build has it.
 

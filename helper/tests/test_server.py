@@ -257,6 +257,7 @@ async def test_a_job_is_uploaded_in_chunks_encoded_and_downloaded(client, auth, 
         "state": "done", "received": len(payload), "progress": 1.0, "result_size": len(payload),
         "result_sha256": hashlib.sha256(payload).hexdigest(), "encoder": "libsvtav1", "quality": 28,
         "met_target": True, "vmaf_mean": 97.4, "vmaf_p1": 94.8, "error": None, "backup": None, "error_code": None,
+        "timings": {"backup_s": None, "probe_s": None, "encode_s": [], "score_s": []},
     }
     result = await client.get(f"/v1/jobs/{job_id}/result", headers=auth)
     assert (result.status, await result.read()) == (200, payload)
@@ -1372,6 +1373,58 @@ async def test_without_a_backup_folder_the_capture_date_and_albums_change_nothin
     assert (done["backup"], done["error_code"]) == (None, None)
     assert env.encoder.sources == [env.work / job_id / "source.mov"]
     assert not (tmp_path / "2026").exists()
+
+
+TIMINGS_KEYS = {"backup_s", "probe_s", "encode_s", "score_s"}
+
+
+async def test_the_status_carries_the_time_each_stage_took(client, auth, env):
+    env.encoder.report = EncodeReport(
+        "av1_nvenc", 31, 2, True, 11, 90, 300.0, 97.4, 94.8,
+        probe_seconds=21.04, encode_seconds=[30.51, 29.9], score_seconds=[40.0, 41.26],
+    )
+    _, done = await run_to_done(client, auth, b"timed video")
+    assert done["state"] == "done"
+    assert done["timings"] == {"backup_s": None, "probe_s": 21.0, "encode_s": [30.5, 29.9], "score_s": [40.0, 41.3]}
+    assert (done["encoder"], done["quality"], done["vmaf_mean"], done["vmaf_p1"]) == ("av1_nvenc", 31, 97.4, 94.8)
+
+
+async def test_the_backup_is_timed_as_soon_as_it_is_done(bclient, bauth, env):
+    env.encoder.gate.clear()
+    payload = b"original" * 100
+    job_id = await create_backed(bclient, bauth, payload)
+    await complete(bclient, bauth, job_id, payload)
+    assert await asyncio.to_thread(env.encoder.started.wait, 5)
+    encoding = await (await bclient.get(f"/v1/jobs/{job_id}", headers=bauth)).json()
+    env.encoder.gate.set()
+    done = await wait_for_state(bclient, bauth, job_id, "done")
+    for body in (encoding, done):
+        assert set(body["timings"]) == TIMINGS_KEYS
+        assert isinstance(body["timings"]["backup_s"], float) and body["timings"]["backup_s"] >= 0
+    assert done["timings"]["backup_s"] == encoding["timings"]["backup_s"]
+    assert (encoding["timings"]["encode_s"], encoding["timings"]["score_s"]) == ([], [])
+
+
+async def test_a_failed_job_still_reports_the_timings_shape(client, auth, env):
+    env.encoder.fail = HelperError("ffmpeg stopped with an error while encoding: boom")
+    _, body = await run_to_done(client, auth)
+    assert body["state"] == "failed"
+    assert body["timings"] == {"backup_s": None, "probe_s": None, "encode_s": [], "score_s": []}
+
+
+def test_timings_survive_a_restart_and_old_state_files_have_none(tmp_path):
+    store = jobs.JobStore(tmp_path)
+    timed = store.create(str(uuid.uuid4()), ".mov", 5, "balanced")
+    timed.state, timed.timings = "failed", {"backup_s": 1.5, "probe_s": None, "encode_s": [2.0], "score_s": [3.0]}
+    store.save(timed)
+    old = store.create(str(uuid.uuid4()), ".mov", 5, "balanced")
+    raw = json.loads(old.state_path.read_text())
+    raw.pop("timings", None)
+    old.state_path.write_text(json.dumps(raw))
+    revived = jobs.JobStore(tmp_path)
+    revived.load()
+    assert revived.get(timed.id).status()["timings"] == timed.timings
+    assert revived.get(old.id).status()["timings"] == {"backup_s": None, "probe_s": None, "encode_s": [], "score_s": []}
 
 
 def test_a_restart_after_the_backup_keeps_reporting_it_and_never_touches_the_folder(tmp_path, backup_root):
