@@ -141,8 +141,9 @@ You need a PC on the same Wi-Fi as the iPhone: Windows, macOS or Linux.
    lgallery-helper encode input.mp4 output.mp4 --preset balanced
    ```
 
-   It prints a JSON report with the encoder used, the quality value, the size, and the VMAF
-   score. It never overwrites the original.
+   It prints a JSON report with the encoder used, the quality value, the size, the VMAF score,
+   and how long the quick test and each encode and quality check took. It never overwrites the
+   original.
 5. Start the helper:
 
    ```
@@ -179,9 +180,19 @@ working.
   cover art, is not carried over. The capture date, albums and original file name that the app
   needs are not read from the file; the app keeps them in its own record of the video, next to
   the vault copy.
-- It checks that the result has the same number of frames as the original, then scores it with
-  VMAF. If the score misses the preset's target, it lowers the quality number by 3 and tries
-  again, up to 3 attempts in all.
+- For each job it first backs up the original (when a backup folder is set). For a video longer
+  than two minutes it then runs a quick test: it encodes eight 3-second samples, spread over
+  the video and taken where it is busiest, at three quality numbers, scores them, and starts the
+  full encode at the highest number whose samples clear the target with some margin. The quick
+  test is not an attempt and nothing from it is kept.
+- On an NVIDIA GPU the full encode decodes the original on the GPU as well. If that fails for a
+  video, the same attempt is run again with the original decoded on the CPU.
+- It checks that the result has the same number of frames as the original, then scores the whole
+  file with VMAF, frame against frame. If the score misses the preset's target, it lowers the
+  quality number and tries again: by 3 for a narrow miss, by up to 6 for a large one, up to 3
+  full encodes in all.
+- The job status the phone reads says how long each stage took: the backup, the quick test,
+  and each encode and each quality check.
 - It deletes the received original from its work folder as soon as the converted file exists.
   The converted file stays in the work folder until the phone has fetched it and tells the
   helper to delete the job. With a backup folder set, the original is kept there instead (see
