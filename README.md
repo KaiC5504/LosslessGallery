@@ -91,8 +91,18 @@ features.
 The only network traffic is between the phone and the helper on your PC, on your own network:
 
 - The phone connects to private addresses such as `192.168.1.20`, written as numbers, never
-  to a name on the internet. `scripts/check_no_network.py` runs in CI and fails the build if
-  networking code appears anywhere outside `ios/Sources/App/LocalLink`.
+  to a name on the internet. `scripts/check_no_network.py` runs in CI and fails the build if a
+  Swift file in the app or its packages names a networking API (`URLSession`, `URLRequest`,
+  `Network`, `WebKit`, iCloud, link previews, map and geocoder lookups, `AsyncImage`, raw
+  sockets and the like) or contains an `http://` or `https://` text anywhere outside
+  `ios/Sources/App/LocalLink`, with two exceptions for the app's own private-address URLs and
+  the package manifests. Inside `LocalLink`, only `PinnedSession.swift` may name a raw
+  connection or a web view or make a `URLSession`, and it must turn off cellular, expensive and
+  constrained networks. Nothing may turn on those three, or allow Photos to download an original.
+  Any Objective-C, C or C++ source under `ios/` or `Packages/` fails the check too, because
+  only Swift is scanned. A file that creates an `AVPlayer` must also turn off AirPlay for it.
+  This is a text search, so it catches a mistake or a casual shortcut, not a determined
+  attempt.
 - The helper listens only on the private addresses of your PC. It refuses to start on any other
   address, and it refuses requests from devices that are not on a private network.
 - The link uses HTTPS with a certificate the helper makes for itself. When you pair, the phone
@@ -149,6 +159,11 @@ You need a PC on the same Wi-Fi as the iPhone: Windows, macOS or Linux.
    (the code works once and lasts 10 minutes), run `lgallery-helper pair` in another terminal.
 2. On the iPhone, open Lossless Gallery, go to Settings, choose Pair with PC and scan the code.
 
+If the PC's address changes, for example after a router restart, the phone says it cannot reach
+the PC. Give the PC a fixed address with a DHCP reservation in your router so this does not
+happen. To recover, in the app tap Settings, then Forget this PC, and pair again with a new
+code.
+
 To see the paired phones, run `lgallery-helper devices`. To forget one, run
 `lgallery-helper devices --remove ID` with the id that command prints. That phone's token stops
 working.
@@ -158,7 +173,12 @@ working.
 - It converts only HEVC and H.264 videos that have no audio or a single AAC track. It refuses
   anything else with a message, and the original stays where it is.
 - It encodes to 10-bit AV1 in an MP4 file at the same resolution, copies the audio untouched,
-  and keeps rotation, colour tags and metadata.
+  and keeps rotation and colour tags. The file also keeps the metadata the camera wrote into
+  it, including Apple's QuickTime keys for location, make and model, and creation date. It
+  copies the first video track and the audio only: any other track, such as timed metadata or
+  cover art, is not carried over. The capture date, albums and original file name that the app
+  needs are not read from the file; the app keeps them in its own record of the video, next to
+  the vault copy.
 - It checks that the result has the same number of frames as the original, then scores it with
   VMAF. If the score misses the preset's target, it lowers the quality number by 3 and tries
   again, up to 3 attempts in all.
@@ -179,6 +199,12 @@ are in [`helper/CALIBRATION.md`](helper/CALIBRATION.md).
 
 By default the helper runs at the lowest priority on half the cores of the PC, so the PC stays
 usable. Add `--full-speed` to `serve` or `encode` to use every core at normal priority.
+
+The helper listens on every private address of the PC, which can include a VPN or a virtual
+adapter such as WSL, Hyper-V or Docker, and the QR code may then name an address the phone
+cannot reach. If pairing or a later connection fails for that reason, start the helper with
+`--bind ADDRESS` for the Wi-Fi address of the PC, and `--host ADDRESS` to put that address in
+the QR code.
 
 Other options of `serve`: `--work-dir` (where videos are received and converted), `--port`,
 `--host` (the PC's address to put in the QR code), `--bind` (listen on this address only),
@@ -229,10 +255,15 @@ Two commands look at the folder:
 
 - `lgallery-helper backup show` prints the folder and its free space, or says that none is set.
 - `lgallery-helper backup verify` reads every stored video again and compares it with the
-  checksum in its note. It lists each file that has changed and each note whose video is
-  missing, and exits with status 1 if there are any. It changes nothing.
+  checksum in its note. It lists each file that has changed, each note whose video is
+  missing, each video with no note, each note it cannot read and each folder it could not open,
+  and exits with status 1 if there are any. A folder with nothing to check is not reported as
+  intact: it says so and also exits with status 1. It changes nothing.
 
 Both take `--config-dir` like the other commands.
+
+Use one helper for each backup folder. Two helpers writing to the same folder at once can
+collide on file names, and neither knows about the other's free-space check.
 
 ## Copy the vault off the phone
 
@@ -264,6 +295,10 @@ be rebuilt from these files.
 The app is signed with an Apple account, so you build it with your own. Change the bundle id
 first, because the one in the repository is registered to the project owner's account: in
 `ios/project.yml`, set `bundleIdPrefix` and `PRODUCT_BUNDLE_IDENTIFIER` to something you own.
+The id is also written out in two places that must match your new one, or conversions stop
+carrying on behind the lock screen: the `BGTaskSchedulerPermittedIdentifiers` entry in
+`ios/project.yml`, and `batchPrefix` in `ios/Sources/App/Jobs/JobRunner.swift`. A few log and
+keychain names in the sources start with the same id; they are only labels.
 
 ### With a Mac and Xcode (free Apple ID or paid account)
 
@@ -325,7 +360,8 @@ public repository's artifacts are public.
    This needs the GitHub CLI (`gh`, signed in), uv, and OpenSSL (Git for Windows includes
    one). On Windows the phone must also be visible to Apple's USB driver, which comes with the
    Apple Devices app or iTunes. The script downloads the IPA, decrypts it, installs it with
-   `pymobiledevice3`, and deletes the files again.
+   `pymobiledevice3` (a pinned version, started without the passphrase in its environment), and
+   deletes the files again.
 
 `python scripts/ipa.py build --checks-only` runs the checks without signing anything.
 
