@@ -2,9 +2,11 @@ import XCTest
 import GalleryCore
 
 final class StorageSummaryTests: XCTestCase {
-    private func sidecar(_ id: Int, _ renditions: [(original: Int64, master: Int64, role: RenditionRole)]) -> Sidecar {
+    private func sidecar(_ id: Int, _ renditions: [(original: Int64, master: Int64, role: RenditionRole)],
+                         level: CompressionLevel = .looksIdentical) -> Sidecar {
         let built = renditions.map { entry -> Rendition in
             var r = Fixtures.rendition(role: entry.role)
+            r.level = level
             r.originalSize = entry.original
             r.masterSize = entry.master
             return r
@@ -15,7 +17,7 @@ final class StorageSummaryTests: XCTestCase {
     func testTwoItemsOneOfThemUntouched() {
         let sidecars = [
             sidecar(1, [(487_159_799, 125_410_367, .original)]),
-            sidecar(2, [(100, 100, .original)]),
+            sidecar(2, [(100, 100, .original)], level: .untouched),
         ]
         let summary = StorageSummary.compute(sidecars: sidecars, pendingReclaimBytes: 0)
         XCTAssertEqual(summary.originalBytes, 487_159_899)

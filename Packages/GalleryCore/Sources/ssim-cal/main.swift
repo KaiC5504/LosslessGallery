@@ -6,14 +6,24 @@ func fail(_ message: String) -> Never {
     exit(1)
 }
 
-let arguments = CommandLine.arguments
-guard arguments.count == 5, let width = Int(arguments[3]), let height = Int(arguments[4]),
-      width > 0, height > 0 else {
-    fail("usage: ssim-cal <reference.raw> <distorted.raw> <width> <height>\n"
-         + "both files hold raw gray10le frames, e.g. from ffmpeg -pix_fmt gray10le -f rawvideo")
+let usage = """
+usage: ssim-cal <reference.raw> <distorted.raw> <width> <height>
+       ssim-cal --chroma <reference.raw> <distorted.raw> <width> <height>
+the first form reads raw gray10le frames and prints the luma SSIM mean and worst frame;
+the second reads raw yuv420p10le frames and prints the CbCr difference mean and worst frame
+"""
+
+var arguments = Array(CommandLine.arguments.dropFirst())
+let chromaMode = arguments.first == "--chroma"
+if chromaMode { arguments.removeFirst() }
+guard arguments.count == 4, let width = Int(arguments[2]), let height = Int(arguments[3]),
+      width > 0, height > 0, !chromaMode || (width % 2 == 0 && height % 2 == 0) else {
+    fail(usage)
 }
 
-let pixelCount = width * height
+let lumaCount = width * height
+let chromaCount = lumaCount / 2
+let pixelCount = chromaMode ? lumaCount + chromaCount : lumaCount
 let frameBytes = pixelCount * MemoryLayout<UInt16>.size
 
 func openFile(_ path: String) -> FileHandle {
@@ -48,20 +58,39 @@ func readFrame(_ handle: FileHandle, name: String) -> [UInt16]? {
     return pixels.map { UInt16(littleEndian: $0) }
 }
 
-let reference = openFile(arguments[1])
-let distorted = openFile(arguments[2])
+/// yuv420p10le keeps Cb and Cr in separate planes after luma; the phone sees them interleaved.
+func interleavedChroma(_ frame: [UInt16]) -> [UInt16] {
+    let planeSize = chromaCount / 2
+    var interleaved = [UInt16](repeating: 0, count: chromaCount)
+    for index in 0..<planeSize {
+        interleaved[2 * index] = frame[lumaCount + index]
+        interleaved[2 * index + 1] = frame[lumaCount + planeSize + index]
+    }
+    return interleaved
+}
+
+func score(_ referenceFrame: [UInt16], _ distortedFrame: [UInt16]) -> Double {
+    if chromaMode {
+        return ChromaDifference.mean(reference: interleavedChroma(referenceFrame),
+                                     distorted: interleavedChroma(distortedFrame))
+    }
+    return SSIM.mean(reference: referenceFrame, distorted: distortedFrame, width: width, height: height)
+}
+
+let reference = openFile(arguments[0])
+let distorted = openFile(arguments[1])
 
 var frames = 0
 var sum = 0.0
-var worst = Double.infinity
+var worst = chromaMode ? -Double.infinity : Double.infinity
 
 while let referenceFrame = readFrame(reference, name: "reference") {
     guard let distortedFrame = readFrame(distorted, name: "distorted") else {
         fail("distorted has fewer frames than reference (\(frames) matched)")
     }
-    let score = SSIM.mean(reference: referenceFrame, distorted: distortedFrame, width: width, height: height)
-    sum += score
-    worst = min(worst, score)
+    let value = score(referenceFrame, distortedFrame)
+    sum += value
+    worst = chromaMode ? max(worst, value) : min(worst, value)
     frames += 1
 }
 

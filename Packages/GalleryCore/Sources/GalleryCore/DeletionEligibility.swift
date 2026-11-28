@@ -30,23 +30,26 @@ public enum Eligibility: Equatable, Sendable {
 
 public enum DeletionEligibility {
     /// Anything the facts do not vouch for blocks: a role missing from `masterExists` or
-    /// `masterHashMatches` counts as missing or damaged, and an item without renditions as
-    /// not verified.
+    /// `masterHashMatches` counts as missing or damaged, and an unknown modification date as
+    /// changed. Deleting the asset also deletes its unedited original, so a copy of that must exist.
     public static func evaluate(_ s: Sidecar, facts: DeletionFacts) -> Eligibility {
         if !facts.assetExists {
             return .blocked("original is no longer in Photos")
         }
+        if !s.renditions.contains(where: { $0.role == .original }) {
+            return .blocked("original has not been converted")
+        }
         if facts.assetHasEdit && !s.renditions.contains(where: { $0.role == .edited }) {
             return .blocked("edited version has not been converted")
         }
-        if s.renditions.isEmpty || s.renditions.contains(where: { !isVerified($0) }) {
+        if s.renditions.contains(where: { !isVerified($0) }) {
             return .blocked("not verified")
         }
-        if let modified = facts.assetModifiedAt,
-           s.renditions.contains(where: { rendition in
-               guard let verifiedAt = rendition.verification?.verifiedAt else { return false }
-               return modified > verifiedAt
-           }) {
+        guard let modified = facts.assetModifiedAt,
+              !s.renditions.contains(where: { rendition in
+                  guard let verifiedAt = rendition.verification?.verifiedAt else { return false }
+                  return modified > verifiedAt
+              }) else {
             return .blocked("changed in Photos since it was verified")
         }
         if s.renditions.contains(where: { facts.masterExists[$0.role] != true }) {
@@ -61,8 +64,11 @@ public enum DeletionEligibility {
         return .eligible
     }
 
-    /// An untouched master is a byte copy of the original, so there is nothing to verify.
+    /// An untouched master needs no verification only while its hash still equals the original's.
     private static func isVerified(_ rendition: Rendition) -> Bool {
-        rendition.level == .untouched || rendition.verification?.passed == true
+        if rendition.level == .untouched {
+            return rendition.masterSHA256 == rendition.originalSHA256
+        }
+        return rendition.verification?.passed == true
     }
 }

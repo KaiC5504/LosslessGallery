@@ -25,5 +25,14 @@ final class HEVCPlanTests: XCTestCase {
         XCTAssertEqual(HEVCPlan.targetBitrate(sourceBitsPerSecond: .infinity, fraction: 0.5), 1_000_000)
         XCTAssertEqual(HEVCPlan.targetBitrate(sourceBitsPerSecond: 0, fraction: 0.5), 1_000_000)
         XCTAssertEqual(HEVCPlan.targetBitrate(sourceBitsPerSecond: -5_000_000, fraction: 0.5), 1_000_000)
+        XCTAssertEqual(HEVCPlan.targetBitrate(sourceBitsPerSecond: -1e300, fraction: 0.5), 1_000_000)
+        XCTAssertEqual(HEVCPlan.targetBitrate(sourceBitsPerSecond: -.greatestFiniteMagnitude, fraction: 1), 1_000_000)
+        XCTAssertEqual(HEVCPlan.targetBitrate(sourceBitsPerSecond: 1e6, fraction: .nan), 1_000_000)
+        XCTAssertEqual(HEVCPlan.targetBitrate(sourceBitsPerSecond: 1e6, fraction: -1e300), 1_000_000)
+    }
+
+    func testHugeSourcesDoNotTrap() {
+        XCTAssertGreaterThan(HEVCPlan.targetBitrate(sourceBitsPerSecond: 1e300, fraction: 0.5), 1_000_000)
+        XCTAssertGreaterThan(HEVCPlan.targetBitrate(sourceBitsPerSecond: .greatestFiniteMagnitude, fraction: 1), 1_000_000)
     }
 }

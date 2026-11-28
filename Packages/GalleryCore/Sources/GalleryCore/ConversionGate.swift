@@ -13,7 +13,7 @@ public enum GateDecision: Equatable, Sendable {
 public enum ConversionGate {
     private static let lowBatteryLevel = 0.20
 
-    /// A negative `batteryLevel` is UIDevice's "unknown" and never pauses.
+    /// UIDevice reports -1 until battery monitoring is on; that counts as low so the omission shows up.
     public static func phoneConversion(thermal: ThermalLevel, batteryLevel: Double,
                                        isCharging: Bool, lowPowerMode: Bool) -> GateDecision {
         if thermal.rawValue >= ThermalLevel.serious.rawValue {
@@ -22,7 +22,7 @@ public enum ConversionGate {
         if lowPowerMode {
             return .pause("Low Power Mode is on")
         }
-        if !isCharging && batteryLevel >= 0 && batteryLevel < lowBatteryLevel {
+        if !isCharging && batteryLevel < lowBatteryLevel {
             return .pause("Battery below 20%")
         }
         return .run

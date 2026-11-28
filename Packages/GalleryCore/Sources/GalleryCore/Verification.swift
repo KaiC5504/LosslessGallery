@@ -6,8 +6,27 @@ public struct VerificationPolicy: Codable, Equatable, Sendable {
     public var timestampToleranceSeconds: Double = 0.001
     /// Every Nth frame is compared, plus the first and the last.
     public var sampleEvery: Int = 15
+    /// Mean absolute CbCr difference in 10-bit code values; see `docs/ssim-calibration.md`.
+    public var chromaMeanMax: Double = 0.6
+    public var chromaWorstMax: Double = 1.5
 
     public init() {}
+
+    private enum CodingKeys: String, CodingKey {
+        case ssimMeanMin, ssimWorstMin, timestampToleranceSeconds, sampleEvery, chromaMeanMax, chromaWorstMax
+    }
+
+    /// Policies saved before the chroma bounds existed still decode, with the default bounds.
+    public init(from decoder: Decoder) throws {
+        self.init()
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ssimMeanMin = try container.decode(Double.self, forKey: .ssimMeanMin)
+        ssimWorstMin = try container.decode(Double.self, forKey: .ssimWorstMin)
+        timestampToleranceSeconds = try container.decode(Double.self, forKey: .timestampToleranceSeconds)
+        sampleEvery = try container.decode(Int.self, forKey: .sampleEvery)
+        chromaMeanMax = try container.decodeIfPresent(Double.self, forKey: .chromaMeanMax) ?? chromaMeanMax
+        chromaWorstMax = try container.decodeIfPresent(Double.self, forKey: .chromaWorstMax) ?? chromaWorstMax
+    }
 }
 
 public struct VerificationMeasurements: Sendable {
@@ -18,7 +37,11 @@ public struct VerificationMeasurements: Sendable {
     public var referenceAudioTracks: Int
     public var resultAudioTracks: Int
     public var audioHashesEqual: Bool
+    /// Seconds; the largest start or end difference over all audio tracks, 0 with no audio.
+    public var maxAudioTimingDelta: Double
     public var ssimSamples: [Double]
+    /// One per scored frame pair, the same pairs as `ssimSamples`.
+    public var chromaSamples: [Double]
 
     public init(
         decodeCompleted: Bool,
@@ -28,7 +51,9 @@ public struct VerificationMeasurements: Sendable {
         referenceAudioTracks: Int,
         resultAudioTracks: Int,
         audioHashesEqual: Bool,
-        ssimSamples: [Double]
+        maxAudioTimingDelta: Double,
+        ssimSamples: [Double],
+        chromaSamples: [Double]
     ) {
         self.decodeCompleted = decodeCompleted
         self.referenceFrameCount = referenceFrameCount
@@ -37,7 +62,9 @@ public struct VerificationMeasurements: Sendable {
         self.referenceAudioTracks = referenceAudioTracks
         self.resultAudioTracks = resultAudioTracks
         self.audioHashesEqual = audioHashesEqual
+        self.maxAudioTimingDelta = maxAudioTimingDelta
         self.ssimSamples = ssimSamples
+        self.chromaSamples = chromaSamples
     }
 
     /// 0 when there are no samples.
@@ -48,6 +75,16 @@ public struct VerificationMeasurements: Sendable {
     /// 0 when there are no samples.
     public var ssimWorst: Double {
         ssimSamples.min() ?? 0
+    }
+
+    /// 0 when there are no samples.
+    public var chromaMean: Double {
+        chromaSamples.isEmpty ? 0 : chromaSamples.reduce(0, +) / Double(chromaSamples.count)
+    }
+
+    /// The largest difference; 0 when there are no samples.
+    public var chromaWorst: Double {
+        chromaSamples.max() ?? 0
     }
 }
 
@@ -61,9 +98,9 @@ public enum VerificationVerdict {
         if m.referenceFrameCount != m.resultFrameCount {
             return (false, "frame count differs (\(m.referenceFrameCount) vs \(m.resultFrameCount))")
         }
-        // Negated so a NaN delta fails instead of slipping through.
-        if !(m.maxTimestampDelta <= policy.timestampToleranceSeconds) {
-            return (false, String(format: "timestamps differ by %.1f ms", m.maxTimestampDelta * 1000))
+        // Every comparison below is written so a NaN fails it.
+        if !(abs(m.maxTimestampDelta) <= policy.timestampToleranceSeconds) {
+            return (false, String(format: "timestamps differ by %.1f ms", abs(m.maxTimestampDelta) * 1000))
         }
         if m.referenceAudioTracks != m.resultAudioTracks {
             return (false, "audio tracks differ")
@@ -71,16 +108,30 @@ public enum VerificationVerdict {
         if m.referenceAudioTracks > 0 && !m.audioHashesEqual {
             return (false, "audio differs")
         }
-        if m.ssimSamples.isEmpty || m.ssimSamples.contains(where: \.isNaN) {
+        if !(abs(m.maxAudioTimingDelta) <= policy.timestampToleranceSeconds) {
+            return (false, String(format: "audio timing differs by %.1f ms", abs(m.maxAudioTimingDelta) * 1000))
+        }
+        if m.ssimSamples.isEmpty || m.ssimSamples.contains(where: { !$0.isFinite || $0 > 1 }) {
             return (false, "quality not measured")
         }
         let mean = m.ssimMean
-        if mean < policy.ssimMeanMin {
+        if !(mean >= policy.ssimMeanMin) {
             return (false, "quality below threshold (mean \(format(mean)) < \(threshold(policy.ssimMeanMin)))")
         }
         let worst = m.ssimWorst
-        if worst < policy.ssimWorstMin {
+        if !(worst >= policy.ssimWorstMin) {
             return (false, "quality below threshold (worst \(format(worst)) < \(threshold(policy.ssimWorstMin)))")
+        }
+        if m.chromaSamples.count != m.ssimSamples.count || m.chromaSamples.contains(where: { !$0.isFinite || $0 < 0 }) {
+            return (false, "colour not measured")
+        }
+        let chromaMean = m.chromaMean
+        if !(chromaMean <= policy.chromaMeanMax) {
+            return (false, "colour differs (mean \(chromaFormat(chromaMean)) > \(threshold(policy.chromaMeanMax)))")
+        }
+        let chromaWorst = m.chromaWorst
+        if !(chromaWorst <= policy.chromaWorstMax) {
+            return (false, "colour differs (worst \(chromaFormat(chromaWorst)) > \(threshold(policy.chromaWorstMax)))")
         }
         return (true, nil)
     }
@@ -89,7 +140,28 @@ public enum VerificationVerdict {
         String(format: "%.4f", value)
     }
 
+    private static func chromaFormat(_ value: Double) -> String {
+        String(format: "%.2f", value)
+    }
+
     private static func threshold(_ value: Double) -> String {
         String(format: "%g", value)
+    }
+}
+
+public enum ChromaDifference {
+    /// Mean absolute difference of two interleaved CbCr planes, in 10-bit code values.
+    /// `.infinity` when the buffers are empty or differ in size.
+    public static func mean(reference: [UInt16], distorted: [UInt16]) -> Double {
+        guard !reference.isEmpty, reference.count == distorted.count else { return .infinity }
+        var total = 0
+        reference.withUnsafeBufferPointer { ref in
+            distorted.withUnsafeBufferPointer { dis in
+                for index in 0..<ref.count {
+                    total += abs(Int(ref[index]) - Int(dis[index]))
+                }
+            }
+        }
+        return Double(total) / Double(reference.count)
     }
 }

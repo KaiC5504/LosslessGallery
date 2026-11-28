@@ -40,8 +40,12 @@ final class ConversionGateTests: XCTestCase {
         XCTAssertEqual(gate(battery: 0.05, charging: true), .run)
     }
 
-    func testUnknownBatteryLevelDoesNotPause() {
-        XCTAssertEqual(gate(battery: -1), .run)
+    func testNegativeBatteryLevelOffTheChargerPausesLikeAnyLowLevel() {
+        XCTAssertEqual(gate(battery: -1), .pause("Battery below 20%"))
+    }
+
+    func testNegativeBatteryLevelOnTheChargerRuns() {
+        XCTAssertEqual(gate(battery: -1, charging: true), .run)
     }
 
     func testThermalReasonComesFirst() {

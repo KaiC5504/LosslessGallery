@@ -125,6 +125,9 @@ public struct VerificationRecord: Codable, Equatable, Sendable {
     public var encoder: String
     public var passed: Bool
     public var failureReason: String?
+    /// Mean and worst CbCr difference in 10-bit code values; nil on records saved before the check existed.
+    public var chromaMean: Double?
+    public var chromaWorst: Double?
 
     public init(
         verifiedAt: Date,
@@ -140,7 +143,9 @@ public struct VerificationRecord: Codable, Equatable, Sendable {
         helperVMAFWorst1Percent: Double? = nil,
         encoder: String,
         passed: Bool,
-        failureReason: String? = nil
+        failureReason: String? = nil,
+        chromaMean: Double? = nil,
+        chromaWorst: Double? = nil
     ) {
         self.verifiedAt = verifiedAt
         self.decodedFrameCount = decodedFrameCount
@@ -156,5 +161,7 @@ public struct VerificationRecord: Codable, Equatable, Sendable {
         self.encoder = encoder
         self.passed = passed
         self.failureReason = failureReason
+        self.chromaMean = chromaMean
+        self.chromaWorst = chromaWorst
     }
 }
