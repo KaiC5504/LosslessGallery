@@ -27,8 +27,10 @@ struct ConversionSettingsSection: View {
         }
 
         Section {
-            ThresholdRow(title: "Minimum SSIM mean", value: threshold(\.ssimMeanMin))
-            ThresholdRow(title: "Minimum SSIM worst", value: threshold(\.ssimWorstMin))
+            ThresholdRow(title: "Minimum SSIM mean", range: AppSettings.ssimMeanRange,
+                         value: threshold(\.ssimMeanMin))
+            ThresholdRow(title: "Minimum SSIM worst", range: AppSettings.ssimWorstRange,
+                         value: threshold(\.ssimWorstMin))
             Button("Reset to defaults") {
                 // Removed rather than stored, so a later build's recalibrated defaults apply.
                 policyData = nil
@@ -58,7 +60,9 @@ struct ConversionSettingsSection: View {
             get: { policy[keyPath: keyPath] },
             set: { value in
                 var updated = policy
-                updated[keyPath: keyPath] = value
+                // Slider steps add float noise (0.9840000000000001), which would keep the policy
+                // from ever equalling the defaults again.
+                updated[keyPath: keyPath] = (value * 1000).rounded() / 1000
                 policyData = AppSettings.encodePolicy(updated)
             })
     }
@@ -70,6 +74,7 @@ struct ConversionSettingsSection: View {
 
 private struct ThresholdRow: View {
     let title: String
+    let range: ClosedRange<Double>
     @Binding var value: Double
 
     var body: some View {
@@ -78,7 +83,7 @@ private struct ThresholdRow: View {
                 Text(ConversionSettingsSection.format(value))
                     .monospacedDigit()
             }
-            Slider(value: $value, in: AppSettings.ssimThresholdRange, step: 0.001) {
+            Slider(value: $value, in: range, step: 0.001) {
                 Text(title)
             }
         }

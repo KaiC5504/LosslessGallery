@@ -13,8 +13,11 @@ enum AppSettings {
 
     static let presets = ["balanced", "smaller"]
 
-    /// At the bottom a garbled encode is still turned down; at 1.0 no lossy encode could pass.
-    static let ssimThresholdRange: ClosedRange<Double> = 0.90...0.999
+    /// The floors sit above the calibration's deliberately bad encode (CRF 58: mean 0.9710,
+    /// worst 0.9537, docs/ssim-calibration.md), so no setting lets it pass; at 1.0 no lossy
+    /// encode could.
+    static let ssimMeanRange: ClosedRange<Double> = 0.975...0.999
+    static let ssimWorstRange: ClosedRange<Double> = 0.960...0.999
 
     static var verificationPolicy: VerificationPolicy {
         get { decodePolicy(defaults.data(forKey: Keys.verificationPolicy)) }
@@ -41,14 +44,24 @@ enum AppSettings {
         set { defaults.set(Int(max(0, newValue)), forKey: Keys.pendingReclaimBytes) }
     }
 
-    /// No value, or one this build cannot read, gives the defaults. Thresholds stored outside
-    /// `ssimThresholdRange` are pulled back into it.
+    /// No value gives the defaults. Thresholds stored outside their range are pulled back into it;
+    /// every other field is left as decoded.
     static func decodePolicy(_ data: Data?) -> VerificationPolicy {
-        guard let data, var policy = try? JSONDecoder().decode(VerificationPolicy.self, from: data) else {
-            return VerificationPolicy()
+        guard let data else { return VerificationPolicy() }
+        var policy: VerificationPolicy
+        if let decoded = try? JSONDecoder().decode(VerificationPolicy.self, from: data) {
+            policy = decoded
+        } else {
+            // Written before the policy gained fields, so the full decode fails on the missing keys;
+            // the owner's two thresholds still carry over onto today's defaults.
+            policy = VerificationPolicy()
+            if let stored = try? JSONDecoder().decode(StoredThresholds.self, from: data) {
+                policy.ssimMeanMin = stored.ssimMeanMin ?? policy.ssimMeanMin
+                policy.ssimWorstMin = stored.ssimWorstMin ?? policy.ssimWorstMin
+            }
         }
-        policy.ssimMeanMin = clampThreshold(policy.ssimMeanMin)
-        policy.ssimWorstMin = clampThreshold(policy.ssimWorstMin)
+        policy.ssimMeanMin = clamp(policy.ssimMeanMin, to: ssimMeanRange)
+        policy.ssimWorstMin = clamp(policy.ssimWorstMin, to: ssimWorstRange)
         return policy
     }
 
@@ -58,7 +71,12 @@ enum AppSettings {
 
     private static var defaults: UserDefaults { .standard }
 
-    private static func clampThreshold(_ value: Double) -> Double {
-        min(max(value, ssimThresholdRange.lowerBound), ssimThresholdRange.upperBound)
+    private static func clamp(_ value: Double, to range: ClosedRange<Double>) -> Double {
+        min(max(value, range.lowerBound), range.upperBound)
+    }
+
+    private struct StoredThresholds: Decodable {
+        var ssimMeanMin: Double?
+        var ssimWorstMin: Double?
     }
 }
