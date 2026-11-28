@@ -50,8 +50,7 @@ struct LibraryVideoGrid: View {
     @State private var selecting = false
     @State private var selection: Set<String> = []
     @State private var viewing: ViewerRequest?
-    @State private var convertAssets: [PHAsset] = []
-    @State private var showingConvert = false
+    @State private var converting: ConvertRequest?
 
     private static let spacing: CGFloat = 2
     private let columns = Array(repeating: GridItem(.flexible(), spacing: LibraryVideoGrid.spacing), count: 3)
@@ -99,8 +98,7 @@ struct LibraryVideoGrid: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Convert…") {
-                        convertAssets = selectedAssets(in: shown)
-                        showingConvert = true
+                        converting = ConvertRequest(assets: selectedAssets(in: shown))
                     }
                     .disabled(selectedAssets(in: shown).isEmpty)
                 }
@@ -114,8 +112,8 @@ struct LibraryVideoGrid: View {
         .fullScreenCover(item: $viewing) { request in
             ViewerScreen(entries: request.entries, start: request.start, model: model)
         }
-        .sheet(isPresented: $showingConvert) {
-            ConvertSheet(assets: convertAssets) {
+        .sheet(item: $converting) { request in
+            ConvertSheet(assets: request.assets) {
                 endSelection()
             }
         }
@@ -250,6 +248,13 @@ struct LibraryVideoGrid: View {
 
 /// The list as it was when the video was tapped, so the viewer pages in that order while the
 /// library keeps changing underneath.
+/// The sheet is handed its videos with the request: a sheet shown by a flag is built from the
+/// state as it was before the tap, and opened on an empty selection.
+private struct ConvertRequest: Identifiable {
+    let id = UUID()
+    let assets: [PHAsset]
+}
+
 private struct ViewerRequest: Identifiable {
     let id = UUID()
     let entries: [LibraryEntry]
