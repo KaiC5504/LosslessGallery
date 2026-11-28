@@ -6,6 +6,13 @@ struct ItemDetailView: View {
     let entry: LibraryEntry
     let model: LibraryModel
 
+    @State private var comparison: CompareTarget? = nil
+
+    init(entry: LibraryEntry, model: LibraryModel) {
+        self.entry = entry
+        self.model = model
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             VideoPlayerView(source: playbackSource)
@@ -17,12 +24,36 @@ struct ItemDetailView: View {
                 case .inPhotos(let photo):
                     PhotosItemDetails(asset: model.asset(localIdentifier: photo.localIdentifier))
                 case .converted(let sidecar, let originalStillInPhotos):
+                    if let target = compareTarget {
+                        Section {
+                            Button {
+                                comparison = target
+                            } label: {
+                                Label("Compare with the original", systemImage: "rectangle.split.2x1")
+                            }
+                        }
+                    }
                     VaultItemDetails(sidecar: sidecar, originalStillInPhotos: originalStillInPhotos)
                 }
             }
         }
         .navigationTitle(DetailFormat.date(entry.captureDate))
         .navigationBarTitleDisplayMode(.inline)
+        .fullScreenCover(item: $comparison) { target in
+            CompareView(asset: target.asset, rendition: target.rendition, master: target.master)
+        }
+    }
+
+    /// Only while the original is still in Photos, and not for a copy stored untouched: the same
+    /// bytes have nothing to compare.
+    private var compareTarget: CompareTarget? {
+        guard case .converted(let sidecar, true) = entry,
+              let identifier = sidecar.photosLocalIdentifier,
+              let asset = model.asset(localIdentifier: identifier),
+              let master = model.playableMaster(of: sidecar),
+              master.rendition.masterSHA256 != master.rendition.originalSHA256
+        else { return nil }
+        return CompareTarget(asset: asset, rendition: master.rendition, master: master.url)
     }
 
     private var playbackSource: PlaybackSource {
@@ -58,6 +89,14 @@ struct ItemDetailView: View {
         guard width > 0, height > 0 else { return 16.0 / 9.0 }
         return CGFloat(width) / CGFloat(height)
     }
+}
+
+private struct CompareTarget: Identifiable {
+    let asset: PHAsset
+    let rendition: Rendition
+    let master: URL
+
+    var id: String { asset.localIdentifier }
 }
 
 private struct PhotosItemDetails: View {
