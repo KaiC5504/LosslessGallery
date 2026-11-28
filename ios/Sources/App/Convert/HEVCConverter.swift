@@ -114,7 +114,7 @@ final class HEVCConverter: @unchecked Sendable {
             var audioInputs: [CMPersistentTrackID: AVAssetWriterInput] = [:]
             for track in audioTracks {
                 let audio = try await addAudio(track, reader: reader, writer: writer)
-                let trackID = try await track.load(.trackID)
+                let trackID = track.trackID
                 channels.append(audio)
                 audioInputs[trackID] = audio.input
             }
@@ -159,14 +159,22 @@ final class HEVCConverter: @unchecked Sendable {
             throw HEVCConverterError.unsupported("the encoder refused \(source.summary)")
         }
 
-        let output = AVAssetReaderTrackOutput(
-            track: track, outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: source.pixelFormat])
+        // Without wide colour allowed the reader may match BT.2020 frames to BT.709, and the
+        // result would then carry converted pixels under the source's tags.
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            kCVPixelBufferPixelFormatTypeKey as String: source.pixelFormat,
+            AVVideoAllowWideColorKey: true,
+        ])
         output.alwaysCopiesSampleData = false
         let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
         input.expectsMediaDataInRealTime = false
         input.transform = transform
-        // The source's own time scale holds its timestamps exactly; a coarser one would round them.
-        if timeScale > 0 { input.mediaTimeScale = timeScale }
+        // The source's own time scale holds its timestamps exactly; the default 600 would round
+        // them, and the edit list's times with them.
+        if timeScale > 0 {
+            input.mediaTimeScale = timeScale
+            writer.movieTimeScale = timeScale
+        }
         input.metadata = metadata
         let channel = Channel(output: output, input: input, isVideo: true)
         try attach(channel, reader: reader, writer: writer, what: "the video track")
@@ -238,8 +246,12 @@ final class HEVCConverter: @unchecked Sendable {
                     outputEnded(channel, reader: reader)
                     return
                 }
-                // A buffer with no picture in it is not a frame, and the encoder would refuse it.
-                if channel.isVideo, CMSampleBufferGetImageBuffer(sample) == nil { continue }
+                // Skipping a picture-less buffer would surface later as an unexplained frame-count
+                // mismatch, and the encoder would refuse it anyway.
+                if channel.isVideo, CMSampleBufferGetImageBuffer(sample) == nil {
+                    end(.failure(HEVCConverterError.readFailed))
+                    return
+                }
                 guard channel.input.append(sample) else {
                     end(.failure(writer.error ?? HEVCConverterError.writeFailed))
                     return
