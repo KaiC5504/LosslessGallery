@@ -3,7 +3,8 @@ import UIKit
 import Photos
 
 enum VaultWarning {
-    static let text = "Everything you convert lives only inside this app. Deleting the app deletes your library. There is no cloud backup."
+    static let text = "Everything you convert lives only inside this app. Deleting the app deletes your library. There is no cloud backup, and the vault is kept out of iPhone backups, so restoring this iPhone or moving to a new one does not bring your converted videos along."
+    static let lossy = "Converting is lossy: a converted video keeps its original resolution and is tuned to look the same, and each one is checked against its original before it is kept."
 }
 
 /// Shown once: the warning, then the request for Photos access. What follows a refusal is
@@ -15,16 +16,25 @@ struct OnboardingView: View {
 
     var body: some View {
         VStack(spacing: 24) {
-            Spacer()
-            Image(systemName: "exclamationmark.lock")
-                .font(.system(size: 56))
-                .foregroundStyle(.orange)
-            Text("Before you start")
-                .font(.title.bold())
-            Text(VaultWarning.text)
-                .font(.body)
-                .multilineTextAlignment(.center)
-            Spacer()
+            // Two paragraphs no longer fit a small iPhone at large text sizes.
+            ScrollView {
+                VStack(spacing: 24) {
+                    Image(systemName: "exclamationmark.lock")
+                        .font(.system(size: 56))
+                        .foregroundStyle(.orange)
+                    Text("Before you start")
+                        .font(.title.bold())
+                    Text(VaultWarning.text)
+                        .font(.body)
+                        .multilineTextAlignment(.center)
+                    Text(VaultWarning.lossy)
+                        .font(.body)
+                        .multilineTextAlignment(.center)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 48)
+            }
+            .scrollBounceBehavior(.basedOnSize)
             Button {
                 asking = true
                 Task {

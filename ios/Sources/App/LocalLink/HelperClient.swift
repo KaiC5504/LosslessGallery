@@ -87,17 +87,27 @@ final class HelperClient: @unchecked Sendable {
         let fileManager = FileManager.default
         let folder = url.deletingLastPathComponent()
         try fileManager.createDirectory(at: folder, withIntermediateDirectories: true)
-        if !fileManager.fileExists(atPath: url.path) {
+        // The staged file may have a second name, the vault's master after a commit, and
+        // writing through it would change that file too. A restart unlinks it and starts a new one.
+        var position: Int64 = 0
+        if let existing = Self.singlyLinkedSize(at: url) {
+            position = ResultDownload.resumeOffset(resumeFrom: resumeFrom, onDisk: existing,
+                                                   expectedSize: expectedSize)
+        }
+        if position == 0 {
+            if fileManager.fileExists(atPath: url.path) {
+                try fileManager.removeItem(at: url)
+            }
             guard fileManager.createFile(atPath: url.path, contents: nil) else {
                 throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: url.path])
             }
         }
         let handle = try FileHandle(forWritingTo: url)
         do {
-            let onDisk = Int64(try handle.seekToEnd())
-            var position = ResultDownload.resumeOffset(resumeFrom: resumeFrom, onDisk: onDisk,
-                                                       expectedSize: expectedSize)
-            try handle.truncate(atOffset: UInt64(position))
+            // Only a file with no other name gets here with bytes to keep, so cutting it is safe.
+            if Int64(try handle.seekToEnd()) > position {
+                try handle.truncate(atOffset: UInt64(position))
+            }
             try handle.seek(toOffset: UInt64(position))
             let free = (try? folder.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
                 .volumeAvailableCapacityForImportantUsage
@@ -215,6 +225,15 @@ final class HelperClient: @unchecked Sendable {
         } catch {
             throw HelperError.server("The helper's answer could not be read.")
         }
+    }
+
+    /// The size of the regular file at `url` when nothing else links to it; nil otherwise.
+    private static func singlyLinkedSize(at url: URL) -> Int64? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              (attributes[.type] as? FileAttributeType) == .typeRegular,
+              (attributes[.referenceCount] as? NSNumber)?.intValue == 1,
+              let size = (attributes[.size] as? NSNumber)?.int64Value else { return nil }
+        return size
     }
 
     /// The token goes into a header, so only characters that cannot break one are accepted.

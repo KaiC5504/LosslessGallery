@@ -21,7 +21,8 @@ private struct ActivityList: View {
     let library: LibraryModel
     let thumbnails: ThumbnailProvider
 
-    private static let finishedShown = 100
+    /// Only converted jobs are capped: a failed one stays listed until it is retried.
+    private static let convertedShown = 100
 
     var body: some View {
         if feed.jobs.isEmpty {
@@ -51,12 +52,21 @@ private struct ActivityList: View {
                         }
                     }
                 }
-                let finished = feed.jobs.filter(\.state.isTerminal)
+                let notConverted = feed.jobs.filter { $0.state == .failed || $0.state == .cancelled }
                     .sorted { $0.updatedAt > $1.updatedAt }
-                    .prefix(Self.finishedShown)
-                if !finished.isEmpty {
-                    Section("Finished") {
-                        ForEach(Array(finished)) { job in
+                if !notConverted.isEmpty {
+                    Section("Not converted") {
+                        ForEach(notConverted) { job in
+                            row(job)
+                        }
+                    }
+                }
+                let converted = feed.jobs.filter { $0.state == .committed }
+                    .sorted { $0.updatedAt > $1.updatedAt }
+                    .prefix(Self.convertedShown)
+                if !converted.isEmpty {
+                    Section("Converted") {
+                        ForEach(Array(converted)) { job in
                             row(job)
                         }
                     }
@@ -191,7 +201,11 @@ private struct JobRow: View {
     }
 
     private func load() async {
-        guard let asset = library.asset(localIdentifier: job.photosLocalIdentifier) else { return }
+        guard let asset = library.asset(localIdentifier: job.photosLocalIdentifier) else {
+            // Gone from Photos, after Delete Originals say; the vault remembers the name.
+            filename = library.vaultFilename(photosLocalIdentifier: job.photosLocalIdentifier)
+            return
+        }
         filename = OriginalReader.resource(for: asset, role: .original)?.originalFilename
         let pixels = CGSize(width: Self.side * displayScale, height: Self.side * displayScale)
         for await next in thumbnails.photoThumbnails(for: asset, pixelSize: pixels) {

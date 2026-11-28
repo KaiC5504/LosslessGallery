@@ -17,11 +17,12 @@ struct ConvertSheet: View {
     @State private var preset = AppSettings.defaultPreset
     @State private var choseDefault = false
     @State private var queueing = false
-    @State private var skipped: [SkippedVideo]?
+    @State private var outcome: EnqueueOutcome?
     @State private var problem: String?
     @State private var backupLine: String?
 
-    /// `onQueued` runs once the jobs are in the queue, before any skipped videos are listed.
+    /// `onQueued` runs once jobs are in the queue, before any skipped videos are listed; not at
+    /// all when nothing was added.
     init(assets: [PHAsset], onQueued: @escaping () -> Void = {}) {
         self.assets = assets
         self.onQueued = onQueued
@@ -30,13 +31,13 @@ struct ConvertSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                if let skipped {
-                    result(skipped)
+                if let outcome {
+                    result(outcome)
                 } else {
                     choices
                 }
             }
-            .navigationTitle(skipped == nil ? "Convert \(countText)" : "Added to Activity")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbarItems }
         }
@@ -49,7 +50,7 @@ struct ConvertSheet: View {
 
     @ToolbarContentBuilder
     private var toolbarItems: some ToolbarContent {
-        if skipped == nil {
+        if outcome == nil {
             ToolbarItem(placement: .cancellationAction) {
                 Button("Cancel") { dismiss() }
                     .disabled(queueing)
@@ -90,6 +91,7 @@ struct ConvertSheet: View {
                 if route == .pcAV1, let backupLine {
                     Text(backupLine)
                 }
+                Text(Self.lossyLine)
             }
         }
 
@@ -103,7 +105,7 @@ struct ConvertSheet: View {
             } header: {
                 Text("Preset")
             } footer: {
-                Text("Smaller saves more space. Either way each result is checked against its original on this iPhone before it goes into the vault.")
+                Text("Smaller saves more space. Either way the result must pass the same check.")
             }
         }
 
@@ -116,9 +118,12 @@ struct ConvertSheet: View {
     }
 
     @ViewBuilder
-    private func result(_ skipped: [SkippedVideo]) -> some View {
+    private func result(_ outcome: EnqueueOutcome) -> some View {
         Section {
-            ForEach(skipped) { video in
+            if outcome.alreadyConverted > 0 {
+                Text("\(outcome.alreadyConverted) already converted, skipped")
+            }
+            ForEach(outcome.skipped) { video in
                 VStack(alignment: .leading, spacing: 2) {
                     Text(video.filename)
                         .lineLimit(1)
@@ -131,12 +136,27 @@ struct ConvertSheet: View {
         } header: {
             Text("Skipped")
         } footer: {
-            Text("Skipped videos stay in Photos as they are. Everything else is in Activity.")
+            Text(Self.resultFooter(outcome))
         }
+    }
+
+    private var title: String {
+        guard let outcome else { return "Convert \(countText)" }
+        return outcome.added > 0 ? "Added to Activity" : "Nothing Added"
     }
 
     private var countText: String {
         assets.count == 1 ? "1 Video" : "\(assets.count) Videos"
+    }
+
+    private static let lossyLine = "The conversion is lossy: it keeps the original resolution and is tuned to look the same, and every result is checked against its original before it is kept."
+
+    private static func resultFooter(_ outcome: EnqueueOutcome) -> String {
+        guard outcome.added > 0 else {
+            return "Nothing was added to Activity. Skipped videos stay in Photos as they are."
+        }
+        let added = outcome.added == 1 ? "1 conversion was" : "\(outcome.added) conversions were"
+        return "\(added) added to Activity. Skipped videos stay in Photos as they are."
     }
 
     private var pcName: String? {
@@ -187,13 +207,15 @@ struct ConvertSheet: View {
         let preset = self.preset
         Task {
             do {
-                let skipped = try await runner.enqueue(assets: assets, route: route, preset: preset)
+                let outcome = try await runner.enqueueCounting(assets: assets, route: route, preset: preset)
                 queueing = false
-                onQueued()
-                if skipped.isEmpty {
+                if outcome.added > 0 {
+                    onQueued()
+                }
+                if outcome.skipped.isEmpty, outcome.alreadyConverted == 0, outcome.added > 0 {
                     dismiss()
                 } else {
-                    self.skipped = skipped
+                    self.outcome = outcome
                 }
             } catch let error as JobRunnerError {
                 queueing = false

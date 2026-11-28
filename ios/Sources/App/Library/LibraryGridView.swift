@@ -88,6 +88,15 @@ struct LibraryVideoGrid: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Cancel") { endSelection() }
                 }
+                ToolbarItem(placement: .topBarLeading) {
+                    let selectable = selectableIDs(in: shown)
+                    if !selectable.isEmpty, selectable.isSubset(of: selection) {
+                        Button("Deselect All") { selection.subtract(selectable) }
+                    } else {
+                        Button("Select All") { selection.formUnion(selectable) }
+                            .disabled(selectable.isEmpty)
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Convert…") {
                         convertAssets = selectedAssets(in: shown)
@@ -141,6 +150,7 @@ struct LibraryVideoGrid: View {
                                 let selected = selection.contains(entry.id)
                                 LibraryCell(entry: entry, source: model.thumbnailSource(for: entry),
                                             size: model.byteSize(of: entry),
+                                            fullyConverted: model.isFullyConverted(entry),
                                             thumbnails: thumbnails, pixelSize: pixelSize,
                                             generation: thumbnails.generation)
                                     .overlay(alignment: .topLeading) {
@@ -182,6 +192,11 @@ struct LibraryVideoGrid: View {
 
     private func selectedAssets(in shown: [LibraryEntry]) -> [PHAsset] {
         shown.filter { selection.contains($0.id) }.compactMap(asset(for:))
+    }
+
+    /// What is on screen now, the current album and filter, that can be sent for conversion.
+    private func selectableIDs(in shown: [LibraryEntry]) -> Set<String> {
+        Set(shown.filter { asset(for: $0) != nil }.map(\.id))
     }
 
     private func selectionTitle(in shown: [LibraryEntry]) -> String {
@@ -301,6 +316,7 @@ private struct LibraryCell: View {
     let entry: LibraryEntry
     let source: ThumbnailSource
     let size: Int64?
+    let fullyConverted: Bool
     let thumbnails: ThumbnailProvider
     let pixelSize: CGSize
     let generation: Int
@@ -341,7 +357,10 @@ private struct LibraryCell: View {
                 if originalStillInPhotos {
                     badge("Original still in Photos", systemImage: "photo.on.rectangle")
                 }
-                badge("Converted", systemImage: "checkmark.seal.fill")
+                // An edited video with one of its two versions converted is not done yet.
+                if fullyConverted {
+                    badge("Converted", systemImage: "checkmark.seal.fill")
+                }
             }
             .padding(4)
         }

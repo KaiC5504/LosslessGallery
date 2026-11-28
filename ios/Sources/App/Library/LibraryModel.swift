@@ -38,6 +38,11 @@ private struct FoundSize: Sendable {
     let bytes: Int64?
 }
 
+private struct KnownEdit {
+    let modified: Date?
+    let hasEdit: Bool
+}
+
 /// Every video once, from Photos and from the vault index, kept current as either changes.
 @MainActor
 final class LibraryModel: ObservableObject {
@@ -76,6 +81,11 @@ final class LibraryModel: ObservableObject {
     private var assets: [String: PHAsset] = [:]
     private var records: [UUID: ItemRecord] = [:]
     private var sidecars: [Sidecar] = []
+    /// The item each Photos video converts into, an untrashed one when there are two.
+    private var sidecarsByPhoto: [String: Sidecar] = [:]
+    /// Reading an asset's resources is too slow to repeat per tile and render; an edit always
+    /// changes the modification date.
+    private var knownEdits: [String: KnownEdit] = [:]
     /// `entries` without the filter, which album counts and covers ignore.
     private var allEntries: [LibraryEntry] = []
     private var photosSubscription: AnyCancellable?
@@ -118,6 +128,34 @@ final class LibraryModel: ObservableObject {
 
     func asset(localIdentifier: String) -> PHAsset? {
         assets[localIdentifier]
+    }
+
+    /// The name the vault keeps for a video, for when Photos no longer has it.
+    func vaultFilename(photosLocalIdentifier: String) -> String? {
+        sidecarsByPhoto[photosLocalIdentifier]?.originalFilename
+    }
+
+    /// The queue's rule (`ConversionCoverage`): every rendition Photos has now is converted, or,
+    /// with the original gone from Photos, every one the vault holds.
+    func isFullyConverted(_ entry: LibraryEntry) -> Bool {
+        guard case .converted(let sidecar, let originalStillInPhotos) = entry else { return false }
+        guard originalStillInPhotos, let identifier = sidecar.photosLocalIdentifier,
+              let asset = assets[identifier] else {
+            return ConversionCoverage.isFullyConverted(sidecar, photos: nil)
+        }
+        return ConversionCoverage.isFullyConverted(sidecar, photos: photosVersion(of: asset))
+    }
+
+    private func photosVersion(of asset: PHAsset) -> PhotosVersion {
+        let id = asset.localIdentifier
+        let modified = asset.modificationDate
+        if let known = knownEdits[id], known.modified == modified {
+            return PhotosVersion(hasEdit: known.hasEdit, modifiedAt: modified)
+        }
+        // The same test the queue uses to decide whether an edited video is converted too.
+        let hasEdit = OriginalReader.resource(for: asset, role: .edited) != nil
+        knownEdits[id] = KnownEdit(modified: modified, hasEdit: hasEdit)
+        return PhotosVersion(hasEdit: hasEdit, modifiedAt: modified)
     }
 
     func playableMaster(of sidecar: Sidecar) -> (url: URL, rendition: Rendition)? {
@@ -217,6 +255,7 @@ final class LibraryModel: ObservableObject {
         }
         assets = byID
         knownSizes = knownSizes.filter { byID[$0.key] != nil }
+        knownEdits = knownEdits.filter { byID[$0.key] != nil }
         for id in changed {
             knownSizes[id] = nil
         }
@@ -230,6 +269,13 @@ final class LibraryModel: ObservableObject {
     private func applyIndex(_ records: [ItemRecord]) {
         self.records = Dictionary(records.map { ($0.sidecar.itemID, $0) }, uniquingKeysWith: { first, _ in first })
         sidecars = records.map(\.sidecar)
+        var byPhoto: [String: Sidecar] = [:]
+        for sidecar in sidecars {
+            guard let id = sidecar.photosLocalIdentifier else { continue }
+            if let kept = byPhoto[id], kept.trashedAt == nil { continue }
+            byPhoto[id] = sidecar
+        }
+        sidecarsByPhoto = byPhoto
         rebuild()
     }
 

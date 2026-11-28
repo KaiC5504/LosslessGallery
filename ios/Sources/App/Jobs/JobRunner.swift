@@ -13,6 +13,14 @@ struct SkippedVideo: Identifiable, Sendable {
     let reason: String
 }
 
+struct EnqueueOutcome: Sendable {
+    /// Conversions, not videos: an edited video can be two.
+    var added = 0
+    /// Videos whose every current rendition already has a verified conversion in the vault.
+    var alreadyConverted = 0
+    var skipped: [SkippedVideo] = []
+}
+
 enum JobRunnerError: LocalizedError {
     case notInPhotos
     case notEnoughSpace(needed: Int64)
@@ -22,6 +30,7 @@ enum JobRunnerError: LocalizedError {
     case originalChanged
     case resultMissing
     case sizeChanged(expected: Int64, read: Int64)
+    case impossibleResultSize
     /// `enqueue` stopped part way; the first `added` jobs are in the queue and running.
     case partlyQueued(added: Int, reason: String)
 
@@ -47,6 +56,8 @@ enum JobRunnerError: LocalizedError {
             return "The converted file was gone before it could be checked. Retry to convert it again."
         case .sizeChanged(let expected, let read):
             return "Photos handed over \(Self.format(read)) of a \(Self.format(expected)) video, so it was not converted."
+        case .impossibleResultSize:
+            return "The PC reported a size for the converted video that cannot be right, so it was not brought back."
         }
     }
 
@@ -185,34 +196,46 @@ actor JobRunner {
         }
     }
 
-    /// Skips special videos and renditions that already have a live job; an edited video gets two
-    /// jobs, the original first. If it stops part way, what was added still runs and the error is
-    /// `JobRunnerError.partlyQueued`.
+    /// `enqueueCounting` without the counts.
+    @discardableResult
     func enqueue(assets: [PHAsset], route: JobRoute, preset: String) async throws -> [SkippedVideo] {
+        try await enqueueCounting(assets: assets, route: route, preset: preset).skipped
+    }
+
+    /// Skips special videos, renditions that already have a live job, and renditions the vault
+    /// already holds a current verified conversion of (`ConversionCoverage`); an edited video gets
+    /// two jobs, the original first. If it stops part way, what was added still runs and the
+    /// error is `JobRunnerError.partlyQueued`.
+    func enqueueCounting(assets: [PHAsset], route: JobRoute, preset: String) async throws -> EnqueueOutcome {
         // The phone's encoder has one setting; no PC preset name is stored for it.
         let storedPreset = route == .phoneHEVC ? Self.phonePreset : preset
-        var skipped: [SkippedVideo] = []
-        var added = 0
+        var outcome = EnqueueOutcome()
         var stoppedBy: Error?
         do {
             for asset in assets {
                 let filename = OriginalReader.resource(for: asset, role: .original)?.originalFilename ?? "Video"
-                let roles: [RenditionRole] = OriginalReader.resource(for: asset, role: .edited) == nil
-                    ? [.original] : [.original, .edited]
+                let photos = PhotosVersion(hasEdit: OriginalReader.resource(for: asset, role: .edited) != nil,
+                                           modifiedAt: asset.modificationDate)
+                let sidecar = try database.item(photosLocalIdentifier: asset.localIdentifier)?.sidecar
+                let roles = ConversionCoverage.rolesToConvert(sidecar: sidecar, photos: photos)
+                if roles.isEmpty {
+                    outcome.alreadyConverted += 1
+                    continue
+                }
                 for role in roles {
                     let id = "\(asset.localIdentifier)|\(role.rawValue)"
                     let label = role == .edited ? "\(filename) (edited)" : filename
                     if try hasLiveJob(asset.localIdentifier, role) {
-                        skipped.append(SkippedVideo(id: id, filename: label, reason: "already in the queue"))
+                        outcome.skipped.append(SkippedVideo(id: id, filename: label, reason: "already in the queue"))
                         continue
                     }
                     if let reason = await Self.reasonToSkip(asset, role: role) {
-                        skipped.append(SkippedVideo(id: id, filename: label, reason: reason))
+                        outcome.skipped.append(SkippedVideo(id: id, filename: label, reason: reason))
                         continue
                     }
                     // Checked again: another enqueue may have added it while this one read the video.
                     guard try !hasLiveJob(asset.localIdentifier, role) else {
-                        skipped.append(SkippedVideo(id: id, filename: label, reason: "already in the queue"))
+                        outcome.skipped.append(SkippedVideo(id: id, filename: label, reason: "already in the queue"))
                         continue
                     }
                     let size = OriginalReader.resource(for: asset, role: role)
@@ -221,7 +244,7 @@ actor JobRunner {
                     try database.enqueue(Job(id: UUID(), photosLocalIdentifier: asset.localIdentifier, role: role,
                                              route: route, preset: storedPreset, bytesTotal: size,
                                              createdAt: now, updatedAt: now))
-                    added += 1
+                    outcome.added += 1
                 }
             }
         } catch {
@@ -229,16 +252,16 @@ actor JobRunner {
         }
         refreshJobs()
         publish()
-        if added > 0 {
+        if outcome.added > 0 {
             ownerAskedForWork()
         }
         if let stoppedBy {
-            guard added > 0 else { throw stoppedBy }
-            throw JobRunnerError.partlyQueued(added: added,
+            guard outcome.added > 0 else { throw stoppedBy }
+            throw JobRunnerError.partlyQueued(added: outcome.added,
                                               reason: (stoppedBy as? LocalizedError)?.errorDescription
                                                   ?? stoppedBy.localizedDescription)
         }
-        return skipped
+        return outcome
     }
 
     func resumeAll() async {
@@ -582,8 +605,12 @@ actor JobRunner {
         var current = status
         var restarted = false
         while true {
-            let expected = current.resultSize ?? 0
-            let onDisk = Self.fileSize(at: url)
+            // A size past the ceiling would overflow the sums below, and the job would resume into
+            // the same trap at every launch.
+            guard let expected = SpaceCheck.plausibleResultSize(current.resultSize) else {
+                throw JobRunnerError.impossibleResultSize
+            }
+            let onDisk = min(max(Self.fileSize(at: url), 0), SpaceCheck.largestResult)
             let needed = max(expected - onDisk, 0)
             if let free = freeBytes(),
                !SpaceCheck.canFit(resultBytes: needed, freeBytes: free, reserve: VaultWriter.freeSpaceReserve) {
@@ -625,6 +652,12 @@ actor JobRunner {
                                                     withIntermediateDirectories: true)
             // AVAssetWriter will not write over a file, and an earlier attempt may have left one.
             try? FileManager.default.removeItem(at: output)
+            // Without this the encoder fills the disk and fails with AVFoundation's own words.
+            let estimate = SpaceCheck.phoneResultEstimate(originalBytes: original.size)
+            if let free = freeBytes(),
+               !SpaceCheck.canFit(resultBytes: estimate, freeBytes: free, reserve: VaultWriter.freeSpaceReserve) {
+                throw JobRunnerError.notEnoughSpace(needed: estimate + VaultWriter.freeSpaceReserve)
+            }
 
             let converter = HEVCConverter()
             let progress = Self.fractionReporter(self, id)
