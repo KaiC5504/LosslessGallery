@@ -85,16 +85,23 @@ jobs:
 
       - name: Checks
         run: |
-          python scripts/check_no_network.py
+          # Every check runs even when an earlier one fails, so one run reports everything.
+          failed=""
+          python scripts/check_no_network.py || failed="$failed no-network"
           for package in GalleryCore GalleryStore; do
             if [ -d "Packages/$package" ]; then
-              swift test --package-path "Packages/$package"
+              swift test --package-path "Packages/$package" || failed="$failed $package"
             fi
           done
+          if [ -n "$failed" ]; then
+            echo "error: failed checks:$failed"
+            exit 1
+          fi
 
+  # Runs beside Checks, not after it: one run then reports the package failures and the app's
+  # compile errors together. `ipa.py install` refuses a run that did not pass as a whole.
   build:
     name: Signed build
-    needs: checks
     if: ${{ !inputs.checks_only && github.ref == 'refs/heads/main' }}
     runs-on: macos-26
     timeout-minutes: 60
@@ -116,6 +123,11 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.13"
+
+      - name: No-network check
+        # Checks runs it too, but this job no longer waits for Checks: an IPA is never made
+        # from code that fails it.
+        run: python scripts/check_no_network.py
 
       - name: Toolchain
         run: |
@@ -207,10 +219,12 @@ jobs:
           # A command-line build setting outranks the project, which is how the build
           # number gets in. For big SPM apps add to --archive-flags:
           # "-destination 'generic/platform=iOS' -skipPackagePluginValidation -skipMacroValidation"
+          # Whole-module mode type-checks the app in one compiler job, which reports the
+          # errors of every file at once instead of stopping at the first failing batch.
           xcode-project build-ipa \
             --project "$PROJECT" \
             --scheme "$SCHEME" \
-            --archive-xcargs "COMPILER_INDEX_STORE_ENABLE=NO CURRENT_PROJECT_VERSION=$BUILD_NUMBER"
+            --archive-xcargs "COMPILER_INDEX_STORE_ENABLE=NO SWIFT_COMPILATION_MODE=wholemodule CURRENT_PROJECT_VERSION=$BUILD_NUMBER"
           set -- build/ios/ipa/*.ipa
           if [ $# -ne 1 ] || [ ! -f "$1" ]; then
             echo "expected exactly one IPA, found: $*"
@@ -218,6 +232,23 @@ jobs:
           fi
           echo "IPA=$1" >> "$GITHUB_ENV"
           echo "### $BUILD_NUMBER from ${GITHUB_SHA:0:8}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Every compile error
+        if: failure()
+        run: |
+          # The build step's output is trimmed; cli-tools keeps the raw xcodebuild log here.
+          # Only its error lines are printed, never the log itself (see the header).
+          logs=$(ls /tmp/xcodebuild_logs/*.log "${TMPDIR:-/tmp}"/xcodebuild_logs/*.log 2>/dev/null | sort -u)
+          if [ -z "$logs" ]; then
+            echo "no xcodebuild log: the failure is in an earlier step"
+            exit 0
+          fi
+          cat $logs | grep -E ': (fatal )?error: |^error: ' \
+            | sed -E -e "s#$GITHUB_WORKSPACE/##g" \
+              -e 's/[0-9A-Fa-f]{8}-[0-9A-Fa-f]{16}/<udid>/g' -e 's/[0-9A-Fa-f]{40}/<udid>/g' \
+            | awk '!seen[$0]++' || true
+          # Failing puts this step in `gh run view --log-failed`, which `ipa.py status` reads.
+          exit 1
 
       - name: Encrypt the IPA
         env:

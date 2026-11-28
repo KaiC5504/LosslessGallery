@@ -80,6 +80,26 @@ def failed(run_: dict) -> bool:
     return run_["status"] == "completed" and run_["conclusion"] != "success"
 
 
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+STAMP = re.compile(r"^﻿?\d{4}-\d\d-\d\dT[\d:.]+Z ")
+ERROR = re.compile(r"\berror:|❌")
+WORKSPACE = re.compile(r"/Users/runner/work/[^/]+/[^/]+/")
+
+
+def failures(log: str) -> list[tuple[str, list[str], list[str]]]:
+    """Each failed step of `gh run view --log-failed`: its name, every error line once, and
+    its last lines for a step that printed no error line."""
+    steps: dict[str, list[str]] = {}
+    for raw in log.splitlines():
+        job, _, rest = raw.partition("\t")
+        step, _, text = rest.partition("\t")
+        text = WORKSPACE.sub("", STAMP.sub("", ANSI.sub("", text))).rstrip()
+        if text:
+            steps.setdefault(f"{job} / {step}", []).append(text)
+    return [(name, list(dict.fromkeys(line for line in lines if ERROR.search(line))), lines[-25:])
+            for name, lines in steps.items()]
+
+
 def report(run_: dict) -> None:
     state = run_["conclusion"] or run_["status"]
     print(f"run     {run_['databaseId']}  {state}")
@@ -96,10 +116,13 @@ def report(run_: dict) -> None:
         log = subprocess.run(["gh", "run", "view", str(run_["databaseId"]), "-R", REPO,
                               "--log-failed"], capture_output=True, text=True,
                              encoding="utf-8", errors="replace").stdout
-        lines = [line for line in log.splitlines() if line.strip()]
-        if lines:
-            print(f"\n--- failed steps: last {min(len(lines), 60)} lines ---")
-            print("\n".join(lines[-60:]))
+        for name, errors, tail in failures(log):
+            if errors:
+                print(f"\n--- {name}: {len(errors)} error line(s) ---")
+                print("\n".join(errors))
+            else:
+                print(f"\n--- {name}: last {len(tail)} lines ---")
+                print("\n".join(tail))
     elif run_["conclusion"] == "success" and run_["displayTitle"].startswith(BUILD):
         print(f"\nInstall it: python scripts/ipa.py install {run_['databaseId']}")
 

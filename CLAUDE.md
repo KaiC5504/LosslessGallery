@@ -12,9 +12,10 @@ iOS 26+, iPhone only, Swift 5 language mode.
 
 Developed on Windows. There is no Mac and no TestFlight: the app target cannot be compiled
 here, so the compile check is the CI build. `.github/workflows/ipa.yml` is the only workflow.
-It runs only when `scripts/ipa.py` dispatches it, runs the checks, then builds an ad hoc IPA
-and uploads it encrypted with `IPA_PASSPHRASE` (the repo is public, so the plain IPA is never
-uploaded). Load the `ios-testflight` skill before touching signing, `ipa.yml` or
+It runs only when `scripts/ipa.py` dispatches it, runs the checks and, beside them, builds an
+ad hoc IPA and uploads it encrypted with `IPA_PASSPHRASE` (the repo is public, so the plain IPA
+is never uploaded). A failed run reports every package failure and every app compile error at
+once (`ipa.py status <id>` lists them): fix them all before the next run. Load the `ios-testflight` skill before touching signing, `ipa.yml` or
 `ios/project.yml`; its TestFlight parts do not apply.
 
 1. Test on Windows first: `swift test --package-path Packages/GalleryCore`,
