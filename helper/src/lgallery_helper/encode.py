@@ -30,9 +30,9 @@ TARGETS = {
 # qsv and amf have not been calibrated: they borrow the nvenc values (see CALIBRATION.md).
 START_QUALITY = {
     "libsvtav1": {"balanced": 26, "smaller": 30},
-    "av1_nvenc": {"balanced": 28, "smaller": 32},
-    "av1_qsv": {"balanced": 28, "smaller": 32},
-    "av1_amf": {"balanced": 28, "smaller": 32},
+    "av1_nvenc": {"balanced": 31, "smaller": 34},
+    "av1_qsv": {"balanced": 31, "smaller": 34},
+    "av1_amf": {"balanced": 31, "smaller": 34},
 }
 
 _SUPPORTED_VIDEO = ("hevc", "h264")

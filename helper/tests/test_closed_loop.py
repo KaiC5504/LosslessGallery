@@ -9,6 +9,7 @@ from lgallery_helper.vmaf import VmafScore
 
 SOURCE_FRAMES = 90
 BALANCED = (97.0, 94.5)
+NVENC_START = encode.START_QUALITY["av1_nvenc"]["balanced"]
 
 
 def make_info(**changes) -> MediaInfo:
@@ -237,7 +238,7 @@ def test_auto_falls_back_to_the_next_encoder_when_the_gpu_fails(rig):
     rig.fail_encoders = {"av1_nvenc"}
     rig.scores = [good()]
     report = encode_to_target(rig.src, rig.dst, "balanced")
-    assert rig.encodes == [("av1_nvenc", 28), ("libsvtav1", 26)]
+    assert rig.encodes == [("av1_nvenc", NVENC_START), ("libsvtav1", 26)]
     assert report.encoder == "libsvtav1"
     assert (report.quality, report.attempts) == (26, 1)
     assert rig.dst.read_bytes() == b"libsvtav1-q26"
@@ -249,7 +250,7 @@ def test_auto_uses_the_first_encoder_when_it_works(rig):
     rig.scores = [good()]
     report = encode_to_target(rig.src, rig.dst, "balanced")
     assert report.encoder == "av1_nvenc"
-    assert rig.encodes == [("av1_nvenc", 28)]
+    assert rig.encodes == [("av1_nvenc", NVENC_START)]
 
 
 def test_a_named_encoder_never_falls_back(rig):
@@ -257,7 +258,7 @@ def test_a_named_encoder_never_falls_back(rig):
     rig.fail_encoders = {"av1_nvenc"}
     with pytest.raises(HelperError, match="boom"):
         encode_to_target(rig.src, rig.dst, "balanced", encoder="av1_nvenc")
-    assert rig.encodes == [("av1_nvenc", 28)]
+    assert rig.encodes == [("av1_nvenc", NVENC_START)]
     assert rig.usable_calls == 0
     assert not rig.dst.exists()
 
