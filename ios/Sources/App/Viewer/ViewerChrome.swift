@@ -112,6 +112,7 @@ struct ViewerBottomBar: View {
                 Spacer(minLength: 0)
                 if viewer.isConverted {
                     GlassCircleButton(systemImage: "trash", title: "Delete", action: actions.trash)
+                        .disabled(viewer.currentIsPending)
                 } else {
                     placeholder
                 }
@@ -134,6 +135,7 @@ struct ViewerBottomBar: View {
                 capsuleButton(favorite ? "heart.fill" : "heart", title: favorite ? "Remove from Favourites" : "Favourite") {
                     viewer.toggleFavorite()
                 }
+                .disabled(viewer.currentIsPending)
             }
             capsuleButton("info.circle", title: "Info") {
                 viewer.showingInfo = true

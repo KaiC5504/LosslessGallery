@@ -39,68 +39,91 @@ private struct ViewerContent: View {
                                                         services: services))
     }
 
-    var body: some View {
+    private var content: some View {
         GeometryReader { proxy in
             let layout = ViewerLayout(size: proxy.size, safe: proxy.safeAreaInsets)
-            ZStack {
-                PlayerSurface(viewer: viewer, slots: viewer.window, stage: layout.stage,
-                              controlsVisible: viewer.controlsVisible)
-                    .ignoresSafeArea()
-                    .accessibilityElement()
-                    .accessibilityLabel("Video")
-                    .accessibilityHint("Shows or hides the controls.")
-                    .accessibilityAddTraits(.isButton)
-                    .accessibilityAction { viewer.toggleControls() }
-                    .accessibilityAction(named: "Close") { viewer.close() }
-                ViewerChrome(viewer: viewer, layout: layout, actions: actions)
+            if viewer.entries.isEmpty {
+                NothingToShow(close: { viewer.close() })
+            } else {
+                player(layout: layout)
             }
         }
         .preferredColorScheme(.dark)
-        // Lets the library show through while a swipe down fades the viewer out.
-        .presentationBackground(.clear)
-        .statusBarHidden(!viewer.controlsVisible)
-        .persistentSystemOverlays(viewer.controlsVisible ? .automatic : .hidden)
-        .sheet(isPresented: $viewer.showingInfo) {
-            if let entry = viewer.current {
-                InfoPanel(entry: entry, library: viewer.library, photos: viewer.services.photos)
-                    .presentationDetents([.medium, .large])
+    }
+
+    private func player(layout: ViewerLayout) -> some View {
+        ZStack {
+            PlayerSurface(viewer: viewer, slots: viewer.window, stage: layout.stage,
+                          controlsVisible: viewer.controlsVisible)
+                .ignoresSafeArea()
+                .accessibilityElement()
+                .accessibilityLabel("Video")
+                .accessibilityHint("Shows or hides the controls.")
+                .accessibilityAddTraits(.isButton)
+                .accessibilityAction { viewer.toggleControls() }
+                .accessibilityAction(named: "Close") { viewer.close() }
+            ViewerChrome(viewer: viewer, layout: layout, actions: actions)
+        }
+    }
+
+    /// Compare and the sheets can make the viewer disappear while it is still open underneath.
+    private var isCovered: Bool {
+        comparing != nil || converting != nil || viewer.showingInfo
+    }
+
+    var body: some View {
+        content
+            // Lets the library show through while a swipe down fades the viewer out.
+            .presentationBackground(.clear)
+            .statusBarHidden(!viewer.controlsVisible && !viewer.entries.isEmpty)
+            .persistentSystemOverlays(viewer.controlsVisible ? .automatic : .hidden)
+            .sheet(isPresented: $viewer.showingInfo) {
+                if let entry = viewer.current {
+                    InfoPanel(entry: entry, library: viewer.library, photos: viewer.services.photos)
+                        .presentationDetents([.medium, .large])
+                }
             }
-        }
-        .sheet(item: $converting) { target in
-            ConvertSheet(assets: [target.asset])
-        }
-        .fullScreenCover(item: $comparing, onDismiss: { viewer.endCompare() }) { target in
-            CompareView(asset: target.asset, rendition: target.rendition, master: target.master)
-        }
-        .confirmationDialog("Delete this video?",
-                            isPresented: Binding(get: { trashPrompt != nil },
-                                                 set: { if !$0 { trashPrompt = nil } }),
-                            titleVisibility: .visible, presenting: trashPrompt) { _ in
-            Button("Delete Video", role: .destructive) {
-                viewer.trashCurrent()
+            .sheet(item: $converting) { target in
+                ConvertSheet(assets: [target.asset])
             }
-            Button("Cancel", role: .cancel) {}
-        } message: { prompt in
-            Text(prompt.message)
-        }
-        .alert("Something went wrong",
-               isPresented: Binding(get: { viewer.problem != nil }, set: { if !$0 { viewer.problem = nil } })) {
-            Button("OK", role: .cancel) {}
-        } message: {
-            Text(viewer.problem ?? "")
-        }
-        .onAppear {
-            viewer.onClose = { dismiss() }
-            viewer.start()
-            ViewerOrientation.allowLandscape(true)
-        }
-        .onDisappear {
-            viewer.stop()
-            ViewerOrientation.allowLandscape(false)
-        }
-        .onChange(of: scenePhase) { _, phase in
-            viewer.sceneDidChange(phase)
-        }
+            .fullScreenCover(item: $comparing, onDismiss: { viewer.endCompare() }) { target in
+                CompareView(asset: target.asset, rendition: target.rendition, master: target.master)
+            }
+            .confirmationDialog("Delete this video?",
+                                isPresented: Binding(get: { trashPrompt != nil },
+                                                     set: { if !$0 { trashPrompt = nil } }),
+                                titleVisibility: .visible, presenting: trashPrompt) { prompt in
+                Button("Delete Video", role: .destructive) {
+                    viewer.trash(prompt)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: { prompt in
+                Text(prompt.message)
+            }
+            .alert("Something went wrong",
+                   isPresented: Binding(get: { viewer.problem != nil }, set: { if !$0 { viewer.problem = nil } })) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(viewer.problem ?? "")
+            }
+            .onAppear {
+                viewer.onClose = { dismiss() }
+                viewer.start()
+                ViewerOrientation.allowLandscape(true)
+            }
+            .onDisappear {
+                // Compare's own players are live by now, so the audio session and the rotation
+                // are only given back when the viewer itself has gone.
+                if viewer.isClosing || !isCovered {
+                    viewer.stop()
+                    ViewerOrientation.allowLandscape(false)
+                } else {
+                    viewer.releasePages()
+                }
+            }
+            .onChange(of: scenePhase) { _, phase in
+                viewer.sceneDidChange(phase)
+            }
     }
 
     private var actions: ViewerChrome.Actions {
@@ -120,6 +143,30 @@ private struct ViewerContent: View {
             trash: {
                 trashPrompt = viewer.trashPrompt()
             })
+    }
+}
+
+/// Opened with nothing to page through. Closing at once could be lost while the cover is
+/// still being presented, so this waits for the back button.
+private struct NothingToShow: View {
+    let close: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black
+                .ignoresSafeArea()
+            ContentUnavailableView("Nothing to show", systemImage: "video.slash")
+            VStack {
+                HStack {
+                    GlassCircleButton(systemImage: "chevron.left", title: "Back", action: close)
+                    Spacer()
+                }
+                .padding(.horizontal, ViewerLayout.edge)
+                .padding(.top, ViewerLayout.barInset)
+                Spacer()
+            }
+        }
+        .foregroundStyle(.white)
     }
 }
 

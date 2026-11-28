@@ -29,7 +29,11 @@ struct ConvertTarget: Identifiable {
     var id: String { asset.localIdentifier }
 }
 
+/// Names the item it was opened for, so confirming trashes that item even if the viewer has
+/// moved on in the meantime.
 struct TrashPrompt {
+    let entryID: LibraryEntry.ID
+    let itemID: UUID
     let message: String
 }
 
@@ -58,6 +62,8 @@ final class ViewerModel: ObservableObject {
     @Published private(set) var loops = false
     @Published private(set) var isFastForwarding = false
     @Published private(set) var dismissProgress: CGFloat = 0
+    /// Items with a favourite or trash write still on its way to the vault.
+    @Published private(set) var pendingWrites: Set<UUID> = []
     @Published var showingInfo = false
     @Published var problem: String?
 
@@ -65,12 +71,16 @@ final class ViewerModel: ObservableObject {
     let services: Services
     let pictureInPicture = PictureInPictureHost()
     var onClose: (() -> Void)?
+    /// Set by `close()`, so a disappearance can tell closing from being covered by Compare.
+    private(set) var isClosing = false
 
     private var pages: [LibraryEntry.ID: PagePlayer] = [:]
     private var lead = 1
     private var browsing = false
     private var suspended = false
     private var started = false
+    /// Only the first appearance plays; coming back from Compare or a sheet stays paused.
+    private var autoplayOnStart = true
     private var subscription: AnyCancellable?
 
     init(entries: [LibraryEntry], start: LibraryEntry.ID, library: LibraryModel, services: Services) {
@@ -107,6 +117,12 @@ final class ViewerModel: ObservableObject {
         return sidecar.isFavorite
     }
 
+    /// True while the item on screen has a write in flight, which disables favourite and trash.
+    var currentIsPending: Bool {
+        guard case .converted(let sidecar, _)? = current else { return false }
+        return pendingWrites.contains(sidecar.itemID)
+    }
+
     var shareURL: URL? {
         guard case .converted(let sidecar, _)? = current, let master = library.playableMaster(of: sidecar) else {
             return nil
@@ -131,13 +147,26 @@ final class ViewerModel: ObservableObject {
         return CompareTarget(asset: asset, rendition: master.rendition, master: master.url)
     }
 
+    /// Says only what is known: "not in Photos" can also mean limited access or a library that
+    /// has not loaded yet, so it is not called the only copy.
     func trashPrompt(now: Date = Date()) -> TrashPrompt? {
-        guard case .converted(_, let originalStillInPhotos)? = current else { return nil }
+        guard let entry = current, case .converted(let sidecar, let originalStillInPhotos) = entry,
+              !pendingWrites.contains(sidecar.itemID)
+        else { return nil }
         let removal = TrashPolicy.removalDate(trashedAt: now).formatted(date: .long, time: .omitted)
-        let original = originalStillInPhotos
-            ? "The original is still in Photos and stays there."
-            : "Lossless Gallery holds the only copy of this video."
-        return TrashPrompt(message: "It moves to Recently Deleted and is removed for good on \(removal). \(original)")
+        var original: String
+        if originalStillInPhotos {
+            original = "The original is still in Photos and stays there."
+        } else {
+            original = "The original isn't in Photos on this iPhone."
+            let backups = sidecar.renditions.map(\.originalBackup)
+            if !backups.isEmpty, backups.allSatisfy({ $0 != nil }) {
+                let computers = Set(backups.compactMap { $0?.pcName }).sorted().joined(separator: ", ")
+                original += " A copy of the original is backed up on \(computers)."
+            }
+        }
+        return TrashPrompt(entryID: entry.id, itemID: sidecar.itemID,
+                           message: "It moves to Recently Deleted and is removed for good on \(removal). \(original)")
     }
 
     /// Also called again when the viewer reappears after Compare covered it.
@@ -147,17 +176,20 @@ final class ViewerModel: ObservableObject {
         let session = AVAudioSession.sharedInstance()
         try? session.setCategory(.playback, mode: .moviePlayback)
         try? session.setActive(true)
-        subscription = library.$entries.dropFirst().sink { [weak self] latest in
+        // Not dropping the first value: after Compare it carries whatever changed meanwhile.
+        subscription = library.$entries.sink { [weak self] latest in
             self?.refresh(from: latest)
         }
-        guard !entries.isEmpty else {
-            close()
-            return
+        let play = autoplayOnStart && !suspended
+        if !suspended {
+            autoplayOnStart = false
         }
-        syncWindow(play: !suspended)
+        syncWindow(play: play)
     }
 
-    func stop() {
+    /// For a disappearance while something is presented over the viewer: frees the decoders
+    /// but leaves the audio session to whatever is on screen now.
+    func releasePages() {
         guard started else { return }
         started = false
         subscription = nil
@@ -168,10 +200,16 @@ final class ViewerModel: ObservableObject {
         objectWillChange.send()
         pages = [:]
         isFastForwarding = false
+    }
+
+    /// The viewer is gone for good.
+    func stop() {
+        releasePages()
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
 
     func close() {
+        isClosing = true
         pictureInPicture.stop()
         pause()
         onClose?()
@@ -298,13 +336,19 @@ final class ViewerModel: ObservableObject {
         pictureInPicture.start()
     }
 
+    /// One write per item at a time: a second tap while the first is on its way is ignored, so
+    /// writes cannot land out of order and a failed one's rollback cannot undo a later one.
     func toggleFavorite() {
-        guard let entry = current, case .converted(let sidecar, _) = entry else { return }
+        guard let entry = current, case .converted(let sidecar, _) = entry,
+              !pendingWrites.contains(sidecar.itemID)
+        else { return }
         let favorite = !sidecar.isFavorite
         let itemID = sidecar.itemID
         let vault = services.vault
+        pendingWrites.insert(itemID)
         setFavorite(favorite, entryID: entry.id)
         Task {
+            defer { pendingWrites.remove(itemID) }
             do {
                 try await Self.offMain { try vault.setFavorite(itemID: itemID, favorite) }
             } catch {
@@ -314,15 +358,19 @@ final class ViewerModel: ObservableObject {
         }
     }
 
-    func trashCurrent() {
-        guard let entry = current, case .converted(let sidecar, _) = entry else { return }
-        let itemID = sidecar.itemID
+    func trash(_ prompt: TrashPrompt) {
+        guard !pendingWrites.contains(prompt.itemID),
+              entries.contains(where: { $0.id == prompt.entryID })
+        else { return }
+        let itemID = prompt.itemID
         let vault = services.vault
         let now = Date()
+        pendingWrites.insert(itemID)
         Task {
+            defer { pendingWrites.remove(itemID) }
             do {
                 try await Self.offMain { try vault.trash(itemID: itemID, at: now) }
-                remove(entryID: entry.id)
+                remove(entryID: prompt.entryID)
             } catch {
                 problem = "The video could not be moved to Recently Deleted. \(error.localizedDescription)"
             }
@@ -338,6 +386,7 @@ final class ViewerModel: ObservableObject {
         }
     }
 
+    /// Comes back paused whichever of this and the reappearance runs first.
     func endCompare() {
         suspended = false
         controlsVisible = true
@@ -383,11 +432,38 @@ final class ViewerModel: ObservableObject {
         syncWindow(play: wasCurrent && started && !suspended)
     }
 
-    /// The entries were a snapshot; this picks up favourites, albums and originals deleted
-    /// since, without reordering or dropping anything the owner is paging through.
+    /// The entries were a snapshot; this picks up favourites, albums, originals deleted and
+    /// videos converted since, without reordering or dropping anything the owner is paging
+    /// through. An item with a write in flight keeps what the viewer already shows.
     private func refresh(from latest: [LibraryEntry]) {
         let byID = Dictionary(latest.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        let updated = entries.map { byID[$0.id] ?? $0 }
+        var convertedByPhotosID: [String: LibraryEntry] = [:]
+        for entry in latest {
+            if case .converted(let sidecar, _) = entry, let identifier = sidecar.photosLocalIdentifier {
+                convertedByPhotosID[identifier] = entry
+            }
+        }
+        var ids = Set(entries.map(\.id))
+        var updated = entries
+        for position in updated.indices {
+            let entry = updated[position]
+            if case .converted(let sidecar, _) = entry, pendingWrites.contains(sidecar.itemID) {
+                continue
+            }
+            if let fresh = byID[entry.id] {
+                updated[position] = fresh
+            } else if case .inPhotos(let photo) = entry,
+                      let converted = convertedByPhotosID[photo.localIdentifier],
+                      !ids.contains(converted.id) {
+                // Converted while on screen: its id changes from photos: to vault:, so the page
+                // and its player move to the new id and keep playing.
+                updated[position] = converted
+                ids.insert(converted.id)
+                if let page = pages.removeValue(forKey: entry.id) {
+                    pages[converted.id] = page
+                }
+            }
+        }
         if updated != entries {
             entries = updated
         }
@@ -440,9 +516,8 @@ final class ViewerModel: ObservableObject {
         page.isMuted = isMuted
         page.speed = speed
         page.loops = loops
-        let id = entry.id
-        page.onEnded = { [weak self] in
-            guard let self, self.current?.id == id else { return }
+        page.onEnded = { [weak self, weak page] in
+            guard let self, let page, self.currentPage === page else { return }
             self.isFastForwarding = false
             self.controlsVisible = true
         }
