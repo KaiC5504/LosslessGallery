@@ -19,6 +19,11 @@ let package = Package(
                          condition: .when(platforms: [.windows, .linux])),
             ]
         ),
+        // PC-side calibration tool; no product exposes it, so the app never links it.
+        .executableTarget(
+            name: "ssim-cal",
+            dependencies: ["GalleryCore"]
+        ),
         .testTarget(
             name: "GalleryCoreTests",
             dependencies: ["GalleryCore"]
