@@ -1,0 +1,62 @@
+import Foundation
+
+public struct VaultLayout: Sendable {
+    /// .../Documents/Vault
+    public let root: URL
+
+    public init(root: URL) {
+        self.root = root
+    }
+
+    /// root/2026/2026-06 for the capture date in UTC, or root/undated.
+    public func folder(for captureDate: Date?) -> URL {
+        guard let captureDate else {
+            return root.appendingPathComponent("undated", isDirectory: true)
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+        let parts = calendar.dateComponents([.year, .month], from: captureDate)
+        let year = String(format: "%04ld", parts.year!)
+        let month = String(format: "%02ld", parts.month!)
+        return root
+            .appendingPathComponent(year, isDirectory: true)
+            .appendingPathComponent("\(year)-\(month)", isDirectory: true)
+    }
+
+    public func baseName(originalFilename: String, itemID: UUID) -> String {
+        var stem = originalFilename
+        if let dot = stem.lastIndex(of: "."), dot != stem.startIndex {
+            stem = String(stem[..<dot])
+        }
+        var safe = String(stem.prefix(Self.maxStemLength).map(Self.sanitized))
+        // A leading dot would hide the file in the Files app.
+        if safe.hasPrefix(".") {
+            safe = "_" + safe.dropFirst()
+        }
+        return "\(safe)-\(itemID.uuidString.lowercased().prefix(8))"
+    }
+
+    public func sidecarURL(for s: Sidecar) -> URL {
+        folder(for: s.captureDate)
+            .appendingPathComponent(baseName(originalFilename: s.originalFilename, itemID: s.itemID))
+            .appendingPathExtension("json")
+    }
+
+    public func masterURL(for s: Sidecar, role: RenditionRole, fileExtension: String) -> URL {
+        let base = baseName(originalFilename: s.originalFilename, itemID: s.itemID)
+        let name = role == .edited ? "\(base).edited" : base
+        return folder(for: s.captureDate)
+            .appendingPathComponent(name)
+            .appendingPathExtension(fileExtension)
+    }
+
+    private static let maxStemLength = 60
+
+    private static func sanitized(_ c: Character) -> Character {
+        guard c.unicodeScalars.count == 1, let scalar = c.unicodeScalars.first else { return "_" }
+        switch scalar {
+        case "A"..."Z", "a"..."z", "0"..."9", " ", "_", ".", "-": return c
+        default: return "_"
+        }
+    }
+}
