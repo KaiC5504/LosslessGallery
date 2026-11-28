@@ -154,14 +154,27 @@ private enum DeveloperActions {
 
     static func removeDebugImports(database: GalleryDatabase, vault: VaultWriter) async throws -> String {
         let debug = try database.items().filter { record in
-            record.sidecar.renditions.allSatisfy { $0.level == .untouched }
+            let renditions = record.sidecar.renditions
+            return !renditions.isEmpty && renditions.allSatisfy { $0.level == .untouched }
         }
+        var removed = 0
+        var kept: [String] = []
         for record in debug {
             try Task.checkCancellation()
-            try vault.remove(itemID: record.sidecar.itemID)
+            do {
+                try vault.remove(itemID: record.sidecar.itemID)
+                removed += 1
+            } catch VaultWriterError.onlyCopy {
+                kept.append(record.sidecarRelativePath)
+            }
         }
         let left = try database.items().count
-        return "Removed \(debug.count) untouched items. \(left) items left in the vault."
+        var lines = ["Removed \(removed) untouched items. \(left) items left in the vault."]
+        if !kept.isEmpty {
+            lines.append("Kept \(kept.count) whose original is no longer in Photos (the only copy):")
+            lines += kept
+        }
+        return lines.joined(separator: "\n")
     }
 
     private static func describe(_ sidecar: Sidecar) -> [String] {

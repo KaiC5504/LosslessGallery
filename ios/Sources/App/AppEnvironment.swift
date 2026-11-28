@@ -17,7 +17,8 @@ final class AppEnvironment: ObservableObject {
         self.layout = layout
         self.database = database
         photos = PhotoLibrary()
-        vault = VaultWriter(layout: layout, database: database, stagingRoot: folders.staging)
+        vault = VaultWriter(layout: layout, database: database, stagingRoot: folders.staging,
+                            importStaging: folders.importStaging)
     }
 }
 
@@ -26,6 +27,9 @@ final class AppEnvironment: ObservableObject {
 struct AppFolders {
     let vault: URL
     let staging: URL
+    /// Imports are never resumed, so whatever a crash left here is deleted on launch. The rest of
+    /// Staging is not: it can hold resumable downloads and a master set aside mid-replace.
+    let importStaging: URL
     let database: URL
 
     static func prepare() throws -> AppFolders {
@@ -35,13 +39,22 @@ struct AppFolders {
         let support = try fileManager.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                           appropriateFor: nil, create: true)
         let index = support.appendingPathComponent("Index", isDirectory: true)
+        let staging = support.appendingPathComponent("Staging", isDirectory: true)
         let folders = AppFolders(
             vault: documents.appendingPathComponent("Vault", isDirectory: true),
-            staging: support.appendingPathComponent("Staging", isDirectory: true),
+            staging: staging,
+            importStaging: staging.appendingPathComponent("import", isDirectory: true),
             database: index.appendingPathComponent("gallery.sqlite"))
         try makeDirectoryExcludedFromBackup(folders.vault)
         try makeDirectoryExcludedFromBackup(folders.staging)
         try makeDirectoryExcludedFromBackup(index)
+        try fileManager.createDirectory(at: folders.importStaging, withIntermediateDirectories: true)
+        // A leftover that cannot be deleted must not keep the app from opening.
+        let leftovers = (try? fileManager.contentsOfDirectory(at: folders.importStaging,
+                                                              includingPropertiesForKeys: nil)) ?? []
+        for leftover in leftovers {
+            try? fileManager.removeItem(at: leftover)
+        }
         return folders
     }
 

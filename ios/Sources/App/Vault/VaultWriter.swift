@@ -7,6 +7,7 @@ import GalleryStore
 enum VaultWriterError: LocalizedError {
     case special(String)
     case unknownSize
+    case sizeMismatch(expected: Int64, read: Int64)
     case notEnoughSpace(needed: Int64, available: Int64)
     case masterChanged
     case missingFileExtension
@@ -19,6 +20,8 @@ enum VaultWriterError: LocalizedError {
             return "This video stays in Photos: \(reason)."
         case .unknownSize:
             return "Photos did not say how big this video is, so it was not imported."
+        case .sizeMismatch(let expected, let read):
+            return "Photos handed over \(Self.format(read)) of a \(Self.format(expected)) video, so it was not imported."
         case .notEnoughSpace(let needed, let available):
             return "Not enough free space: this video needs \(Self.format(needed)) plus "
                 + "\(Self.format(VaultWriter.freeSpaceReserve)) to spare, and \(Self.format(available)) is free."
@@ -29,7 +32,7 @@ enum VaultWriterError: LocalizedError {
         case .outsideVault(let path):
             return "\(path) is outside the vault."
         case .onlyCopy:
-            return "The original of this item was deleted from Photos, so the vault holds the only copy."
+            return "This is the only copy of the video, so it was not removed."
         }
     }
 
@@ -47,11 +50,13 @@ final class VaultWriter: Sendable {
     private let layout: VaultLayout
     private let database: GalleryDatabase
     private let stagingRoot: URL
+    private let importStaging: URL
 
-    init(layout: VaultLayout, database: GalleryDatabase, stagingRoot: URL) {
+    init(layout: VaultLayout, database: GalleryDatabase, stagingRoot: URL, importStaging: URL) {
         self.layout = layout
         self.database = database
         self.stagingRoot = stagingRoot
+        self.importStaging = importStaging
     }
 
     /// Copies the original's exact bytes. An asset that is already in the vault is not copied
@@ -79,8 +84,12 @@ final class VaultWriter: Sendable {
         let properties = try await MasterProperties.read(from: avAsset)
         let frameCount = try await MasterProperties.frameCount(of: avAsset)
 
-        let staged = stagingRoot.appendingPathComponent(UUID().uuidString)
+        let staged = importStaging.appendingPathComponent(UUID().uuidString)
         let written = try await StagedWrite.write(chunks: OriginalReader.chunks(of: resource), to: staged)
+        guard written.size == expectedSize else {
+            try? FileManager.default.removeItem(at: staged)
+            throw VaultWriterError.sizeMismatch(expected: expectedSize, read: written.size)
+        }
         let rendition = Rendition(
             role: .original,
             masterFilename: "",
@@ -154,11 +163,17 @@ final class VaultWriter: Sendable {
         }
     }
 
-    /// Deletes the item's masters, its sidecar and its index row. The original in Photos is not
-    /// touched.
+    /// Deletes the item's masters, its sidecar and its index row, but only while its original is
+    /// still in Photos: otherwise the vault holds the only copy. The original is not touched.
     func remove(itemID: UUID) throws {
         guard let record = try database.items().first(where: { $0.sidecar.itemID == itemID }) else { return }
-        guard record.sidecar.renditions.allSatisfy({ $0.originalDeletedAt == nil }) else {
+        // The owner can delete the original in Photos at any time, so `originalDeletedAt` alone
+        // is not enough; Photos is asked as well. Without full access it reports nothing, which
+        // also refuses.
+        guard let identifier = record.sidecar.photosLocalIdentifier,
+              PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil).count > 0,
+              record.sidecar.renditions.allSatisfy({ $0.originalDeletedAt == nil })
+        else {
             throw VaultWriterError.onlyCopy
         }
         let fileManager = FileManager.default
