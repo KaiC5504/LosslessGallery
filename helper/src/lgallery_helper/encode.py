@@ -8,7 +8,8 @@ from pathlib import Path
 
 from . import vmaf
 from .ffmpeg import (
-    NO_AV1_ENCODER, SOFTWARE_ENCODER, HelperError, MediaInfo, Tools, find_tools, probe, usable_av1_encoders,
+    INPUT_FORMAT, NO_AV1_ENCODER, SOFTWARE_ENCODER, HelperError, MediaInfo, Tools, find_tools, probe,
+    usable_av1_encoders,
 )
 from .priority import background_popen_kwargs, worker_threads
 
@@ -91,11 +92,13 @@ def build_command(
         str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
         "-filter_threads", str(threads), "-threads", str(threads),
         # The display matrix stays in the file instead of being baked into the pixels.
-        "-noautorotate", "-i", str(src),
+        "-noautorotate", "-f", INPUT_FORMAT, "-i", str(src),
         "-map", "0:v:0", "-map", "0:a?", "-c:a", "copy",
         "-c:v", encoder, *_quality_flags(encoder, quality, threads, svt_preset),
         "-pix_fmt", pix_fmt, "-g", "300",
-        "-fps_mode", "passthrough", "-map_metadata", "0", "-movflags", "+faststart",
+        "-fps_mode", "passthrough", "-map_metadata", "0",
+        # Without use_metadata_tags the MP4 muxer drops QuickTime mdta keys (location, make, creation date).
+        "-movflags", "+faststart+use_metadata_tags",
     ]
     for flag, value in (
         ("-color_primaries", info.color_primaries),

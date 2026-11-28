@@ -71,6 +71,13 @@ def frame_times(path: Path) -> list[float]:
     return sorted(float(p["pts_time"]) for p in json.loads(out)["packets"])
 
 
+def format_tags(path: Path) -> dict[str, str]:
+    out = subprocess.run(
+        [FFPROBE, "-v", "error", "-show_format", "-of", "json", str(path)], capture_output=True, text=True, check=True
+    ).stdout
+    return json.loads(out)["format"].get("tags", {})
+
+
 @pytest.fixture(scope="module")
 def clip(tmp_path_factory) -> Path:
     return make_clip(tmp_path_factory.mktemp("clips") / "plain.mp4")
@@ -153,3 +160,18 @@ def test_debug_bad_makes_one_small_poor_pass_that_keeps_frames_and_audio(clip, e
     assert audio_md5(dst) == audio_md5(clip)
     assert dst.stat().st_size < encoded[1].stat().st_size
     assert [p.name for p in dst.parent.iterdir()] == [dst.name]
+
+
+def test_quicktime_metadata_keys_survive_the_conversion(tmp_path):
+    keys = {
+        "com.apple.quicktime.make": "Apple",
+        "com.apple.quicktime.location.ISO6709": "+37.3349-122.0090/",
+        "com.apple.quicktime.creationdate": "2024-05-06T07:08:09+0200",
+    }
+    tags = [arg for key, value in keys.items() for arg in ("-metadata", f"{key}={value}")]
+    src = make_clip(tmp_path / "apple.mov", extra=["-movflags", "use_metadata_tags", *tags])
+    assert set(keys) <= set(format_tags(src)), "the generated source should carry the keys"
+
+    dst = tmp_path / "out.mp4"
+    encode_to_target(src, dst, "balanced", encoder="libsvtav1")
+    assert {k: v for k, v in format_tags(dst).items() if k in keys} == keys

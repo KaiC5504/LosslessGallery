@@ -28,13 +28,14 @@ def test_always_present_flags():
     assert "-noautorotate" in cmd
     assert after(cmd, "-i") == str(SRC)
     assert cmd.index("-noautorotate") < cmd.index("-i")
+    assert cmd[cmd.index("-i") - 2:cmd.index("-i")] == ["-f", "mov"]
     maps = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-map"]
     assert maps == ["0:v:0", "0:a?"]
     assert after(cmd, "-c:a") == "copy"
     assert after(cmd, "-g") == "300"
     assert after(cmd, "-fps_mode") == "passthrough"
     assert after(cmd, "-map_metadata") == "0"
-    assert after(cmd, "-movflags") == "+faststart"
+    assert after(cmd, "-movflags") == "+faststart+use_metadata_tags"
     assert cmd[-1] == str(DST)
 
 

@@ -1,4 +1,7 @@
+import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -6,8 +9,8 @@ import pytest
 from lgallery_helper import ffmpeg
 
 
-def test_missing_ffmpeg_says_what_to_install(monkeypatch):
-    monkeypatch.setattr(ffmpeg.shutil, "which", lambda name: None)
+def test_missing_ffmpeg_says_what_to_install(monkeypatch, tmp_path):
+    monkeypatch.setenv("PATH", str(tmp_path))
     with pytest.raises(ffmpeg.HelperError, match="ffmpeg was not found. Install ffmpeg with SVT-AV1 and libvmaf"):
         ffmpeg.find_tools()
 
@@ -44,3 +47,43 @@ def test_no_gpu_and_no_software_encoder_gives_an_empty_list(monkeypatch):
     monkeypatch.setattr(ffmpeg, "_test_encode", lambda t, name: False)
     _fake_listing(monkeypatch, " V....D libaom-av1           libaom AV1\n")
     assert ffmpeg.usable_av1_encoders(ffmpeg.Tools(Path("ffmpeg"), Path("ffprobe"))) == []
+
+
+def _fake_tool(folder: Path, name: str) -> Path:
+    folder.mkdir(exist_ok=True)
+    path = folder / (name + (".exe" if sys.platform == "win32" else ""))
+    path.write_bytes(b"")
+    path.chmod(0o755)
+    return path
+
+
+def test_a_tool_found_only_in_the_current_folder_is_not_used(monkeypatch, tmp_path):
+    here, elsewhere = tmp_path / "here", tmp_path / "elsewhere"
+    _fake_tool(here, "ffprobe")
+    elsewhere.mkdir()
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(elsewhere)]))
+    with pytest.raises(ffmpeg.HelperError, match="ffprobe was not found"):
+        ffmpeg._locate("ffprobe")
+
+
+def test_a_tool_on_the_path_is_found_past_a_look_alike_in_the_current_folder(monkeypatch, tmp_path):
+    here, real = tmp_path / "here", tmp_path / "real"
+    _fake_tool(here, "ffprobe")
+    expected = _fake_tool(real, "ffprobe")
+    monkeypatch.chdir(here)
+    monkeypatch.setenv("PATH", os.pathsep.join([".", str(real)]))
+    assert ffmpeg._locate("ffprobe") == expected
+
+
+@pytest.mark.skipif(shutil.which("ffprobe") is None or shutil.which("ffmpeg") is None, reason="needs ffmpeg")
+def test_another_container_named_mp4_is_refused_not_opened_by_content(tmp_path):
+    avi = tmp_path / "clip.avi"
+    subprocess.run(
+        [shutil.which("ffmpeg"), "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=64x64:rate=10:duration=1",
+         "-c:v", "mpeg4", str(avi)],
+        check=True,
+    )
+    disguised = avi.rename(tmp_path / "clip.mp4")
+    with pytest.raises(ffmpeg.HelperError, match="could not read clip.mp4"):
+        ffmpeg.probe(disguised)

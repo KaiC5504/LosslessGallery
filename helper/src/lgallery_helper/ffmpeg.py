@@ -1,4 +1,5 @@
 import json
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -15,6 +16,11 @@ NO_AV1_ENCODER = (
 # Tried in this order; the software encoder is the fallback and always comes last.
 _HARDWARE_ENCODERS = ("av1_nvenc", "av1_qsv", "av1_amf")
 SOFTWARE_ENCODER = "libsvtav1"
+
+
+# Forces the MP4/MOV demuxer, the only one the server's .mov/.mp4/.m4v allow-list needs, so a
+# playlist or other text file renamed to .mp4 is refused instead of being opened by content.
+INPUT_FORMAT = "mov"
 
 
 class HelperError(Exception):
@@ -44,15 +50,21 @@ class Tools:
 
 
 def _locate(name: str) -> Path:
-    found = shutil.which(name)
-    if found is None:
-        if name == "ffmpeg":
-            raise HelperError(FFMPEG_MISSING)
-        raise HelperError(
-            "ffprobe was not found. It comes with ffmpeg: install the full ffmpeg package "
-            "and make sure its folder is on your PATH."
-        )
-    return Path(found)
+    # On Windows shutil.which tries the current folder first, so a stray ffmpeg.exe next to
+    # wherever the helper was started would win. Search the PATH entries one by one, and skip
+    # the relative ones ("." and the like) that mean the current folder.
+    for entry in os.environ.get("PATH", "").split(os.pathsep):
+        if not os.path.isabs(entry):
+            continue
+        found = shutil.which(name, path=entry)
+        if found is not None and Path(found).parent.resolve() == Path(entry).resolve():
+            return Path(found)
+    if name == "ffmpeg":
+        raise HelperError(FFMPEG_MISSING)
+    raise HelperError(
+        "ffprobe was not found. It comes with ffmpeg: install the full ffmpeg package "
+        "and make sure its folder is on your PATH."
+    )
 
 
 def _capture(cmd: list[str], what: str) -> subprocess.CompletedProcess:
@@ -95,7 +107,7 @@ def probe(path: Path) -> MediaInfo:
     result = _capture(
         [
             str(_locate("ffprobe")), "-v", "error", "-count_packets", "-show_streams", "-show_format",
-            "-of", "json", str(path),
+            "-of", "json", "-f", INPUT_FORMAT, str(path),
         ],
         "ffprobe",
     )
