@@ -150,6 +150,46 @@ enum WireDate {
     }
 }
 
+/// How long the helper spent on each stage of a job, in seconds; one entry per full encode or
+/// scoring pass.
+public struct StageTimings: Codable, Equatable, Sendable {
+    public var backupSeconds: Double?
+    public var probeSeconds: Double?
+    public var encodeSeconds: [Double]
+    public var scoreSeconds: [Double]
+
+    public init(backupSeconds: Double?, probeSeconds: Double?, encodeSeconds: [Double], scoreSeconds: [Double]) {
+        self.backupSeconds = backupSeconds
+        self.probeSeconds = probeSeconds
+        self.encodeSeconds = encodeSeconds
+        self.scoreSeconds = scoreSeconds
+    }
+
+    /// The decoder turns `backup_s` into `backupS`.
+    private enum CodingKeys: String, CodingKey {
+        case backupSeconds = "backupS", probeSeconds = "probeS", encodeSeconds = "encodeS", scoreSeconds = "scoreS"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        backupSeconds = try c.decodeIfPresent(Double.self, forKey: .backupSeconds)
+        probeSeconds = try c.decodeIfPresent(Double.self, forKey: .probeSeconds)
+        encodeSeconds = try c.decodeIfPresent([Double].self, forKey: .encodeSeconds) ?? []
+        scoreSeconds = try c.decodeIfPresent([Double].self, forKey: .scoreSeconds) ?? []
+        let all = [backupSeconds, probeSeconds].compactMap { $0 } + encodeSeconds + scoreSeconds
+        guard all.allSatisfy({ $0.isFinite && $0 >= 0 }) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: c.codingPath,
+                                                    debugDescription: "A stage time is not a duration."))
+        }
+    }
+
+    /// The time the helper spent working on the job; nil when it reported none.
+    public var totalSeconds: Double? {
+        let all = [backupSeconds, probeSeconds].compactMap { $0 } + encodeSeconds + scoreSeconds
+        return all.isEmpty ? nil : all.reduce(0, +)
+    }
+}
+
 public struct RemoteJobStatus: Codable, Equatable, Sendable {
     /// receiving, queued, encoding, scoring, done or failed.
     public var state: String
@@ -166,6 +206,8 @@ public struct RemoteJobStatus: Codable, Equatable, Sendable {
     public var backup: BackupInfo?
     /// "restarted", "result_gone", "backup_failed", "unsupported" or "encode_failed"; nil from an older helper.
     public var errorCode: String?
+    /// nil from a helper that predates stage times.
+    public var timings: StageTimings?
 
     public var isDone: Bool { state == "done" }
     public var isFinished: Bool { state == "done" || state == "failed" }
@@ -176,12 +218,12 @@ public struct RemoteJobStatus: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case state, received, progress, resultSize, resultSha256, encoder, quality, metTarget
-        case vmafMean, vmafP1, error, backup, errorCode
+        case vmafMean, vmafP1, error, backup, errorCode, timings
     }
 
     private static let encoderLimit = 64
 
-    // The backup block is an extra: one that cannot be read must not fail the whole status.
+    // The backup and timings blocks are extras: one that cannot be read must not fail the whole status.
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         state = try c.decode(String.self, forKey: .state)
@@ -197,6 +239,7 @@ public struct RemoteJobStatus: Codable, Equatable, Sendable {
         error = try c.decodeIfPresent(String.self, forKey: .error).map(HelperAPI.shortened)
         backup = try? c.decodeIfPresent(BackupInfo.self, forKey: .backup)
         errorCode = try c.decodeIfPresent(String.self, forKey: .errorCode)
+        timings = try? c.decodeIfPresent(StageTimings.self, forKey: .timings)
     }
 }
 
