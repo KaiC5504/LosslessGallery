@@ -1,0 +1,73 @@
+# SSIM calibration
+
+The phone checks a converted video by comparing sampled frames with the original and scoring
+them with `SSIM.mean` (`Packages/GalleryCore/Sources/GalleryCore/SSIM.swift`). A result passes
+when the mean of the samples is at least `VerificationPolicy.ssimMeanMin` and the worst sample is
+at least `ssimWorstMin`. This page records where those two defaults come from and how to redo it.
+
+## The measure
+
+- Luma only, 10-bit values (`maxValue` 1023), mean over non-overlapping 8x8 windows;
+  `C1 = (0.01 * max)^2`, `C2 = (0.03 * max)^2`, population variance.
+- ffmpeg's `ssim` filter slides its 8x8 window in steps of 4, so its numbers differ from ours in
+  the third decimal. The thresholds below come from our own implementation, never from ffmpeg's.
+- An 8-bit source is promoted to 10 bits before measuring, as the phone's reader does by asking
+  for 10-bit frames from both sides.
+
+## The desk-test sample
+
+One 1080x1920, 30 fps, 11,067-frame phone recording (H.264, 487.2 MB, with audio), encoded six
+ways. The last two were made on purpose to be poor:
+
+| Encode | Size | SSIM mean | SSIM worst |
+| --- | --- | --- | --- |
+| SVT-AV1 CRF 26 | 158.5 MB | 0.9903 | 0.9864 |
+| SVT-AV1 CRF 30 | 118.0 MB | 0.9891 | 0.9853 |
+| NVENC AV1 | 125.4 MB | 0.9904 | 0.9865 |
+| SVT-AV1 CRF 34 | 84.0 MB | 0.9878 | 0.9840 |
+| SVT-AV1 CRF 46 (poor) | 28.2 MB | 0.9796 | 0.9652 |
+| SVT-AV1 CRF 58 (bad) | 10.5 MB | 0.9710 | 0.9537 |
+
+Measured on frames 0, 150, 300 and so on (74 frames) with `ssim-cal`, 2026-11-29. SVT-AV1 runs
+used `-preset 6 -g 300 -pix_fmt yuv420p10le` for CRF 26 to 34 and `-preset 10` for CRF 46 and 58;
+NVENC used `-preset p7 -tune hq` aimed at about the video bitrate of the CRF 30 file.
+
+## The defaults
+
+Each default is the midpoint between the CRF 34 row (the last encode we call good) and the CRF 46
+row (the first poor one), rounded to three places:
+
+| Threshold | CRF 34 | CRF 46 | Midpoint | Default |
+| --- | --- | --- | --- | --- |
+| `ssimMeanMin` | 0.987754 | 0.979595 | 0.983675 | 0.984 |
+| `ssimWorstMin` | 0.983955 | 0.965193 | 0.974574 | 0.975 |
+
+CRF 26, 30, 34 and NVENC pass both; CRF 46 and 58 fail both.
+
+The app samples every 15th frame, ten times as many as this table, and the lowest of more samples
+is lower. ffmpeg's SSIM, which reads a little differently, gave the CRF 34 file a worst of 0.9828
+over every 15th frame; if the app lands there, that file still clears 0.975 by about 0.008.
+
+This is one clip. SSIM shifts with content: noisy or fast-moving footage scores lower at the same
+visual quality, so a false reject is possible. It is safe, because the original is kept, and
+both thresholds are adjustable in Settings.
+
+## Redoing it
+
+1. Build the tool in release mode: `swift build -c release --product ssim-cal --package-path Packages/GalleryCore`.
+2. Extract the luma of every 150th frame of the reference once, and of each encode, one file at a
+   time (a raw file is about 300 MB):
+
+   ```
+   ffmpeg -i <video> -an -vf "select='not(mod(n\,150))',format=yuv420p10le,extractplanes=y" \
+     -pix_fmt gray10le -fps_mode passthrough -f rawvideo <out.raw>
+   ```
+
+3. `ssim-cal <reference.raw> <distorted.raw> <width> <height>` prints
+   `frames=N mean=M worst=W`. The mean is the mean of the per-frame scores and the worst is the
+   lowest one, which is what the app's verdict compares.
+4. Apply the midpoint rule to the two rows you want to separate, update `VerificationPolicy`, and
+   replace the table above.
+
+To check the app against the PC for the same pair, run `ssim-cal` on the original and the result
+extracted this way; the app's `ssimMean` should be within 0.003 of it.

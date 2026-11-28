@@ -1,8 +1,8 @@
 import Foundation
 
 public struct VerificationPolicy: Codable, Equatable, Sendable {
-    public var ssimMeanMin: Double = 0.983
-    public var ssimWorstMin: Double = 0.973
+    public var ssimMeanMin: Double = 0.984
+    public var ssimWorstMin: Double = 0.975
     public var timestampToleranceSeconds: Double = 0.001
     /// Every Nth frame is compared, plus the first and the last.
     public var sampleEvery: Int = 15
