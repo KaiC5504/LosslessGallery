@@ -260,3 +260,71 @@ Each step ends with something the owner can test on the phone or the PC.
 - Database schema details and migration layout.
 - UI layout of the grid, viewer, compare view and dashboard.
 - How the IPA artifact is encrypted and fetched.
+
+## Addendum, 2026-11-29: albums, PC backup, viewer, Recently Deleted
+
+Requested by the owner while Phase 1 was being built, and approved the same day.
+
+### Why
+
+- Big videos sit in Photos albums; a flat grid makes them hard to find.
+- Once an original is deleted, the vault copy is the only one. A copy of the original on the PC
+  removes that worry.
+- The app replaces Photos as the gallery, so watching a video must feel like Photos, or better.
+- A gallery needs a way to remove unwanted videos without a single tap destroying the only copy.
+
+### Approaches
+
+- **Albums:** a filter menu on the grid, or an Albums view like Photos. Chosen: an Albums view,
+  because the owner browses by album. Album names are copied into the sidecar, because Photos
+  drops a video from its albums when the original is deleted.
+- **PC backup:** a separate "back up" transfer, or keeping the copy the helper already receives
+  for conversion. Chosen: keep the received copy; it costs no extra transfer. A standalone
+  "back up without converting" job is left for later.
+- **Viewer:** keep the system player, or a custom viewer. Chosen: custom, on `AVPlayerLayer`;
+  paging between videos, the neighbour strip and the Photos layout need it.
+- **Removing a video:** no delete, immediate delete, or a holding area. Chosen: Recently Deleted
+  for 30 days (owner decision).
+
+### Decisions
+
+- **Albums.** The Library has "All" and "Albums". Albums lists the owner's Photos albums that
+  contain videos. A converted video keeps appearing in its albums after its original is deleted.
+  Every tile shows the file size, and the grid can sort "Largest first".
+- **PC backup.** The owner names a folder when starting the helper; the helper remembers it.
+  With a backup folder set, a conversion job first stores the uploaded original under
+  `<folder>/<year>/<year-month>/<original name>` with a JSON note beside it (checksum, size,
+  capture date, albums). The stored copy is re-hashed and must equal the checksum the phone
+  computed from the original, otherwise the job fails before encoding. The helper refuses a job
+  when the backup drive lacks room. The phone records the backup on the rendition and shows
+  "Original backed up on <PC>". The backup is a safety net, not a licence: deleting an original
+  still requires the phone's own verification and the owner's confirmation. The Delete screen
+  warns, without blocking, when a selected video has no PC backup. The folder holds ordinary,
+  unencrypted files. Restoring is a manual copy.
+- **Viewer.** Tapping a tile opens a full-screen viewer with two states, switched by a tap.
+  Playing: the video fills the screen on black, all controls hidden. Controls shown: the iOS 26
+  Photos layout the owner supplied as a screenshot — round back button, date and time capsule
+  and a "…" menu at the top; the video slightly inset with rounded corners; a glass capsule over
+  its lower edge with play, a plain progress bar and mute; under it a strip of neighbouring
+  videos with the current one larger; at the bottom, share on the left, a capsule with three
+  buttons in the centre and trash on the right. Swipe sideways for the next or previous video,
+  swipe down to close, pinch or double-tap to zoom, rotate for landscape, HDR shown as HDR.
+  The centre capsule holds favourite (kept in the sidecar, converted videos only), info, and
+  Convert (video still in Photos) or Compare (converted, original still present). The "…" menu
+  holds speed (0.25x to 2x), loop, frame step and Picture in Picture; double-tap a side skips
+  10 seconds; press and hold speeds up; long videos resume where they stopped; the next video is
+  loaded ahead.
+- **Share** uses the system share sheet on the vault file. The app itself makes no connection.
+- **AirPlay is off** (`allowsExternalPlayback = false`): it is a local stream to a device that is
+  not the paired PC, outside the hard rule as written.
+- **Recently Deleted.** Trash is offered for converted videos only; a video that exists only in
+  Photos is deleted in Photos. Trashing marks the item (`trashedAt`) and hides it everywhere;
+  its files stay in place. If the original is still in Photos the confirmation says the original
+  stays there. Recently Deleted lists trashed items with the day they will be removed, and
+  offers Restore, Delete now and Empty. Items are removed for good 30 days after trashing, on
+  the next launch. Permanent removal is the only code path that deletes a vault master that may
+  be the only copy, and it runs only for a trashed item.
+
+### Not in this round
+
+Backup without converting, in-app restore from the PC, AirPlay, editing, photos.
