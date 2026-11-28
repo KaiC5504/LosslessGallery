@@ -12,7 +12,7 @@ from importlib import metadata
 import aiohttp
 from aiohttp import web
 
-from . import jobs, netcheck
+from . import backup, jobs, netcheck
 from .ffmpeg import HelperError, find_tools, usable_av1_encoders
 from .pairing import CertInfo, DeviceStore, PairingCodes, new_token
 
@@ -141,6 +141,15 @@ async def pair(request: web.Request) -> web.Response:
     return web.json_response({"token": token, "helper_name": ctx.helper_name, "helper_version": HELPER_VERSION})
 
 
+def _backup_free_bytes(folder: backup.BackupFolder | None) -> int | None:
+    if folder is None:
+        return None
+    try:
+        return folder.free_bytes()
+    except OSError:
+        return None
+
+
 async def status(request: web.Request) -> web.Response:
     ctx = request.app[CONTEXT]
     return web.json_response({
@@ -148,6 +157,8 @@ async def status(request: web.Request) -> web.Response:
         "encoders": await asyncio.to_thread(ctx.encoders),
         "busy": ctx.runner.busy,
         "free_bytes": ctx.store.free_bytes(),
+        "backup_enabled": ctx.runner.backup is not None,
+        "backup_free_bytes": _backup_free_bytes(ctx.runner.backup),
     })
 
 
@@ -165,6 +176,14 @@ async def create_job(request: web.Request) -> web.Response:
     presets = jobs.accepted_presets(ctx.allow_debug_presets)
     if preset not in presets:
         raise ApiError(400, f"The preset must be one of: {', '.join(presets)}.")
+    try:
+        capture_date = backup.parse_capture_date(body.get("capture_date"))
+    except ValueError:
+        raise ApiError(400, "The capture date must be an ISO 8601 date and time.") from None
+    try:
+        albums = backup.parse_albums(body.get("albums"))
+    except ValueError:
+        raise ApiError(400, "The albums must be a list of album names.") from None
 
     existing = ctx.store.get(job_id)
     if existing:
@@ -173,8 +192,17 @@ async def create_job(request: web.Request) -> web.Response:
         return web.json_response({"received": existing.received})
     if ctx.store.free_bytes() < size * 2 + jobs.SPACE_RESERVE:
         raise ApiError(507, "There is not enough free space on this PC to convert this video.")
+    folder = ctx.runner.backup
+    if folder is not None:
+        try:
+            room = folder.free_bytes()
+        except OSError:
+            raise ApiError(503, "The backup folder on this PC cannot be reached. Is its drive connected?") from None
+        if room < size + jobs.SPACE_RESERVE:
+            raise ApiError(507, "There is not enough free space on the backup drive of this PC to keep the original.")
+    leaf = body["filename"].replace("\\", "/").rsplit("/", 1)[-1][-backup.MAX_FILENAME_CHARS:]
     try:
-        job = ctx.store.create(job_id, ext, size, preset)
+        job = ctx.store.create(job_id, ext, size, preset, filename=leaf, capture_date=capture_date, albums=albums)
     except FileExistsError:
         raise ApiError(409, "This job id is already in use.") from None
     return web.json_response({"received": job.received})

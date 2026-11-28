@@ -11,6 +11,8 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
+from .backup import UNKNOWN as BACKUP_ERROR
+from .backup import BackupFailed, BackupFolder
 from .encode import DEBUG_PRESET, EncodeReport, UnsupportedInput
 from .ffmpeg import HelperError
 
@@ -27,7 +29,24 @@ RECEIVING, QUEUED, ENCODING, SCORING, DONE, FAILED = (
 )
 _UNFINISHED = (QUEUED, ENCODING, SCORING)
 RESTART_ERROR = "The helper restarted during this job."
+RESULT_GONE_ERROR = "The converted video is no longer on this PC."
 UNEXPECTED_ERROR = "The helper hit an unexpected problem while converting this video."
+UNSUPPORTED_PREFIX = "unsupported: "
+
+RESTARTED, RESULT_GONE, BACKUP_FAILED, UNSUPPORTED, ENCODE_FAILED = (
+    "restarted", "result_gone", "backup_failed", "unsupported", "encode_failed"
+)
+
+
+def _code_for_old_failure(error: str | None) -> str:
+    """Failures saved before error codes existed only have their sentence."""
+    if error == RESTART_ERROR:
+        return RESTARTED
+    if error == RESULT_GONE_ERROR:
+        return RESULT_GONE
+    if (error or "").startswith(UNSUPPORTED_PREFIX):
+        return UNSUPPORTED
+    return ENCODE_FAILED
 
 
 def accepted_presets(allow_debug: bool) -> tuple[str, ...]:
@@ -80,6 +99,11 @@ class Job:
     vmaf_mean: float | None = None
     vmaf_p1: float | None = None
     error: str | None = None
+    error_code: str | None = None
+    original_filename: str | None = None
+    capture_date: str | None = None
+    albums: list[str] | None = None
+    backup: dict | None = None
     # Set the moment the phone deletes the job; from then on nothing may write its state again.
     deleted: bool = field(default=False, repr=False)
 
@@ -101,6 +125,7 @@ class Job:
             "result_size": self.result_size, "result_sha256": self.result_sha256,
             "encoder": self.encoder, "quality": self.quality, "met_target": self.met_target,
             "vmaf_mean": self.vmaf_mean, "vmaf_p1": self.vmaf_p1, "error": self.error,
+            "backup": self.backup, "error_code": self.error_code,
         }
 
 
@@ -144,11 +169,13 @@ class JobStore:
         if job.state == RECEIVING:
             job.received = job.source_path.stat().st_size if job.source_path.exists() else 0
         elif job.state in _UNFINISHED:
-            job.state, job.error, job.progress = FAILED, RESTART_ERROR, 0.0
+            job.state, job.error, job.error_code, job.progress = FAILED, RESTART_ERROR, RESTARTED, 0.0
             self.save(job)
         elif job.state == DONE and not job.result_path.exists():
-            job.state, job.error = FAILED, "The converted video is no longer on this PC."
+            job.state, job.error, job.error_code = FAILED, RESULT_GONE_ERROR, RESULT_GONE
             self.save(job)
+        elif job.state == FAILED and job.error_code is None:
+            job.error_code = _code_for_old_failure(job.error)
         self._jobs[job.id] = job
 
     def get(self, raw_id: object) -> Job | None:
@@ -156,10 +183,16 @@ class JobStore:
         with self._lock:
             return self._jobs.get(job_id) if job_id else None
 
-    def create(self, job_id: str, ext: str, size: int, preset: str) -> Job:
+    def create(
+        self, job_id: str, ext: str, size: int, preset: str, *,
+        filename: str | None = None, capture_date: str | None = None, albums: list[str] | None = None,
+    ) -> Job:
         folder = self.work_dir / job_id
         folder.mkdir(parents=True)
-        job = Job(id=job_id, ext=ext, size=size, preset=preset, dir=folder)
+        job = Job(
+            id=job_id, ext=ext, size=size, preset=preset, dir=folder,
+            original_filename=filename, capture_date=capture_date, albums=albums,
+        )
         job.source_path.touch()
         self.save(job)
         with self._lock:
@@ -207,11 +240,15 @@ Encode = Callable[..., EncodeReport]
 class JobRunner:
     """Runs queued jobs one at a time, first in first out, on a worker thread."""
 
-    def __init__(self, store: JobStore, encode: Encode, encoder_name: str = "auto", full_speed: bool = False):
+    def __init__(
+        self, store: JobStore, encode: Encode, encoder_name: str = "auto", full_speed: bool = False,
+        backup: BackupFolder | None = None,
+    ):
         self.store = store
         self.encode = encode
         self.encoder_name = encoder_name
         self.full_speed = full_speed
+        self.backup = backup
         self._queue: queue.Queue[Job | None] = queue.Queue()
         self._outstanding: set[str] = set()
         self._stopping = False
@@ -261,7 +298,7 @@ class JobRunner:
                     self._run(job)
             except Exception:
                 log.exception("job %s failed unexpectedly", job.id)
-                self._fail(job, UNEXPECTED_ERROR)
+                self._fail(job, UNEXPECTED_ERROR, ENCODE_FAILED)
             finally:
                 with self._lock:
                     self._outstanding.discard(job.id)
@@ -287,23 +324,29 @@ class JobRunner:
             stop_if_asked()
             job.progress = fraction
 
+        source = job.source_path
+        if self.backup is not None:
+            source = self._back_up(job, stop_if_asked)
+            if source is None:
+                return
+
         job.state = ENCODING
         self._save(job)
         try:
             report = self.encode(
-                job.source_path, job.result_path, job.preset, self.encoder_name, self.full_speed,
+                source, job.result_path, job.preset, self.encoder_name, self.full_speed,
                 on_progress, on_stage,
             )
             job.result_sha256 = sha256_of_file(job.result_path)
         except Cancelled:
             return
         except UnsupportedInput as exc:
-            self._fail(job, f"unsupported: {exc}")
+            self._fail(job, f"{UNSUPPORTED_PREFIX}{exc}", UNSUPPORTED)
         except HelperError as exc:
-            self._fail(job, str(exc))
+            self._fail(job, str(exc), ENCODE_FAILED)
         except Exception:
             log.exception("job %s failed unexpectedly", job.id)
-            self._fail(job, UNEXPECTED_ERROR)
+            self._fail(job, UNEXPECTED_ERROR, ENCODE_FAILED)
         else:
             job.result_size, job.encoder, job.quality = report.size, report.encoder, report.quality
             job.met_target, job.vmaf_mean, job.vmaf_p1 = report.met_target, report.vmaf_mean, report.vmaf_p1
@@ -311,6 +354,31 @@ class JobRunner:
             job.source_path.unlink(missing_ok=True)
             self._save(job)
 
-    def _fail(self, job: Job, message: str) -> None:
-        job.state, job.error = FAILED, message
+    def _back_up(self, job: Job, stop_if_asked: Callable[[], None]) -> Path | None:
+        """The stored copy the encoder should read, or None when the job failed or was deleted."""
+        try:
+            info = self.backup.store(
+                job.source_path, sha256=job.source_sha256, size=job.size, job_id=job.id,
+                filename=job.original_filename, ext=job.ext, capture_date=job.capture_date, albums=job.albums,
+                should_stop=stop_if_asked,
+            )
+        except Cancelled:
+            return None
+        except BackupFailed as exc:
+            self._fail(job, exc.message, BACKUP_FAILED)
+            return None
+        except Exception:
+            log.exception("backing up job %s failed unexpectedly", job.id)
+            self._fail(job, BACKUP_ERROR, BACKUP_FAILED)
+            return None
+        job.backup = info.as_dict()
+        self._save(job)
+        try:
+            job.source_path.unlink(missing_ok=True)
+        except OSError:
+            log.warning("could not remove the work copy of job %s", job.id)
+        return self.backup.root / info.relative_path
+
+    def _fail(self, job: Job, message: str, code: str) -> None:
+        job.state, job.error, job.error_code = FAILED, message, code
         self._save(job)

@@ -9,7 +9,7 @@ from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 
-from . import jobs, netcheck, pairing, server
+from . import backup, config, jobs, netcheck, pairing, server
 from .encode import DEBUG_PRESET, START_QUALITY, TARGETS, encode_to_target
 from .ffmpeg import HelperError, probe
 
@@ -66,8 +66,21 @@ def _parser(allow_debug_presets: bool = False) -> argparse.ArgumentParser:
         help="use every core at normal priority instead of half the cores in the background",
     )
     serve.add_argument("--allow-debug-presets", action="store_true", help=DEBUG_FLAG_HELP)
+    keeping = serve.add_mutually_exclusive_group()
+    keeping.add_argument(
+        "--backup-dir", type=Path, metavar="PATH",
+        help="keep a copy of every original the phone sends in this folder; remembered for later starts",
+    )
+    keeping.add_argument("--no-backup", action="store_true", help="stop keeping originals (the folder is left as it is)")
 
     commands.add_parser("pair", parents=[common, network], help="show a new QR code for pairing an iPhone")
+
+    kept = commands.add_parser("backup", help="the folder where originals are kept")
+    kept_commands = kept.add_subparsers(dest="backup_command", required=True)
+    kept_commands.add_parser("show", parents=[common], help="print the backup folder and its free space")
+    kept_commands.add_parser(
+        "verify", parents=[common], help="re-hash every backed-up original against its note; changes nothing"
+    )
 
     devices = commands.add_parser("devices", parents=[common], help="list the paired iPhones")
     devices.add_argument(
@@ -167,9 +180,68 @@ def _devices(args: argparse.Namespace) -> None:
         print(f"{device.id}  {device.name}  (paired {device.created})")
 
 
+def _gigabytes(count: int) -> str:
+    return f"{count / 1e9:.1f} GB"
+
+
+def _check_apart(folder: Path, work: Path) -> None:
+    folder, work = folder.resolve(), work.resolve()
+    if folder == work or folder.is_relative_to(work) or work.is_relative_to(folder):
+        raise HelperError(f"The backup folder {folder} must be outside the work folder {work}.")
+
+
+def _backup_folder(args: argparse.Namespace, config_dir: Path, work: Path) -> backup.BackupFolder | None:
+    if args.backup_dir is not None:
+        chosen = args.backup_dir.expanduser().resolve()
+        _check_apart(chosen, work)
+        try:
+            chosen.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise HelperError(f"Could not create the backup folder {chosen}: {exc.strerror or exc}") from exc
+        backup.check_usable(chosen)
+        config.set_backup_dir(config_dir, chosen)
+    elif args.no_backup:
+        config.set_backup_dir(config_dir, None)
+    folder = config.load(config_dir).backup_dir
+    if folder is None:
+        return None
+    _check_apart(folder, work)
+    backup.check_usable(folder)
+    return backup.BackupFolder(folder, server.HELPER_VERSION)
+
+
+def _backup(args: argparse.Namespace) -> int:
+    folder = config.load(args.config_dir or pairing.config_dir()).backup_dir
+    if args.backup_command == "show":
+        if folder is None:
+            print("No backup folder is set. Start the helper with `lgallery-helper serve --backup-dir PATH` to keep originals.")
+            return 0
+        print(f"Backup folder: {folder}")
+        try:
+            print(f"Free space: {_gigabytes(backup.free_bytes(folder))}")
+        except OSError:
+            print("Free space: unknown; the folder is not there. Is its drive connected?")
+        return 0
+
+    if folder is None:
+        raise HelperError("No backup folder is set, so there is nothing to verify.")
+    if not folder.is_dir():
+        raise HelperError(f"The backup folder {folder} is not there. Is its drive connected?")
+    report = backup.verify(folder)
+    print(f"Checked {report.checked} backed-up original(s) in {folder}.")
+    for path in report.mismatched:
+        print(f"Changed since it was backed up: {path}")
+    for path in report.missing:
+        print(f"Missing (its note is there, the video is not): {path}")
+    if report.mismatched or report.missing:
+        return 1
+    print("Every one matches its note.")
+    return 0
+
+
 def _serve(args: argparse.Namespace) -> None:
-    config = args.config_dir or pairing.config_dir()
-    work = args.work_dir or config / "work"
+    config_dir = args.config_dir or pairing.config_dir()
+    work = args.work_dir or config_dir / "work"
     lan = netcheck.lan_addresses()
     addresses = args.bind or lan
     if not addresses:
@@ -177,15 +249,18 @@ def _serve(args: argparse.Namespace) -> None:
     _check_private(addresses, "The address")
     host = _advertised_host(args, addresses)
     _warn_if_unreachable(args, addresses)
+    kept = _backup_folder(args, config_dir, work)
     name = socket.gethostname()
-    cert = _certificate(config, sorted({*addresses, host}))
+    cert = _certificate(config_dir, sorted({*addresses, host}))
 
     store = jobs.JobStore(work)
-    runner = jobs.JobRunner(store, _encoder_function(args.allow_debug_presets), args.encoder, args.full_speed)
+    runner = jobs.JobRunner(
+        store, _encoder_function(args.allow_debug_presets), args.encoder, args.full_speed, backup=kept
+    )
     encoders = server.detect_encoders()
     app = server.create_app(
-        devices=pairing.DeviceStore(config / "devices.json"),
-        codes=pairing.PairingCodes(config / "pairing-codes.json"),
+        devices=pairing.DeviceStore(config_dir / "devices.json"),
+        codes=pairing.PairingCodes(config_dir / "pairing-codes.json"),
         store=store, runner=runner, helper_name=name, encoders=encoders,
         allow_debug_presets=args.allow_debug_presets,
     )
@@ -195,14 +270,20 @@ def _serve(args: argparse.Namespace) -> None:
             print(f"Listening on https://{address}:{args.port}")
         print(f"Certificate fingerprint (SHA-256): {cert.fingerprint}")
         print(f"Work folder: {work}")
+        if kept is not None:
+            try:
+                room = f"{_gigabytes(kept.free_bytes())} free"
+            except OSError:
+                room = "free space unknown"
+            print(f"Backup folder: {kept.root} ({room}); every original sent for conversion is kept there.")
         found = encoders()
         print(f"AV1 encoders: {', '.join(found) if found else 'none found; is ffmpeg installed?'}")
         if args.allow_debug_presets:
             print(f"Debug presets are on: the {DEBUG_PRESET} preset makes a deliberately poor encode.")
-        if pairing.DeviceStore(config / "devices.json").devices():
+        if pairing.DeviceStore(config_dir / "devices.json").devices():
             print("Paired. To add another iPhone, run `lgallery-helper pair`.")
         else:
-            _show_qr(host, args.port, cert, pairing.PairingCodes(config / "pairing-codes.json").issue(), name)
+            _show_qr(host, args.port, cert, pairing.PairingCodes(config_dir / "pairing-codes.json").issue(), name)
         print("Press Ctrl+C to stop.", flush=True)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
@@ -225,6 +306,8 @@ def main(argv: list[str] | None = None) -> int:
             _pair(args)
         elif args.command == "devices":
             _devices(args)
+        elif args.command == "backup":
+            return _backup(args)
         else:
             progress = _progress_printer()
             report = _encoder_function(args.allow_debug_presets)(

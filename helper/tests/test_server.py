@@ -2,6 +2,7 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import ssl
 import threading
@@ -13,7 +14,8 @@ import aiohttp
 import pytest
 from aiohttp import web
 
-from lgallery_helper import jobs, pairing, server
+from lgallery_helper import backup, jobs, pairing, server
+from lgallery_helper.backup import BackupFolder
 from lgallery_helper.encode import EncodeReport, UnsupportedInput
 from lgallery_helper.ffmpeg import HelperError
 
@@ -40,6 +42,7 @@ class FakeEncoder:
         self.report_stages: list[str] = []
         self.spin_until_stopped = False
         self.calls: list[tuple] = []
+        self.sources: list = []
         self.report: EncodeReport | None = None
         self.stopped = threading.Event()
         self._active = 0
@@ -51,6 +54,7 @@ class FakeEncoder:
             self._active += 1
             self.max_active = max(self.max_active, self._active)
         self.calls.append((src.name, preset, encoder, full_speed))
+        self.sources.append(src)
         try:
             self.started.set()
             for stage in self.report_stages:
@@ -226,10 +230,11 @@ async def test_a_removed_device_loses_access(client, env):
 async def test_status_reports_the_helper(client, auth, monkeypatch):
     monkeypatch.setattr(jobs, "free_bytes", lambda path: 123_456_789)
     body = await (await client.get("/v1/status", headers=auth)).json()
-    assert set(body) == {"helper_version", "encoders", "busy", "free_bytes"}
+    assert set(body) == {"helper_version", "encoders", "busy", "free_bytes", "backup_enabled", "backup_free_bytes"}
     assert body["encoders"] == ["av1_nvenc", "libsvtav1"]
     assert body["busy"] is False
     assert body["free_bytes"] == 123_456_789
+    assert (body["backup_enabled"], body["backup_free_bytes"]) == (False, None)
 
 
 async def test_a_job_is_uploaded_in_chunks_encoded_and_downloaded(client, auth, env):
@@ -251,7 +256,7 @@ async def test_a_job_is_uploaded_in_chunks_encoded_and_downloaded(client, auth, 
     assert done == {
         "state": "done", "received": len(payload), "progress": 1.0, "result_size": len(payload),
         "result_sha256": hashlib.sha256(payload).hexdigest(), "encoder": "libsvtav1", "quality": 28,
-        "met_target": True, "vmaf_mean": 97.4, "vmaf_p1": 94.8, "error": None,
+        "met_target": True, "vmaf_mean": 97.4, "vmaf_p1": 94.8, "error": None, "backup": None, "error_code": None,
     }
     result = await client.get(f"/v1/jobs/{job_id}/result", headers=auth)
     assert (result.status, await result.read()) == (200, payload)
@@ -523,19 +528,21 @@ async def test_an_unsupported_input_fails_with_the_unsupported_prefix(client, au
     _, body = await run_to_done(client, auth)
     assert body["state"] == "failed"
     assert body["error"].startswith("unsupported: This video is vp9")
+    assert body["error_code"] == "unsupported"
     assert body["result_size"] is None
 
 
 async def test_other_failures_carry_the_helper_message(client, auth, env):
     env.encoder.fail = HelperError("ffmpeg was not found.")
     _, body = await run_to_done(client, auth)
-    assert (body["state"], body["error"]) == ("failed", "ffmpeg was not found.")
+    assert (body["state"], body["error"], body["error_code"]) == ("failed", "ffmpeg was not found.", "encode_failed")
 
 
 async def test_a_crash_in_the_encoder_is_a_plain_failure_not_a_dead_worker(client, auth, env):
     env.encoder.fail = RuntimeError("boom with /secret/path")
     _, body = await run_to_done(client, auth)
     assert body["state"] == "failed"
+    assert body["error_code"] == "encode_failed"
     assert "secret" not in body["error"]
 
     env.encoder.fail = None
@@ -745,6 +752,7 @@ def test_a_restart_leaves_no_half_states(tmp_path):
     for state in ("queued", "encoding", "scoring"):
         job = revived.get(ids[state].id)
         assert (job.state, job.error) == ("failed", "The helper restarted during this job.")
+        assert job.status()["error_code"] == "restarted"
     assert revived.get(ids["done"].id).state == "done"
     assert revived.get(ids["done"].id).result_path.read_bytes() == b"result"
     assert revived.get(ids["failed"].id).state == "failed"
@@ -998,3 +1006,322 @@ async def test_a_failure_while_cleaning_up_after_a_deleted_job_does_not_kill_the
     monkeypatch.setattr(env.store, "remove_folder", real_remove)
     _, second = await run_to_done(client, auth, b"second")
     assert second["state"] == "done"
+
+
+STAMP = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ"
+
+
+@pytest.fixture
+def backup_root(tmp_path):
+    root = tmp_path / "backup"
+    root.mkdir()
+    return root
+
+
+@pytest.fixture
+async def bclient(aiohttp_client, env, backup_root):
+    env.runner = jobs.JobRunner(
+        env.store, env.encoder, encoder_name="auto", full_speed=False, backup=BackupFolder(backup_root, "9.9.9")
+    )
+    return await aiohttp_client(build_app(env))
+
+
+@pytest.fixture
+async def bauth(bclient, env):
+    return await pair(bclient, env)
+
+
+async def create_backed(client, auth, payload, *, filename="IMG_0001.MOV", capture_date="2026-06-27T12:26:44Z",
+                        albums=None, job_id=None):
+    job_id = job_id or str(uuid.uuid4())
+    body = {"job_id": job_id, "filename": filename, "size": len(payload), "preset": "balanced"}
+    if capture_date is not None:
+        body["capture_date"] = capture_date
+    if albums is not None:
+        body["albums"] = albums
+    response = await client.post("/v1/jobs", json=body, headers=auth)
+    assert response.status == 200, await response.text()
+    assert (await put(client, auth, job_id, payload, 0)).status == 200
+    return job_id
+
+
+async def send_backed(client, auth, payload, **kw):
+    job_id = await create_backed(client, auth, payload, **kw)
+    assert (await complete(client, auth, job_id, payload)).status == 200
+    return job_id, await wait_for_state(client, auth, job_id, "done", "failed")
+
+
+def backup_files(root):
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file())
+
+
+async def test_the_original_is_backed_up_before_encoding_and_the_encoder_reads_the_stored_copy(
+    bclient, bauth, env, backup_root
+):
+    env.encoder.gate.clear()
+    payload = b"the only original" * 100
+    job_id = await create_backed(bclient, bauth, payload, albums=["Trip"])
+    await complete(bclient, bauth, job_id, payload)
+    assert await asyncio.to_thread(env.encoder.started.wait, 5)
+
+    stored = backup_root / "2026" / "2026-06" / "IMG_0001.MOV"
+    assert stored.read_bytes() == payload
+    assert env.encoder.sources == [stored]
+    assert not (env.work / job_id / "source.mov").exists()
+    env.encoder.gate.set()
+
+    done = await wait_for_state(bclient, bauth, job_id, "done")
+    digest = hashlib.sha256(payload).hexdigest()
+    assert set(done["backup"]) == {"relative_path", "sha256", "backed_up_at"}
+    assert (done["backup"]["relative_path"], done["backup"]["sha256"]) == ("2026/2026-06/IMG_0001.MOV", digest)
+    assert isinstance(done["backup"]["backed_up_at"], str)
+    assert re.fullmatch(STAMP, done["backup"]["backed_up_at"])
+    assert done["error_code"] is None
+    note = json.loads((backup_root / "2026" / "2026-06" / "IMG_0001.MOV.json").read_text(encoding="utf-8"))
+    assert note == {
+        "sha256": digest, "size": len(payload), "original_filename": "IMG_0001.MOV",
+        "capture_date": "2026-06-27T12:26:44+00:00", "albums": ["Trip"],
+        "backed_up_at": done["backup"]["backed_up_at"], "helper_version": "9.9.9",
+    }
+    result = await bclient.get(f"/v1/jobs/{job_id}/result", headers=bauth)
+    assert await result.read() == payload
+    assert stored.read_bytes() == payload
+
+
+async def test_status_reports_the_backup_folder(bclient, bauth, monkeypatch):
+    monkeypatch.setattr(backup, "free_bytes", lambda path: 77 * GB)
+    body = await (await bclient.get("/v1/status", headers=bauth)).json()
+    assert (body["backup_enabled"], body["backup_free_bytes"]) == (True, 77 * GB)
+
+
+async def test_status_says_null_free_bytes_when_the_backup_drive_is_gone(bclient, bauth, monkeypatch):
+    def gone(path):
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(backup, "free_bytes", gone)
+    body = await (await bclient.get("/v1/status", headers=bauth)).json()
+    assert (body["backup_enabled"], body["backup_free_bytes"]) == (True, None)
+
+
+async def test_without_a_capture_date_the_original_goes_to_undated(bclient, bauth, backup_root):
+    _, done = await send_backed(bclient, bauth, b"no date", capture_date=None)
+    assert done["backup"]["relative_path"] == "undated/IMG_0001.MOV"
+    note = json.loads((backup_root / "undated" / "IMG_0001.MOV.json").read_text(encoding="utf-8"))
+    assert (note["capture_date"], note["albums"]) == (None, None)
+
+
+async def test_a_same_name_with_other_content_gets_a_suffix_and_a_same_hash_is_reused(bclient, bauth, backup_root):
+    _, first = await send_backed(bclient, bauth, b"first video")
+    second_id, second = await send_backed(bclient, bauth, b"second video")
+    _, again = await send_backed(bclient, bauth, b"first video")
+
+    assert first["backup"]["relative_path"] == "2026/2026-06/IMG_0001.MOV"
+    assert second["backup"]["relative_path"] == f"2026/2026-06/IMG_0001-{second_id[:8]}.MOV"
+    assert again["backup"]["relative_path"] == first["backup"]["relative_path"]
+    assert (backup_root / "2026" / "2026-06" / "IMG_0001.MOV").read_bytes() == b"first video"
+    assert backup_files(backup_root) == sorted([
+        "2026/2026-06/IMG_0001.MOV", "2026/2026-06/IMG_0001.MOV.json",
+        f"2026/2026-06/IMG_0001-{second_id[:8]}.MOV", f"2026/2026-06/IMG_0001-{second_id[:8]}.MOV.json",
+    ])
+
+
+async def test_an_untrusted_file_name_stays_inside_the_backup_folder(bclient, bauth, backup_root, tmp_path):
+    _, done = await send_backed(bclient, bauth, b"sneaky", filename="..\\..\\evil.mov")
+    assert done["backup"]["relative_path"] == "2026/2026-06/evil.mov"
+    assert not (tmp_path / "evil.mov").exists()
+    assert backup_files(backup_root) == ["2026/2026-06/evil.mov", "2026/2026-06/evil.mov.json"]
+
+
+async def test_a_full_backup_drive_fails_the_job_before_any_encode(bclient, bauth, env, backup_root, monkeypatch):
+    payload = b"too big for the drive"
+    job_id = await create_backed(bclient, bauth, payload)
+    monkeypatch.setattr(backup, "free_bytes", lambda path: 3)
+    await complete(bclient, bauth, job_id, payload)
+    body = await wait_for_state(bclient, bauth, job_id, "done", "failed")
+
+    assert (body["state"], body["error_code"], body["backup"]) == ("failed", "backup_failed", None)
+    assert "full" in body["error"]
+    assert env.encoder.calls == []
+    assert backup_files(backup_root) == []
+    assert (env.work / job_id / "source.mov").read_bytes() == payload
+
+
+async def test_a_backup_folder_the_helper_may_not_write_fails_the_job(bclient, bauth, env, backup_root, monkeypatch):
+    def refuse(path):
+        raise PermissionError(13, "Access is denied", str(path))
+
+    monkeypatch.setattr(backup, "_create", refuse)
+    _, body = await send_backed(bclient, bauth, b"read-only")
+    assert (body["state"], body["error_code"]) == ("failed", "backup_failed")
+    assert "may not write" in body["error"]
+    assert str(backup_root) not in body["error"]
+    assert env.encoder.calls == []
+    assert backup_files(backup_root) == []
+
+
+async def test_an_unexpected_backup_crash_is_a_backup_failure(bclient, bauth, env, monkeypatch):
+    def boom(*args, **kwargs):
+        raise RuntimeError("secret detail")
+
+    monkeypatch.setattr(BackupFolder, "store", boom)
+    _, body = await send_backed(bclient, bauth, b"crash")
+    assert (body["state"], body["error_code"]) == ("failed", "backup_failed")
+    assert "secret" not in body["error"]
+    assert env.encoder.calls == []
+
+
+async def test_creating_a_job_is_a_507_when_the_backup_drive_is_short(bclient, bauth, env, monkeypatch):
+    monkeypatch.setattr(jobs, "free_bytes", lambda path: 100 * GB)
+    monkeypatch.setattr(backup, "free_bytes", lambda path: 2 * GB)
+    _, fits = await create_job(bclient, bauth, 1 * GB)
+    assert fits.status == 200
+    job_id, refused = await create_job(bclient, bauth, 1 * GB + 1)
+    assert refused.status == 507
+    assert "backup" in (await refused.json())["error"]
+    assert env.store.get(job_id) is None
+
+
+async def test_creating_a_job_is_refused_when_the_backup_drive_is_unreachable(bclient, bauth, env, monkeypatch):
+    def gone(path):
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(backup, "free_bytes", gone)
+    job_id, refused = await create_job(bclient, bauth, 10)
+    assert refused.status == 503
+    assert env.store.get(job_id) is None
+
+
+async def test_without_a_backup_folder_the_backup_drive_is_never_asked(client, auth, monkeypatch):
+    monkeypatch.setattr(backup, "free_bytes", lambda path: pytest.fail("no backup folder is set"))
+    _, response = await create_job(client, auth, 10)
+    assert response.status == 200
+
+
+async def test_deleting_a_job_leaves_its_backup(bclient, bauth, env, backup_root):
+    job_id, done = await send_backed(bclient, bauth, b"keep me")
+    before = {p: p.read_bytes() for p in backup_root.rglob("*") if p.is_file()}
+    assert (await bclient.delete(f"/v1/jobs/{job_id}", headers=bauth)).status == 200
+    assert not (env.work / job_id).exists()
+    assert {p: p.read_bytes() for p in backup_root.rglob("*") if p.is_file()} == before
+    assert len(before) == 2
+
+
+async def test_deleting_a_job_while_it_is_being_backed_up_leaves_no_partial_and_never_encodes(
+    bclient, bauth, env, backup_root, monkeypatch
+):
+    real = backup._create
+    writing, release = threading.Event(), threading.Event()
+
+    class Slow:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.handle.close()
+
+        def write(self, block):
+            self.handle.write(block)
+            writing.set()
+            assert release.wait(5)
+
+        def flush(self):
+            self.handle.flush()
+
+        def fileno(self):
+            return self.handle.fileno()
+
+    monkeypatch.setattr(backup, "_create", lambda path: Slow(real(path)))
+    payload = b"deleted mid-copy"
+    job_id = await create_backed(bclient, bauth, payload)
+    await complete(bclient, bauth, job_id, payload)
+    assert await asyncio.to_thread(writing.wait, 5)
+
+    assert (await bclient.delete(f"/v1/jobs/{job_id}", headers=bauth)).status == 200
+    release.set()
+    await wait_until(lambda: not (env.work / job_id).exists() and env.runner.busy is False)
+    assert backup_files(backup_root) == []
+    assert env.encoder.calls == []
+
+
+@pytest.mark.parametrize("extra", [
+    {"capture_date": "yesterday"}, {"capture_date": 1719490000}, {"capture_date": "2026-13-01T00:00:00Z"},
+    {"albums": "Trip"}, {"albums": [1]}, {"albums": ["x" * 5000]},
+])
+async def test_a_bad_capture_date_or_album_list_is_a_400(client, auth, env, extra):
+    job_id = str(uuid.uuid4())
+    body = {"job_id": job_id, "filename": "a.mov", "size": 10, "preset": "balanced", **extra}
+    assert (await client.post("/v1/jobs", json=body, headers=auth)).status == 400
+    assert env.store.get(job_id) is None
+
+
+async def test_a_null_capture_date_and_albums_are_accepted(client, auth):
+    body = {"job_id": str(uuid.uuid4()), "filename": "a.mov", "size": 10, "preset": "balanced",
+            "capture_date": None, "albums": None}
+    assert (await client.post("/v1/jobs", json=body, headers=auth)).status == 200
+
+
+async def test_without_a_backup_folder_the_capture_date_and_albums_change_nothing(client, auth, env, tmp_path):
+    payload = b"plain"
+    job_id = str(uuid.uuid4())
+    body = {"job_id": job_id, "filename": "IMG.MOV", "size": len(payload), "preset": "balanced",
+            "capture_date": "2026-06-27T12:26:44Z", "albums": ["Trip"]}
+    assert (await client.post("/v1/jobs", json=body, headers=auth)).status == 200
+    await put(client, auth, job_id, payload, 0)
+    await complete(client, auth, job_id, payload)
+    done = await wait_for_state(client, auth, job_id, "done")
+    assert (done["backup"], done["error_code"]) == (None, None)
+    assert env.encoder.sources == [env.work / job_id / "source.mov"]
+    assert not (tmp_path / "2026").exists()
+
+
+def test_a_restart_after_the_backup_keeps_reporting_it_and_never_touches_the_folder(tmp_path, backup_root):
+    store = jobs.JobStore(tmp_path / "work")
+    job = store.create(str(uuid.uuid4()), ".mov", 5, "balanced", filename="a.mov")
+    stored = backup_root / "undated" / "a.mov"
+    stored.parent.mkdir()
+    stored.write_bytes(b"12345")
+    job.state = "encoding"
+    job.backup = {"relative_path": "undated/a.mov", "sha256": "ab" * 32, "backed_up_at": "2026-11-29T10:00:00Z"}
+    store.save(job)
+
+    revived = jobs.JobStore(tmp_path / "work")
+    revived.load()
+
+    status = revived.get(job.id).status()
+    assert (status["state"], status["error_code"]) == ("failed", "restarted")
+    assert status["backup"] == job.backup
+    assert stored.read_bytes() == b"12345"
+
+
+def test_a_lost_result_is_result_gone(tmp_path):
+    store = jobs.JobStore(tmp_path)
+    job = store.create(str(uuid.uuid4()), ".mov", 5, "balanced")
+    job.state = "done"
+    store.save(job)
+    revived = jobs.JobStore(tmp_path)
+    revived.load()
+    status = revived.get(job.id).status()
+    assert (status["state"], status["error"], status["error_code"]) == (
+        "failed", "The converted video is no longer on this PC.", "result_gone"
+    )
+
+
+@pytest.mark.parametrize(("error", "code"), [
+    ("The helper restarted during this job.", "restarted"),
+    ("The converted video is no longer on this PC.", "result_gone"),
+    ("unsupported: This video is vp9.", "unsupported"),
+    ("ffmpeg was not found.", "encode_failed"),
+])
+def test_a_failure_saved_before_error_codes_existed_gets_one(tmp_path, error, code):
+    store = jobs.JobStore(tmp_path)
+    job = store.create(str(uuid.uuid4()), ".mov", 5, "balanced")
+    raw = json.loads(job.state_path.read_text())
+    raw.update(state="failed", error=error)
+    raw.pop("error_code", None)
+    job.state_path.write_text(json.dumps(raw))
+    revived = jobs.JobStore(tmp_path)
+    revived.load()
+    assert revived.get(job.id).status()["error_code"] == code

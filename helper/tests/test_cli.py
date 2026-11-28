@@ -1,3 +1,4 @@
+import hashlib
 import json
 
 import pytest
@@ -209,9 +210,9 @@ def test_serve_passes_speed_encoder_and_work_folder_through(tmp_path, monkeypatc
     seen = {}
     real = cli.jobs.JobRunner
 
-    def spy(store, encode, encoder_name, full_speed):
+    def spy(store, encode, encoder_name, full_speed, backup=None):
         seen.update(work=store.work_dir, encode=encode, encoder=encoder_name, full_speed=full_speed)
-        return real(store, encode, encoder_name, full_speed)
+        return real(store, encode, encoder_name, full_speed, backup=backup)
 
     monkeypatch.setattr(cli.jobs, "JobRunner", spy)
     cli.main(["serve", "--config-dir", str(tmp_path), "--work-dir", str(tmp_path / "elsewhere"),
@@ -231,9 +232,9 @@ def serve_spy(monkeypatch):
         seen["allow"] = kwargs.get("allow_debug_presets", False)
         return real_app(**kwargs)
 
-    def spy_runner(store, encode, encoder_name, full_speed):
+    def spy_runner(store, encode, encoder_name, full_speed, backup=None):
         seen["encode"] = encode
-        return real_runner(store, encode, encoder_name, full_speed)
+        return real_runner(store, encode, encoder_name, full_speed, backup=backup)
 
     monkeypatch.setattr(cli.server, "create_app", spy_app)
     monkeypatch.setattr(cli.jobs, "JobRunner", spy_runner)
@@ -304,3 +305,124 @@ def test_a_host_the_helper_listens_on_is_not_a_warning(tmp_path, capsys, lan, fa
 def test_pair_warns_when_the_host_is_not_an_address_of_this_pc(tmp_path, capsys, lan):
     assert cli.main(["pair", "--config-dir", str(tmp_path), "--host", "10.9.9.9"]) == 0
     assert "10.9.9.9" in capsys.readouterr().err
+
+
+@pytest.fixture
+def runner_backup(monkeypatch):
+    seen = []
+    real = cli.jobs.JobRunner
+
+    def spy(store, encode, encoder_name, full_speed, backup=None):
+        seen.append(backup)
+        return real(store, encode, encoder_name, full_speed, backup=backup)
+
+    monkeypatch.setattr(cli.jobs, "JobRunner", spy)
+    return seen
+
+
+def test_serve_with_a_backup_folder_remembers_it_for_later_starts(tmp_path, capsys, lan, fake_serve, runner_backup):
+    config_dir, folder = tmp_path / "cfg", tmp_path / "Backups" / "Videos"
+    assert cli.main(["serve", "--config-dir", str(config_dir), "--backup-dir", str(folder)]) == 0
+    assert folder.is_dir()
+    assert runner_backup[0].root == folder.resolve()
+    out = capsys.readouterr().out
+    assert f"Backup folder: {folder.resolve()}" in out
+
+    assert cli.main(["serve", "--config-dir", str(config_dir)]) == 0
+    assert runner_backup[1].root == folder.resolve()
+    assert list(folder.iterdir()) == []
+
+
+def test_no_backup_clears_the_remembered_folder(tmp_path, capsys, lan, fake_serve, runner_backup):
+    config_dir = tmp_path / "cfg"
+    cli.main(["serve", "--config-dir", str(config_dir), "--backup-dir", str(tmp_path / "B")])
+    assert cli.main(["serve", "--config-dir", str(config_dir), "--no-backup"]) == 0
+    assert cli.main(["serve", "--config-dir", str(config_dir)]) == 0
+    assert runner_backup[1:] == [None, None]
+    assert (tmp_path / "B").is_dir()
+
+
+def test_serve_without_backup_flags_writes_no_config(tmp_path, capsys, lan, fake_serve, runner_backup):
+    assert cli.main(["serve", "--config-dir", str(tmp_path)]) == 0
+    assert runner_backup == [None]
+    assert not (tmp_path / "config.json").exists()
+    assert "Backup" not in capsys.readouterr().out
+
+
+def test_both_backup_flags_at_once_are_refused(tmp_path, lan, fake_serve):
+    with pytest.raises(SystemExit):
+        cli.main(["serve", "--config-dir", str(tmp_path), "--backup-dir", str(tmp_path / "B"), "--no-backup"])
+
+
+def test_a_remembered_folder_that_is_gone_stops_the_helper(tmp_path, capsys, lan, fake_serve):
+    config_dir, folder = tmp_path / "cfg", tmp_path / "Removable"
+    cli.main(["serve", "--config-dir", str(config_dir), "--backup-dir", str(folder)])
+    folder.rmdir()
+    fake_serve.clear()
+    capsys.readouterr()
+
+    assert cli.main(["serve", "--config-dir", str(config_dir)]) == 1
+    err = capsys.readouterr().err
+    assert "not there" in err and "--no-backup" in err
+    assert not fake_serve
+    assert not folder.exists()
+
+
+@pytest.mark.parametrize("where", ["work", "work/backups", ""])
+def test_the_backup_folder_must_be_apart_from_the_work_folder(tmp_path, capsys, lan, fake_serve, where):
+    config_dir = tmp_path / "cfg"
+    target = config_dir / where
+    assert cli.main(["serve", "--config-dir", str(config_dir), "--backup-dir", str(target)]) == 1
+    assert "work folder" in capsys.readouterr().err
+    assert not fake_serve
+    assert not (config_dir / "config.json").exists()
+
+
+def test_backup_show_without_a_folder(tmp_path, capsys):
+    assert cli.main(["backup", "show", "--config-dir", str(tmp_path)]) == 0
+    assert "--backup-dir" in capsys.readouterr().out
+
+
+def test_backup_show_prints_the_folder_and_its_free_space(tmp_path, capsys, monkeypatch):
+    cli.config.set_backup_dir(tmp_path, tmp_path)
+    monkeypatch.setattr(cli.backup, "free_bytes", lambda path: 12_345_678_901)
+    assert cli.main(["backup", "show", "--config-dir", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert str(tmp_path) in out and "12.3 GB" in out
+
+
+def test_backup_verify_reports_a_file_changed_afterwards(tmp_path, capsys):
+    root = tmp_path / "B"
+    root.mkdir()
+    folder = cli.backup.BackupFolder(root, "1")
+    source = tmp_path / "s.mov"
+    source.write_bytes(b"original")
+    info = folder.store(source, sha256=hashlib.sha256(b"original").hexdigest(), size=8,
+                        job_id="00000000-0000-4000-8000-000000000000", filename="IMG_1.MOV", ext=".mov",
+                        capture_date=None, albums=None)
+    cli.config.set_backup_dir(tmp_path, root)
+
+    assert cli.main(["backup", "verify", "--config-dir", str(tmp_path)]) == 0
+    assert "1" in capsys.readouterr().out
+
+    (root / info.relative_path).write_bytes(b"0riginal")
+    assert cli.main(["backup", "verify", "--config-dir", str(tmp_path)]) == 1
+    assert info.relative_path in capsys.readouterr().out
+
+
+def test_backup_verify_lists_a_missing_file(tmp_path, capsys):
+    root = tmp_path / "B"
+    (root / "undated").mkdir(parents=True)
+    (root / "undated" / "gone.mov.json").write_text(json.dumps({
+        "sha256": "a" * 64, "size": 3, "original_filename": "gone.mov", "capture_date": None, "albums": None,
+        "backed_up_at": "2026-01-01T00:00:00Z", "helper_version": "1",
+    }))
+    cli.config.set_backup_dir(tmp_path, root)
+    assert cli.main(["backup", "verify", "--config-dir", str(tmp_path)]) == 1
+    out = capsys.readouterr().out
+    assert "undated/gone.mov" in out and "issing" in out
+
+
+def test_backup_verify_without_a_folder_is_an_error(tmp_path, capsys):
+    assert cli.main(["backup", "verify", "--config-dir", str(tmp_path)]) == 1
+    assert "No backup folder" in capsys.readouterr().err
