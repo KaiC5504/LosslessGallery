@@ -28,25 +28,25 @@ def pooled(values: list[float]) -> VmafScore:
 
 def _run_libvmaf(
     tools: Tools, distorted: tuple[list[str], Path], reference: tuple[list[str], Path],
-    threads: int, subsample: int, full_speed: bool, by_index: bool = False,
+    threads: int, subsample: int, full_speed: bool,
 ) -> list[dict]:
     """libvmaf's per-frame log for `distorted` against `reference`, each given as (seek arguments, path).
 
     Both sides get the same 10-bit conversion so an 8-bit source is not marked down for the
     encoder's 10-bit output.
     """
-    # Pairing by index, not timestamp, is for seeks: after one the two files' timebases round
-    # differently and libvmaf's frame sync then pairs some frames with their neighbours.
-    # shortest=1 stops it padding a short side, so the caller's frame count catches a mismatch.
-    pairing, sync = ("settb=1/30,setpts=N", ":shortest=1") if by_index else ("setpts=PTS-STARTPTS", "")
     # log_path sits inside the filter graph, where a drive letter's colon breaks parsing, so
     # ffmpeg runs in a scratch folder and writes a plain relative file name.
     with tempfile.TemporaryDirectory(prefix="lgallery-vmaf-") as scratch:
         log_name = "vmaf.json"
+        # Frames are paired by index: paired by timestamp, libvmaf's frame sync matches some
+        # frames with their neighbours when the two files round frame times differently
+        # (variable frame timing, or after a seek). shortest=1 stops it padding a short side,
+        # so the callers' frame counts catch a mismatch.
         graph = (
-            f"[0:v]{pairing},format=yuv420p10le[d];"
-            f"[1:v]{pairing},format=yuv420p10le[r];"
-            f"[d][r]libvmaf=n_threads={threads}:n_subsample={subsample}{sync}"
+            "[0:v]settb=1/30,setpts=N,format=yuv420p10le[d];"
+            "[1:v]settb=1/30,setpts=N,format=yuv420p10le[r];"
+            f"[d][r]libvmaf=n_threads={threads}:n_subsample={subsample}:shortest=1"
             f":log_fmt=json:log_path={log_name}"
         )
         cmd = [
@@ -83,10 +83,17 @@ def score(
 ) -> VmafScore:
     """VMAF of `distorted` against `reference` on every `subsample`-th frame, in one pass.
 
-    Runs at background priority unless `full_speed`. Splitting the video into windows scored
-    side by side was tried and dropped: it was faster only by using more of the CPU (CALIBRATION.md).
+    Frames are paired by position, so the two files must hold the same frames in the same
+    order, as the encode's frame-count check makes sure. Runs at background priority unless
+    `full_speed`. Splitting the video into windows scored side by side was tried and dropped: it
+    was faster only by using more of the CPU (CALIBRATION.md).
     """
+    count = len(video_packets(tools, reference).pts)
+    if len(video_packets(tools, distorted).pts) != count:
+        raise HelperError("Measuring quality with VMAF failed: the two videos do not have the same number of frames.")
     frames = _run_libvmaf(tools, ([], distorted), ([], reference), threads, subsample, full_speed)
+    if len(frames) != -(-count // subsample):
+        raise HelperError("Measuring quality with VMAF failed: it did not score every frame of the video.")
     return pooled([f["metrics"]["vmaf"] for f in frames])
 
 
@@ -105,7 +112,7 @@ def score_samples(
         expected = len(video_packets(tools, path).pts)
         frames = _run_libvmaf(
             tools, ([], path), (["-ss", f"{start:.3f}", "-t", f"{length:.3f}"], reference),
-            per, 1, full_speed, by_index=True,
+            per, 1, full_speed,
         )
         if len(frames) != expected:
             raise HelperError(

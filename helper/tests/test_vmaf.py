@@ -12,33 +12,69 @@ from lgallery_helper.ffmpeg import HelperError, Packets, Tools
 TOOLS = Tools(Path("ffmpeg"), Path("ffprobe"))
 
 
-@pytest.fixture
-def fake_ffmpeg(monkeypatch):
-    calls = []
+def packets(frames: int) -> Packets:
+    return Packets(0.0, [i / 30 for i in range(frames)], [1] * frames)
 
-    def run(cmd, cwd, **kwargs):
-        calls.append((cmd, kwargs))
-        frames = [{"metrics": {"vmaf": float(v)}} for v in range(1, 201)]
+
+class FakeFfmpeg:
+    """Answers each libvmaf run with the score frameNum + 1 for every frame it would score."""
+
+    def __init__(self, monkeypatch):
+        self.calls = []
+        self.frames = {"d.mp4": 200, "r.mp4": 200}
+        self.scored: int | None = None
+        monkeypatch.setattr(vmaf.subprocess, "run", self._run)
+        monkeypatch.setattr(vmaf, "video_packets", lambda tools, path: packets(self.frames[Path(path).name]))
+
+    def _run(self, cmd, cwd, **kwargs):
+        self.calls.append((cmd, kwargs))
+        subsample = int(cmd[cmd.index("-lavfi") + 1].split("n_subsample=")[1].split(":")[0])
+        numbers = list(range(0, 200, subsample))[: self.scored]
+        frames = [{"frameNum": n, "metrics": {"vmaf": float(n + 1)}} for n in numbers]
         (Path(cwd) / "vmaf.json").write_text(json.dumps({"frames": frames}), encoding="utf-8")
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
-    monkeypatch.setattr(vmaf.subprocess, "run", run)
-    return calls
+    def __getitem__(self, i):
+        return self.calls[i]
+
+    def __len__(self):
+        return len(self.calls)
+
+
+@pytest.fixture
+def fake_ffmpeg(monkeypatch):
+    return FakeFfmpeg(monkeypatch)
 
 
 def test_mean_and_worst_one_percent(fake_ffmpeg):
-    result = vmaf.score(TOOLS, Path("d.mp4"), Path("r.mp4"), threads=4)
+    result = vmaf.score(TOOLS, Path("d.mp4"), Path("r.mp4"), threads=4, subsample=1)
     assert result.frames == 200
     assert result.mean == pytest.approx(100.5)
     assert result.p1 == 3.0  # index int(200 * 0.01) of the sorted scores
 
 
-def test_a_full_score_is_one_pass_over_both_whole_files(fake_ffmpeg):
-    vmaf.score(TOOLS, Path("d.mp4"), Path("r.mp4"), threads=4)
+def test_a_full_score_is_one_pass_over_both_whole_files_pairing_frames_by_position(fake_ffmpeg):
+    result = vmaf.score(TOOLS, Path("d.mp4"), Path("r.mp4"), threads=4)
+    assert result.frames == 40
     assert len(fake_ffmpeg) == 1
     cmd, _ = fake_ffmpeg[0]
     assert "-ss" not in cmd and "-t" not in cmd
-    assert cmd[cmd.index("-lavfi") + 1].count("setpts=PTS-STARTPTS") == 2
+    graph = cmd[cmd.index("-lavfi") + 1]
+    assert graph.count("settb=1/30,setpts=N") == 2 and "STARTPTS" not in graph
+    assert "shortest=1" in graph
+
+
+def test_videos_with_different_frame_counts_are_not_scored(fake_ffmpeg):
+    fake_ffmpeg.frames["d.mp4"] = 199
+    with pytest.raises(HelperError, match="same number of frames"):
+        vmaf.score(TOOLS, Path("d.mp4"), Path("r.mp4"), threads=4)
+    assert len(fake_ffmpeg) == 0
+
+
+def test_a_score_that_missed_frames_fails_instead_of_giving_a_number(fake_ffmpeg):
+    fake_ffmpeg.scored = 39
+    with pytest.raises(HelperError, match="every frame"):
+        vmaf.score(TOOLS, Path("d.mp4"), Path("r.mp4"), threads=4)
 
 
 def test_every_stage_is_capped_to_the_given_threads(fake_ffmpeg):
@@ -154,4 +190,24 @@ def test_a_real_sample_lines_up_with_the_original_after_a_seek(tmp_path):
         "-video_track_timescale", "15360", str(sample))
     result = vmaf.score_samples(find_tools(), [(sample, 2.5, 3.0)], ref, threads=2, full_speed=False)
     assert result.frames == 90 - 2
+    assert result.p1 > 90
+
+
+@pytest.mark.integration
+@pytest.mark.skipif(not _has_libvmaf(), reason="needs ffmpeg and ffprobe with libvmaf")
+def test_a_real_video_with_variable_frame_timing_is_scored_frame_for_frame(tmp_path):
+    from lgallery_helper.ffmpeg import find_tools
+
+    # Frame gaps of 20 to 40 ms, as on an iPhone original, and a result whose times are rounded
+    # to a 1/60 s grid: paired by timestamp, frames met their neighbours and the score collapsed.
+    ref, dist = tmp_path / "ref.mov", tmp_path / "dist.mp4"
+    run = lambda *a: subprocess.run([FFMPEG, "-hide_banner", "-loglevel", "error", "-y", *a], check=True)
+    run("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=6",
+        "-vf", "setpts='(N+if(eq(mod(N,3),1),-0.4,0)+if(eq(mod(N,5),2),0.25,0))/30/TB'",
+        "-fps_mode", "passthrough", "-c:v", "libx264", "-bf", "2", "-pix_fmt", "yuv420p",
+        "-video_track_timescale", "1000", str(ref))
+    run("-i", str(ref), "-c:v", "libx264", "-crf", "16", "-fps_mode", "passthrough",
+        "-video_track_timescale", "60", str(dist))
+    result = vmaf.score(find_tools(), dist, ref, threads=2, subsample=1)
+    assert result.frames == 180
     assert result.p1 > 90
