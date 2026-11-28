@@ -10,22 +10,25 @@ struct FramePairMeasurements {
     var resultFrameCount: Int
     var maxTimestampDelta: Double
     var ssimSamples: [Double]
-    /// A difference SSIM cannot score, such as a turned or resized picture. Any value fails.
+    /// One per entry in `ssimSamples`, from the same frame pair.
+    var chromaSamples: [Double]
+    /// A difference the samples cannot score, such as a turned or resized picture. Any value fails.
     var mismatch: String?
 
     static let undecodable = FramePairMeasurements(
         decodeCompleted: false, referenceFrameCount: 0, resultFrameCount: 0,
-        maxTimestampDelta: 0, ssimSamples: [], mismatch: nil)
+        maxTimestampDelta: 0, ssimSamples: [], chromaSamples: [], mismatch: nil)
 }
 
 /// Decodes the original and the converted video in lockstep and compares them frame by frame in
 /// decoder output order. Both are decoded to the same 10-bit format, whatever their codec and bit
-/// depth, so SSIM compares like with like.
+/// depth, so luma SSIM and the chroma difference compare like with like.
 enum FramePairReader {
     static let pixelFormat: OSType = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
 
-    /// Throws for an original that cannot be read; a result that cannot be decoded to its end
-    /// comes back with `decodeCompleted` false.
+    /// Throws for an original that cannot be read, an interrupted or cancelled pass, or frames in
+    /// a format other than the one asked for; a result that cannot be decoded to its end comes
+    /// back with `decodeCompleted` false.
     static func measure(reference: AVAsset, result: AVAsset, sampleEvery: Int) async throws -> FramePairMeasurements {
         let referenceTracks = try await reference.loadTracks(withMediaType: .video)
         guard let referenceTrack = referenceTracks.first else {
@@ -65,7 +68,10 @@ enum FramePairReader {
     private static func decode(reference: AVAsset, referenceTrack: AVAssetTrack, result: AVAsset,
                                resultTrack: AVAssetTrack, sampleEvery: Int,
                                loop: Verifier.ReadLoop) throws -> FramePairMeasurements {
-        let settings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat]
+        // Without the wide-colour flag the reader may convert HDR and wide-gamut frames toward
+        // BT.709, and both sides would be compared after that conversion.
+        let settings: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: pixelFormat,
+                                       AVVideoAllowWideColorKey: true]
 
         let referenceReader: AVAssetReader
         do {
@@ -115,9 +121,10 @@ enum FramePairReader {
         [a.a - b.a, a.b - b.b, a.c - b.c, a.d - b.d].allSatisfy { abs($0) < 0.001 }
     }
 
-    /// Frames are compared as decoded, without colour conversion, so a lost or changed colour tag
-    /// would pass SSIM and still look different, an HDR video most of all. Players read an
-    /// untagged HD video as BT.709, so only that value may go missing. A wrong range does reach
+    /// Frames are compared as decoded, without colour conversion, so a lost, added or changed
+    /// colour tag would pass the frame checks and still look different, an HDR video most of all.
+    /// Players read an untagged HD video as BT.709, so a missing tag counts as that on both
+    /// sides. A wrong range does reach
     /// the decoded frames, but only as a contrast change SSIM barely penalises.
     private static func colourDifference(_ reference: CMFormatDescription?,
                                           _ result: CMFormatDescription?) -> String? {
@@ -139,21 +146,19 @@ enum FramePairReader {
              kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2),
         ]
         for tag in tags {
-            guard let reference,
-                  let wanted = CMFormatDescriptionGetExtension(reference, extensionKey: tag.key) as? String
-            else { continue }
+            let untagged = tag.untagged as String
+            let wanted = reference.flatMap { CMFormatDescriptionGetExtension($0, extensionKey: tag.key) } as? String
             let found = result.flatMap { CMFormatDescriptionGetExtension($0, extensionKey: tag.key) } as? String
-            if found == wanted || (found == nil && wanted == (tag.untagged as String)) {
-                continue
+            if (wanted ?? untagged) != (found ?? untagged) {
+                return "\(tag.name) differs (\(wanted ?? "none") vs \(found ?? "none"))"
             }
-            return "\(tag.name) differs (\(wanted) vs \(found ?? "none"))"
         }
         return nil
     }
 }
 
 /// One lockstep pass. Besides the pair being read it holds at most the latest unscored pair, in
-/// case that turns out to be the last frame, and one luma plane per side for SSIM.
+/// case that turns out to be the last frame, and one copy of each plane per side for scoring.
 private final class DecodePass {
     private let referenceReader: AVAssetReader
     private let referenceOutput: AVAssetReaderTrackOutput
@@ -168,6 +173,8 @@ private final class DecodePass {
     private var unscored: (reference: CVPixelBuffer, result: CVPixelBuffer)?
     private var referenceLuma: [UInt16] = []
     private var resultLuma: [UInt16] = []
+    private var referenceChroma: [UInt16] = []
+    private var resultChroma: [UInt16] = []
 
     init(referenceReader: AVAssetReader, referenceOutput: AVAssetReaderTrackOutput,
          resultReader: AVAssetReader, resultOutput: AVAssetReaderTrackOutput, sampleEvery: Int) {
@@ -269,16 +276,21 @@ private final class DecodePass {
         return true
     }
 
+    /// Appends to both sample lists or to neither, so they stay pair for pair.
     private func score(_ referenceImage: CVPixelBuffer, _ resultImage: CVPixelBuffer) throws {
-        let referenceSize = try Self.copyLuma(of: referenceImage, into: &referenceLuma)
-        let resultSize = try Self.copyLuma(of: resultImage, into: &resultLuma)
-        guard referenceSize.width == resultSize.width, referenceSize.height == resultSize.height else {
+        let referenceSize = try Self.copyPlane(0, of: referenceImage, into: &referenceLuma)
+        let resultSize = try Self.copyPlane(0, of: resultImage, into: &resultLuma)
+        let referenceChromaSize = try Self.copyPlane(1, of: referenceImage, into: &referenceChroma)
+        let resultChromaSize = try Self.copyPlane(1, of: resultImage, into: &resultChroma)
+        guard referenceSize == resultSize, referenceChromaSize == resultChromaSize else {
             note("frame size differs")
             return
         }
-        let value = SSIM.mean(reference: referenceLuma, distorted: resultLuma,
-                              width: referenceSize.width, height: referenceSize.height)
-        measurements.ssimSamples.append(value.isFinite ? value : 0)
+        let ssim = SSIM.mean(reference: referenceLuma, distorted: resultLuma,
+                             width: referenceSize.width, height: referenceSize.height)
+        measurements.ssimSamples.append(ssim.isFinite ? ssim : 0)
+        measurements.chromaSamples.append(ChromaDifference.mean(reference: referenceChroma,
+                                                                distorted: resultChroma))
     }
 
     private func note(_ mismatch: String) {
@@ -297,10 +309,12 @@ private final class DecodePass {
         return nil
     }
 
-    /// The format keeps each 10-bit sample in the top bits of a little-endian 16-bit word, and a
-    /// row can be longer than the picture is wide.
-    private static func copyLuma(of image: CVPixelBuffer,
-                                 into luma: inout [UInt16]) throws -> (width: Int, height: Int) {
+    /// Plane 0 is luma, one sample per pixel; plane 1 is Cb and Cr interleaved, two samples per
+    /// pixel of that plane. The format keeps each 10-bit sample in the top bits of a
+    /// little-endian 16-bit word, and a row can be longer than the plane is wide. Returns the
+    /// plane's size in samples.
+    private static func copyPlane(_ plane: Int, of image: CVPixelBuffer,
+                                  into samples: inout [UInt16]) throws -> PlaneSize {
         let format = CVPixelBufferGetPixelFormatType(image)
         guard format == FramePairReader.pixelFormat, CVPixelBufferGetPlaneCount(image) == 2 else {
             throw VerifyError.unexpectedPixelFormat(format)
@@ -310,18 +324,18 @@ private final class DecodePass {
         }
         defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
 
-        let width = CVPixelBufferGetWidthOfPlane(image, 0)
-        let height = CVPixelBufferGetHeightOfPlane(image, 0)
-        let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+        let width = CVPixelBufferGetWidthOfPlane(image, plane) * (plane == 0 ? 1 : 2)
+        let height = CVPixelBufferGetHeightOfPlane(image, plane)
+        let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(image, plane)
         guard width > 0, height > 0, bytesPerRow >= width * 2,
-              let base = CVPixelBufferGetBaseAddressOfPlane(image, 0)
+              let base = CVPixelBufferGetBaseAddressOfPlane(image, plane)
         else {
             throw VerifyError.unexpectedPixelFormat(format)
         }
-        if luma.count != width * height {
-            luma = [UInt16](repeating: 0, count: width * height)
+        if samples.count != width * height {
+            samples = [UInt16](repeating: 0, count: width * height)
         }
-        luma.withUnsafeMutableBufferPointer { destination in
+        samples.withUnsafeMutableBufferPointer { destination in
             guard let target = destination.baseAddress else { return }
             for row in 0..<height {
                 let source = (base + row * bytesPerRow).assumingMemoryBound(to: UInt16.self)
@@ -331,6 +345,11 @@ private final class DecodePass {
                 }
             }
         }
-        return (width, height)
+        return PlaneSize(width: width, height: height)
     }
+}
+
+private struct PlaneSize: Equatable {
+    var width: Int
+    var height: Int
 }

@@ -55,15 +55,28 @@ enum VerifyError: LocalizedError {
 final class Verifier: Sendable {
     init() {}
 
-    /// Throws when the original cannot be read or the check is interrupted or cancelled.
-    /// Anything wrong with `result` comes back as a record that did not pass.
+    /// Throws when the original cannot be read, the check is interrupted or cancelled, or the
+    /// decoder hands back frames in a format other than the one asked for. Anything else wrong
+    /// with `result` comes back as a record that did not pass.
     func verify(original: AVAsset, result: URL, helper: RemoteJobStatus?, encoder: String,
                 policy: VerificationPolicy) async throws -> VerificationRecord {
         let converted = AVURLAsset(url: result, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
 
-        let originalAudio = try await AudioHasher.hashes(of: original)
-        let convertedAudio = try? await AudioHasher.hashes(of: converted)
+        let originalAudio = try await AudioHasher.tracks(of: original)
+        let convertedAudio = try? await AudioHasher.tracks(of: converted)
         try Task.checkCancellation()
+        // Unreadable audio keeps its real track count, so it reads "audio tracks differ" or
+        // "audio differs"; -1 when not even the tracks can be listed.
+        let convertedAudioTracks: Int
+        if let convertedAudio {
+            convertedAudioTracks = convertedAudio.count
+        } else {
+            convertedAudioTracks = (try? await converted.loadTracks(withMediaType: .audio).count) ?? -1
+            try Task.checkCancellation()
+        }
+        let audioHashesEqual = convertedAudio.map { $0.map(\.sha256) } == originalAudio.map(\.sha256)
+        let audioTimingDelta = convertedAudio.map { AudioHasher.maxTimingDelta(originalAudio, $0) } ?? .infinity
+
         let frames = try await FramePairReader.measure(reference: original, result: converted,
                                                       sampleEvery: policy.sampleEvery)
 
@@ -73,20 +86,27 @@ final class Verifier: Sendable {
             resultFrameCount: frames.resultFrameCount,
             maxTimestampDelta: frames.maxTimestampDelta,
             referenceAudioTracks: originalAudio.count,
-            // Unreadable audio counts as present and different, so it reads "audio differs".
-            resultAudioTracks: convertedAudio?.count ?? originalAudio.count,
-            audioHashesEqual: convertedAudio == originalAudio,
-            ssimSamples: frames.ssimSamples)
+            resultAudioTracks: convertedAudioTracks,
+            audioHashesEqual: audioHashesEqual,
+            maxAudioTimingDelta: audioTimingDelta,
+            ssimSamples: frames.ssimSamples,
+            chromaSamples: frames.chromaSamples)
 
-        let samples = frames.ssimSamples
-        let ssimMean = samples.isEmpty ? 0 : samples.reduce(0, +) / Double(samples.count)
-        let ssimWorst = samples.min() ?? 0
+        let chroma = frames.chromaSamples
+        let chromaMeasured = !chroma.isEmpty && chroma.count == frames.ssimSamples.count
+            && chroma.allSatisfy(\.isFinite)
+        let chromaMean = chromaMeasured ? chroma.reduce(0, +) / Double(chroma.count) : nil
+        let chromaWorst = chromaMeasured ? chroma.max() : nil
+
         let frameCountMatches = frames.decodeCompleted && frames.referenceFrameCount == frames.resultFrameCount
         let timestampsMatch = frames.decodeCompleted
             && frames.maxTimestampDelta <= policy.timestampToleranceSeconds
-        let audioIdentical = convertedAudio == originalAudio
+        let audioIdentical = convertedAudioTracks == originalAudio.count && audioHashesEqual
+            && audioTimingDelta <= policy.timestampToleranceSeconds
         let fieldsPass = frameCountMatches && timestampsMatch && audioIdentical
-            && ssimMean >= policy.ssimMeanMin && ssimWorst >= policy.ssimWorstMin
+            && measurements.ssimMean >= policy.ssimMeanMin && measurements.ssimWorst >= policy.ssimWorstMin
+            && (chromaMean.map { $0 <= policy.chromaMeanMax } ?? false)
+            && (chromaWorst.map { $0 <= policy.chromaWorstMax } ?? false)
 
         let failure = Self.failureReason(measurements, mismatch: frames.mismatch, fieldsPass: fieldsPass,
                                          policy: policy)
@@ -96,24 +116,28 @@ final class Verifier: Sendable {
             frameCountMatches: frameCountMatches,
             timestampsMatch: timestampsMatch,
             audioIdentical: audioIdentical,
-            ssimMean: ssimMean,
-            ssimWorst: ssimWorst,
+            ssimMean: measurements.ssimMean,
+            ssimWorst: measurements.ssimWorst,
             ssimMeanThreshold: policy.ssimMeanMin,
             ssimWorstThreshold: policy.ssimWorstMin,
             helperVMAFMean: helper?.vmafMean,
             helperVMAFWorst1Percent: helper?.vmafP1,
             encoder: encoder,
             passed: failure == nil,
-            failureReason: failure)
+            failureReason: failure,
+            chromaMean: chromaMean,
+            chromaWorst: chromaWorst)
     }
 
     /// VerificationVerdict owns the shared checks, their order and their wording. The frame pass
-    /// adds differences SSIM cannot score, and a pass must also agree with the record's own fields.
+    /// adds differences the samples cannot score, and a pass must also agree with the record's
+    /// own fields.
     private static func failureReason(_ measurements: VerificationMeasurements, mismatch: String?,
                                       fieldsPass: Bool, policy: VerificationPolicy) -> String? {
-        // Quality is checked last, so perfect scores leave only the checks that come before it.
+        // Quality and colour are checked last, so perfect scores leave only the checks before them.
         var unscored = measurements
         unscored.ssimSamples = [1]
+        unscored.chromaSamples = [0]
         let structure = VerificationVerdict.evaluate(unscored, policy: policy)
         if !structure.passed {
             return structure.reason ?? "verification failed"
@@ -124,9 +148,6 @@ final class Verifier: Sendable {
         let verdict = VerificationVerdict.evaluate(measurements, policy: policy)
         if !verdict.passed {
             return verdict.reason ?? "verification failed"
-        }
-        if measurements.ssimSamples.isEmpty {
-            return "no frames were compared"
         }
         if !fieldsPass {
             return "verification checks disagree"
