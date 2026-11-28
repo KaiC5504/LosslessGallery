@@ -44,9 +44,12 @@ final class HelperClient: @unchecked Sendable {
     }
 
     /// Returns how many bytes of the original the helper already holds.
-    func createJob(id: UUID, filename: String, size: Int64, preset: String) async throws -> Int64 {
-        let body = try HelperAPI.makeEncoder().encode(
-            HelperAPI.CreateJobRequest(jobID: id, filename: filename, size: size, preset: preset))
+    func createJob(id: UUID, filename: String, size: Int64, preset: String, captureDate: Date? = nil,
+                   albums: [String]? = nil) async throws -> Int64 {
+        var request = HelperAPI.CreateJobRequest(jobID: id, filename: filename, size: size, preset: preset)
+        request.captureDate = captureDate
+        request.albums = albums
+        let body = try HelperAPI.makeEncoder().encode(request)
         let data = try await call("POST", "/v1/jobs", route: .createJob, json: body)
         return try Self.decode(HelperAPI.ReceivedReply.self, from: data).received
     }

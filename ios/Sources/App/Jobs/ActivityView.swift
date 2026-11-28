@@ -109,10 +109,12 @@ private struct JobRow: View {
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
-                if job.state != .committed, let note = activity?.note {
+                // A committed job's activity is cleared when it commits, so a note left on it is
+                // one the runner added afterwards about what it could not record.
+                if let note = activity?.note {
                     Text(note)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(job.state == .committed ? Color.orange : Color.secondary)
                 }
                 if job.state == .failed, let error = job.lastError {
                     Text(error)

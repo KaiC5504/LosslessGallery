@@ -19,6 +19,7 @@ struct ConvertSheet: View {
     @State private var queueing = false
     @State private var skipped: [SkippedVideo]?
     @State private var problem: String?
+    @State private var backupLine: String?
 
     /// `onQueued` runs once the jobs are in the queue, before any skipped videos are listed.
     init(assets: [PHAsset], onQueued: @escaping () -> Void = {}) {
@@ -41,6 +42,9 @@ struct ConvertSheet: View {
         }
         .interactiveDismissDisabled(queueing)
         .onAppear(perform: chooseDefaultRoute)
+        .task {
+            await loadBackupLine()
+        }
     }
 
     @ToolbarContentBuilder
@@ -81,7 +85,12 @@ struct ConvertSheet: View {
         } header: {
             Text("Where")
         } footer: {
-            Text(routeFooter)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(routeFooter)
+                if route == .pcAV1, let backupLine {
+                    Text(backupLine)
+                }
+            }
         }
 
         if route == .pcAV1 {
@@ -149,6 +158,17 @@ struct ConvertSheet: View {
             return "Sent to \(pcName) over your Wi-Fi and checked on this iPhone when it comes back. The originals stay in Photos."
         }
         return "Uses this iPhone's own encoder. It pauses while the phone is too warm, in Low Power Mode or below 20% battery. The originals stay in Photos."
+    }
+
+    /// Left empty when the PC does not answer: the sheet does not guess.
+    private func loadBackupLine() async {
+        guard Self.av1Playable, let client = environment.pairing.client() else { return }
+        let name = client.pairing.name
+        guard let status = try? await client.status() else { return }
+        // A helper from before backups sends no flag, and it keeps none.
+        backupLine = status.backupEnabled == true
+            ? "Originals are backed up on \(name)."
+            : "This PC keeps no backup of originals."
     }
 
     private func chooseDefaultRoute() {

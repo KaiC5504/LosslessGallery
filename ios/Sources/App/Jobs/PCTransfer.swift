@@ -37,9 +37,11 @@ enum PCTransfer {
     /// Creates the job (or finds out how much the helper already has), then reads the original
     /// from the start, hashing every byte and sending only what the helper lacks. `progress`
     /// reports bytes the helper has confirmed. Returns the hash and size of the whole original,
-    /// which the helper has then accepted.
+    /// which the helper has then accepted. The capture date and `albums` go with the job so the
+    /// PC can file its backup of the original.
     static func upload(asset: PHAsset, role: RenditionRole, job: Job, client: HelperClient,
-                       progress: @escaping (Int64, Int64) -> Void) async throws -> (sha256: String, size: Int64) {
+                       progress: @escaping (Int64, Int64) -> Void,
+                       albums: [String]? = nil) async throws -> (sha256: String, size: Int64) {
         guard let resource = OriginalReader.resource(for: asset, role: role) else {
             throw PCTransferError.noResource
         }
@@ -50,11 +52,15 @@ enum PCTransfer {
         guard allowedExtensions.contains((filename as NSString).pathExtension.lowercased()) else {
             throw PCTransferError.unsupportedFile(filename)
         }
+        let captureDate = asset.creationDate
 
         let upload = ResumableUpload(
             total: total, chunkSize: chunkSize,
             read: { OriginalReader.chunks(of: resource, chunkSize: chunkSize) },
-            create: { try await client.createJob(id: job.id, filename: filename, size: total, preset: job.preset) },
+            create: {
+                try await client.createJob(id: job.id, filename: filename, size: total, preset: job.preset,
+                                           captureDate: captureDate, albums: albums)
+            },
             put: { chunk, offset in try await client.upload(chunk, jobID: job.id, offset: offset) },
             complete: { sha256 in try await client.completeUpload(jobID: job.id, sha256: sha256) },
             progress: progress)

@@ -18,6 +18,7 @@ enum JobRunnerError: LocalizedError {
     case notEnoughSpace(needed: Int64)
     case leftUntouched(String)
     case pcFailed(String)
+    case backupFailed(String)
     case originalChanged
     case resultMissing
     case sizeChanged(expected: Int64, read: Int64)
@@ -27,7 +28,8 @@ enum JobRunnerError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .partlyQueued(let added, let reason):
-            let queued = added == 1 ? "1 video was" : "\(added) videos were"
+            // An edited video is two jobs, so the count is of conversions, not videos.
+            let queued = added == 1 ? "1 conversion was" : "\(added) conversions were"
             return "\(queued) added to Activity, then adding stopped: \(reason)"
         case .notInPhotos:
             return "This video is no longer in Photos."
@@ -37,6 +39,8 @@ enum JobRunnerError: LocalizedError {
             return "left untouched: \(reason)"
         case .pcFailed(let reason):
             return "The PC could not convert this video: \(reason)"
+        case .backupFailed(let reason):
+            return "The PC could not back up the original, so it did not convert it: \(reason)"
         case .originalChanged:
             return "The video changed in Photos while it was being converted. Retry to convert the new version."
         case .resultMissing:
@@ -63,8 +67,10 @@ actor JobRunner {
     private static let batchTitle = "Converting videos"
     private static let liveStates = Set(JobState.allCases.filter { !$0.isTerminal })
     private static let phonePreset = "phone"
-    /// What the helper writes into a job whose work it lost (helper/src/lgallery_helper/jobs.py).
-    /// It answers 404 only once a job is deleted, so these mean a lost job too.
+    /// Error codes for a job whose work the helper lost. It answers 404 only once a job is
+    /// deleted, so these mean a lost job too.
+    private static let lostWorkCodes: Set<String> = ["restarted", "result_gone"]
+    /// The same, for a helper from before error codes: the sentences it writes into such a job.
     private static let helperLostWork: Set<String> = [
         "The helper restarted during this job.",
         "The converted video is no longer on this PC.",
@@ -97,6 +103,8 @@ actor JobRunner {
     private let feed: JobFeed
     private let staging: URL
     private let jobsFolder: URL
+    private let vault: VaultWriter?
+    private let photos: PhotoLibrary?
 
     private var launching = false
     private var launched = false
@@ -134,13 +142,16 @@ actor JobRunner {
     private var pendingDeletes: [UUID: Task<Void, Never>] = [:]
 
     /// `staging` is the app's Staging folder; each job's files go in `staging/jobs/<job id>/`.
+    /// Without `vault` and `photos` nothing is sent or noted about albums and PC backups.
     init(database: GalleryDatabase, finisher: ConversionFinisher, pairing: PairingStore, feed: JobFeed,
-         staging: URL) {
+         staging: URL, vault: VaultWriter? = nil, photos: PhotoLibrary? = nil) {
         self.database = database
         self.finisher = finisher
         self.pairing = pairing
         self.feed = feed
         self.staging = staging
+        self.vault = vault
+        self.photos = photos
         jobsFolder = staging.appendingPathComponent("jobs", isDirectory: true)
     }
 
@@ -247,9 +258,13 @@ actor JobRunner {
 
     /// Refused, with a note on the job, while another live job exists for the same asset and role.
     func retry(_ id: UUID) async {
-        // The helper reuses the job id; a DELETE still on its way would hit the new upload.
-        if let pending = pendingDeletes.removeValue(forKey: id) {
+        // The helper reuses the job id; a DELETE still on its way would hit the new upload. The
+        // entry stays while it is awaited, so a second tap meanwhile waits for it too.
+        while let pending = pendingDeletes[id] {
             await pending.value
+            if pendingDeletes[id] == pending {
+                pendingDeletes[id] = nil
+            }
         }
         do {
             let job = try stored(id)
@@ -507,8 +522,9 @@ actor JobRunner {
         }
         if job.state == .uploading {
             setStep(id, "Sending to \(pcName)")
+            let albums = await albumTitles(of: asset)
             let sent = try await PCTransfer.upload(asset: asset, role: job.role, job: job, client: client,
-                                                   progress: Self.bytesReporter(self, id))
+                                                   progress: Self.bytesReporter(self, id), albums: albums)
             originals[id] = Original(sha256: sent.sha256, size: sent.size)
             // Stored before the state moves on, so a restart past this point knows what was sent.
             try database.setOriginalHash(job: id, sha256: sent.sha256)
@@ -647,6 +663,10 @@ actor JobRunner {
             guard isInVault(job, codec: codec, sha256: original.sha256) else { throw JobRunnerError.resultMissing }
             try transition(.verificationPassed, job.id)
             wrapUp(job)
+            if let itemID = try? database.item(photosLocalIdentifier: job.photosLocalIdentifier)?.sidecar.itemID {
+                await recordDetails(of: job, itemID: itemID, asset: asset, helper: helper,
+                                    originalSHA256: original.sha256)
+            }
             return
         }
         // The finisher consumes the file it is handed, even when it is stopped half way. A second
@@ -684,9 +704,13 @@ actor JobRunner {
             return
         }
         switch outcome {
-        case .committed:
+        case .committed(let sidecar):
+            // Recorded only once the job is committed: an await before that would let a cancel
+            // mark a video that is in the vault as untouched.
             try transition(.verificationPassed, job.id)
             wrapUp(job)
+            await recordDetails(of: job, itemID: sidecar.itemID, asset: asset, helper: helper,
+                                originalSHA256: original.sha256)
         case .rejected(let record):
             // A check cut short by a cancel or by the lock screen says nothing about the result.
             if Task.isCancelled { throw CancellationError() }
@@ -718,12 +742,48 @@ actor JobRunner {
     /// after the job was created, so an earlier conversion of the same video does not count.
     private func isInVault(_ job: Job, codec: String, sha256: String) -> Bool {
         guard let record = try? database.item(photosLocalIdentifier: job.photosLocalIdentifier) else { return false }
+        // The sidecar keeps whole seconds and the job keeps milliseconds.
+        let created = Date(timeIntervalSince1970: job.createdAt.timeIntervalSince1970.rounded(.down))
         return record.sidecar.renditions.contains { rendition in
             guard let verification = rendition.verification else { return false }
             return rendition.role == job.role && rendition.level == .looksIdentical && rendition.codec == codec
                 && rendition.originalSHA256 == sha256 && verification.passed
-                && verification.verifiedAt >= job.createdAt
+                && verification.verifiedAt >= created
         }
+    }
+
+    /// Notes the item's albums, and on the PC route its backup when the PC reports one of the
+    /// bytes hashed in this run. The video is in the vault whatever happens here, so a failure
+    /// leaves a note on the job and nothing else.
+    private func recordDetails(of job: Job, itemID: UUID, asset: PHAsset, helper: RemoteJobStatus?,
+                               originalSHA256: String) async {
+        guard let vault else { return }
+        var missed: [String] = []
+        if job.route == .pcAV1, let helper,
+           let backup = BackupCheck.record(for: helper, originalSHA256: originalSHA256, pcName: pcName, now: Date()) {
+            do {
+                try vault.recordBackup(itemID: itemID, role: job.role, backup)
+            } catch {
+                Self.log.error("Could not record the backup of \(job.id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                missed.append("its backup on \(backup.pcName)")
+            }
+        }
+        if let albums = await albumTitles(of: asset) {
+            do {
+                try vault.setAlbums(itemID: itemID, albums)
+            } catch {
+                Self.log.error("Could not record the albums of \(job.id.uuidString, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                missed.append("its albums")
+            }
+        }
+        guard !missed.isEmpty else { return }
+        setNote(job.id, "In the vault, but noting \(missed.joined(separator: " and ")) failed.")
+        publish()
+    }
+
+    private func albumTitles(of asset: PHAsset) async -> [String]? {
+        guard let photos else { return nil }
+        return await photos.albumTitles(for: asset)
     }
 
     private func handle(_ error: Error, jobID id: UUID) async {
@@ -1204,12 +1264,20 @@ actor JobRunner {
 
     private static func failure(of status: RemoteJobStatus) -> Error {
         let reason = (status.error ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if let code = status.errorCode {
+            if lostWorkCodes.contains(code) {
+                return HelperError.unknownJob
+            }
+            if code == "backup_failed" {
+                return JobRunnerError.backupFailed(reason.isEmpty ? "no reason given" : reason)
+            }
+        }
         if status.isUnsupported {
             let detail = (status.error ?? "").dropFirst("unsupported:".count)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             return JobRunnerError.leftUntouched(detail.isEmpty ? "the PC cannot convert this video" : detail)
         }
-        if helperLostWork.contains(reason) {
+        if status.errorCode == nil, helperLostWork.contains(reason) {
             return HelperError.unknownJob
         }
         return JobRunnerError.pcFailed(reason.isEmpty ? "no reason given" : reason)
