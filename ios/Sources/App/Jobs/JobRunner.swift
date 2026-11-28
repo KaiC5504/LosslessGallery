@@ -504,7 +504,7 @@ actor JobRunner {
                 hold = "Carries on when Lossless Gallery is open."
             } else if job.route == .pcAV1, job.state != .verifying, let pcHold {
                 hold = pcHold.reason
-            } else if job.route == .pcAV1, job.state == .queued || job.state == .uploading, let uploadHold {
+            } else if PipelineScheduler.waitsForRoomOnPC(job), let uploadHold {
                 hold = uploadHold.reason
             } else if job.route == .phoneHEVC, job.state == .queued || job.state == .convertingOnPhone {
                 if gate == nil {
@@ -553,8 +553,7 @@ actor JobRunner {
     private func isHeld(_ job: Job) -> Bool {
         if waitingForForeground.contains(job.id), !inForeground { return true }
         if job.route == .pcAV1, job.state != .verifying, let pcHold, pcHold.until > Date() { return true }
-        if job.route == .pcAV1, job.state == .queued || job.state == .uploading, let uploadHold,
-           uploadHold.until > Date() { return true }
+        if PipelineScheduler.waitsForRoomOnPC(job), let uploadHold, uploadHold.until > Date() { return true }
         return false
     }
 

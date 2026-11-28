@@ -70,6 +70,58 @@ final class PipelineSchedulerTests: XCTestCase {
         XCTAssertEqual(next([queued] + onPC + [uploading], held: Set(onPC.map(\.id))), .upload(uploading.id))
     }
 
+    private func partial(_ bytes: Int64 = 4096) -> Job {
+        var sending = job(.uploading)
+        sending.bytesDone = bytes
+        return sending
+    }
+
+    func testAnUploadWithBytesOnThePCGoesBeforeOlderOnes() {
+        let queued = job(.queued)
+        let refused = job(.uploading)
+        let sending = partial()
+        XCTAssertEqual(next([queued, refused, sending]), .upload(sending.id))
+    }
+
+    func testPartialUploadsGoOldestFirst() {
+        let queued = job(.queued)
+        let first = partial()
+        let second = partial()
+        XCTAssertEqual(next([queued, first, second]), .upload(first.id))
+    }
+
+    func testWithoutPartialUploadsTheOrderIsOldestFirst() {
+        let queued = job(.queued)
+        let refused = job(.uploading)
+        XCTAssertEqual(next([queued, refused]), .upload(queued.id))
+        XCTAssertEqual(next([refused, queued]), .upload(refused.id))
+    }
+
+    func testAPartialUploadStillObeysTheCapAndHolds() {
+        let onPC = [job(.encodingOnPC), job(.encodingOnPC), job(.encodingOnPC)]
+        let queued = job(.queued)
+        let sending = partial()
+        XCTAssertEqual(next(onPC + [queued, sending], held: Set(onPC.map(\.id))), .idle)
+        XCTAssertEqual(next([queued, sending], held: [sending.id]), .upload(queued.id))
+        XCTAssertEqual(next([queued, sending], pcHeld: true), .idle)
+    }
+
+    func testAfterARefusalOnlyUploadsThatHoldNoBytesWaitForRoom() {
+        let refused = job(.uploading)
+        let queued = job(.queued)
+        let sending = partial()
+        let phone = job(.queued, .phoneHEVC)
+        XCTAssertTrue(PipelineScheduler.waitsForRoomOnPC(refused))
+        XCTAssertTrue(PipelineScheduler.waitsForRoomOnPC(queued))
+        XCTAssertFalse(PipelineScheduler.waitsForRoomOnPC(sending))
+        XCTAssertFalse(PipelineScheduler.waitsForRoomOnPC(phone))
+        XCTAssertFalse(PipelineScheduler.waitsForRoomOnPC(job(.encodingOnPC)))
+        // The caller holds the jobs that wait for room; the one with bytes on the PC still goes on.
+        let jobs = [refused, queued, sending]
+        let held = Set(jobs.filter(PipelineScheduler.waitsForRoomOnPC).map(\.id))
+        XCTAssertEqual(next(jobs, held: held), .upload(sending.id))
+    }
+
     func testRoomOnThePCIsHeldByJobsThatHaveSentSomething() {
         var refused = job(.uploading)
         refused.bytesDone = 0

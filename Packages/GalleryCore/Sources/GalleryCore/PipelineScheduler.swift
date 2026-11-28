@@ -73,13 +73,16 @@ public enum PipelineScheduler {
             }
             // A job already sending counts once: it is the one being resumed. So when the cap stops
             // the oldest queued job, a younger one already sending may still go on.
-            if let job = pc.first(where: { candidate in
+            let candidates = pc.filter { candidate in
                 guard candidate.state == .queued || candidate.state == .uploading else { return false }
                 let others = live.filter {
                     $0.id != candidate.id && $0.route == .pcAV1 && onPC.contains($0.state)
                 }.count
                 return others < inputs.maxOnPC
-            }) {
+            }
+            // Bytes already on the PC go first: until they are finished they hold room that a
+            // "PC is full" answer to a newer job may be waiting for.
+            if let job = candidates.first(where: holdsBytesOnPC) ?? candidates.first {
                 return .upload(job.id)
             }
         }
@@ -106,9 +109,19 @@ public enum PipelineScheduler {
             guard job.id != id, job.route == .pcAV1 else { return false }
             switch job.state {
             case .encodingOnPC, .downloading, .verifying: return true
-            case .uploading: return job.bytesDone > 0
+            case .uploading: return holdsBytesOnPC(job)
             default: return false
             }
         }
+    }
+
+    /// The jobs a "PC is full" answer holds back: those that still need the helper to accept them.
+    /// An upload whose bytes the helper already holds was accepted, so it may go on.
+    public static func waitsForRoomOnPC(_ job: Job) -> Bool {
+        job.route == .pcAV1 && (job.state == .queued || (job.state == .uploading && !holdsBytesOnPC(job)))
+    }
+
+    private static func holdsBytesOnPC(_ job: Job) -> Bool {
+        job.state == .uploading && job.bytesDone > 0
     }
 }
