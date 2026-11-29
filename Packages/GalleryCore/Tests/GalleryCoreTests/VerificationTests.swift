@@ -182,6 +182,29 @@ final class VerificationTests: XCTestCase {
                            + "time scales 600 vs 600)")
     }
 
+    func testTimestampFailureSaysWhetherTheFilesStoreTheSameTimes() {
+        var misses = TimestampMisses()
+        misses.note(.init(frame: 2, referenceSeconds: 0.02, resultSeconds: 0.016683,
+                          referenceTimescale: 1_000_000, resultTimescale: 60_000))
+        misses.storedDelta = 0
+        var m = measurements(maxTimestampDelta: 0.0033)
+        m.timestampMisses = misses
+        XCTAssertEqual(verdict(m).reason,
+                       "timestamps differ by 3.3 ms (1 of 11067 frames, first frame 2 at 0.020000 s vs 0.016683 s, "
+                           + "time scales 1000000 vs 60000, stored times differ by 0.000 ms)")
+    }
+
+    func testStoredFrameTimesAreComparedInPresentationOrder() {
+        XCTAssertEqual(StoredFrameTimes.largestDifference([0, 0.04, 0.02], [0, 0.02, 0.0417]) ?? -1, 0.0017,
+                       accuracy: 1e-9)
+        XCTAssertEqual(StoredFrameTimes.largestDifference([0, 0.02], [0, 0.02]), 0)
+    }
+
+    func testStoredFrameTimesOfDifferentCountsAreNotCompared() {
+        XCTAssertNil(StoredFrameTimes.largestDifference([0, 0.02], [0]))
+        XCTAssertNil(StoredFrameTimes.largestDifference([], []))
+    }
+
     func testNegativeTimestampDeltaFailsLikeAPositiveOne() {
         XCTAssertEqual(verdict(measurements(maxTimestampDelta: -0.004)).reason, "timestamps differ by 4.0 ms")
     }

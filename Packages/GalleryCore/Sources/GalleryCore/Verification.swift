@@ -59,6 +59,9 @@ public struct TimestampMisses: Equatable, Sendable {
     public private(set) var count = 0
     public private(set) var first: Pair?
     public private(set) var worst: Pair?
+    /// Seconds between the frame times the two files store, read without decoding: it tells a
+    /// file with wrong times from a decoder that reports right ones differently. Nil when not read.
+    public var storedDelta: Double?
 
     public init() {}
 
@@ -74,7 +77,20 @@ public struct TimestampMisses: Equatable, Sendable {
         if worst != first {
             text += ", worst \(worst.text)"
         }
-        return text + ", time scales \(first.referenceTimescale) vs \(first.resultTimescale)"
+        text += ", time scales \(first.referenceTimescale) vs \(first.resultTimescale)"
+        if let storedDelta {
+            text += String(format: ", stored times differ by %.3f ms", storedDelta * 1000)
+        }
+        return text
+    }
+}
+
+public enum StoredFrameTimes {
+    /// The largest difference once both are in presentation order; nil when there are no frames
+    /// or the counts differ.
+    public static func largestDifference(_ reference: [Double], _ result: [Double]) -> Double? {
+        guard !reference.isEmpty, reference.count == result.count else { return nil }
+        return zip(reference.sorted(), result.sorted()).map { abs($0 - $1) }.max()
     }
 }
 

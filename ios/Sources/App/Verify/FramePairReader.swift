@@ -65,7 +65,53 @@ enum FramePairReader {
         if let trackMismatch {
             measurements.mismatch = trackMismatch
         }
+        if measurements.timestampMisses.count > 0 {
+            measurements.timestampMisses.storedDelta = try await Verifier.ReadLoop.run { loop -> Double? in
+                guard let wanted = try storedTimes(of: reference, track: referenceTrack, loop: loop),
+                      let found = try storedTimes(of: result, track: resultTrack, loop: loop)
+                else { return nil }
+                return StoredFrameTimes.largestDifference(wanted, found)
+            }
+        }
         return measurements
+    }
+
+    /// Frame times as the file stores them, in stored order, without decoding; nil when they
+    /// cannot be read.
+    private static func storedTimes(of asset: AVAsset, track: AVAssetTrack,
+                                    loop: Verifier.ReadLoop) throws -> [Double]? {
+        guard let reader = try? AVAssetReader(asset: asset) else { return nil }
+        let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+        output.alwaysCopiesSampleData = false
+        guard reader.canAdd(output) else { return nil }
+        reader.add(output)
+        guard reader.startReading() else { return nil }
+        defer {
+            if reader.status == .reading {
+                reader.cancelReading()
+            }
+        }
+        var times: [Double] = []
+        var untimed = false
+        var more = true
+        while more {
+            try loop.checkCancellation()
+            more = autoreleasepool {
+                guard let sample = output.copyNextSampleBuffer() else { return false }
+                for index in 0..<CMSampleBufferGetNumSamples(sample) {
+                    var timing = CMSampleTimingInfo()
+                    guard CMSampleBufferGetSampleTimingInfo(sample, at: index, timingInfoOut: &timing) == noErr,
+                          timing.presentationTimeStamp.isNumeric
+                    else {
+                        untimed = true
+                        return false
+                    }
+                    times.append(CMTimeGetSeconds(timing.presentationTimeStamp))
+                }
+                return true
+            }
+        }
+        return !untimed && reader.status == .completed ? times : nil
     }
 
     private static func decode(reference: AVAsset, referenceTrack: AVAssetTrack, result: AVAsset,
