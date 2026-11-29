@@ -114,6 +114,19 @@ def test_first_attempt_that_meets_the_target_is_returned_as_is(rig):
     assert rig.leftovers() == []
 
 
+def test_each_attempt_gets_the_originals_audio_edits_before_it_is_checked(rig, monkeypatch):
+    rig.scores = [short(), good()]
+    seen = []
+    monkeypatch.setattr(
+        encode, "copy_audio_edits", lambda src, part: seen.append((src, part.name, part.read_bytes()))
+    )
+    encode_to_target(rig.src, rig.dst, "balanced")
+    assert seen == [
+        (rig.src, ".out.attempt1.mp4", b"libsvtav1-q26"),
+        (rig.src, ".out.attempt2.mp4", b"libsvtav1-q23"),
+    ]
+
+
 def test_each_attempt_announces_encoding_then_scoring(rig):
     rig.scores = [short(), good()]
     stages = []

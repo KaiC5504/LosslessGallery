@@ -123,6 +123,17 @@ The cost, on this clip at cq 34: 176.8 MB (mean 97.02, worst 1% 94.54) in displa
 140.5 MB (95.92, 92.61) with reordering. Display order scores higher at the same cq, so at a
 matched score the file is roughly 10 to 15% larger, not 26%.
 
+### The audio keeps the original's edit list
+
+The audio samples are copied, but ffmpeg writes its own edit list for them. `1635_raw.mp4` has
+audio that starts 15 ms after the video and whose last 11.1 ms are trimmed: an empty edit of
+9/600 s, then 179.990 s of the track. ffmpeg (9.0.2) wrote the delay and then 179.986 s, the
+track's full length less the delay, so the audio ended 3.9 ms early and the phone, which allows
+1 ms, rejected it. After each encode the helper now writes the original's audio edit list over
+ffmpeg's, in the new file's timescale (`edits.py`). Only numbers change, in place: on that clip
+5 bytes, with start and end then 0.000 ms from the original's. A list with a different number
+of entries, or on a track that does not hold the same samples, is left as ffmpeg wrote it.
+
 ## av1_nvenc
 
 Sample: the desk-test sample `1188_raw.MP4` (H.264 8-bit SDR, 1080x1920, 30 fps, 6:09,

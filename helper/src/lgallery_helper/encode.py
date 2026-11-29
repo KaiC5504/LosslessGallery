@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import vmaf
+from .edits import copy_audio_edits
 from .ffmpeg import (
     INPUT_FORMAT, KEEP_FRAME_TIMES, NO_AV1_ENCODER, SOFTWARE_ENCODER, HelperError, MediaInfo, Tools, find_tools,
     frame_times_are_even, probe, usable_av1_encoders, video_packets,
@@ -288,6 +289,7 @@ def _encode_attempt(job: _Job, encoder: str, quality: int, part: Path, popen_kwa
             build_command(job.tools, job.info, job.src, part, encoder, quality, job.threads, gpu_decode=gpu_decode),
             job.info.duration, popen_kwargs, job.on_progress,
         )
+        copy_audio_edits(job.src, part)
         return _count_frames(job, part)
 
     if _gpu_decodes(encoder, job.gpu_decode):
@@ -448,6 +450,7 @@ def _debug_pass(job: _Job) -> EncodeReport:
             ),
             job.info.duration, background_popen_kwargs(job.full_speed), job.on_progress,
         ))
+        copy_audio_edits(job.src, part)
         frames = _count_frames(job, part)
         os.replace(part, job.dst)
     finally:
