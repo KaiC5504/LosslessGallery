@@ -81,7 +81,8 @@ final class Verifier: Sendable {
         let audioTimingDelta = convertedAudio.map { AudioHasher.maxTimingDelta(originalAudio, $0) } ?? .infinity
 
         let frames = try await FramePairReader.measure(reference: original, result: converted,
-                                                      sampleEvery: policy.sampleEvery)
+                                                      sampleEvery: policy.sampleEvery,
+                                                      timestampTolerance: policy.timestampToleranceSeconds)
 
         let measurements = VerificationMeasurements(
             decodeCompleted: frames.decodeCompleted,
@@ -93,7 +94,8 @@ final class Verifier: Sendable {
             audioHashesEqual: audioHashesEqual,
             maxAudioTimingDelta: audioTimingDelta,
             ssimSamples: frames.ssimSamples,
-            chromaSamples: frames.chromaSamples)
+            chromaSamples: frames.chromaSamples,
+            timestampMisses: frames.timestampMisses)
 
         let chroma = frames.chromaSamples
         let chromaMeasured = !chroma.isEmpty && chroma.count == frames.ssimSamples.count

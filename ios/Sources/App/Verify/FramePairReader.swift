@@ -9,6 +9,7 @@ struct FramePairMeasurements {
     var referenceFrameCount: Int
     var resultFrameCount: Int
     var maxTimestampDelta: Double
+    var timestampMisses = TimestampMisses()
     var ssimSamples: [Double]
     /// One per entry in `ssimSamples`, from the same frame pair.
     var chromaSamples: [Double]
@@ -29,7 +30,8 @@ enum FramePairReader {
     /// Throws for an original that cannot be read, an interrupted or cancelled pass, or frames in
     /// a format other than the one asked for; a result that cannot be decoded to its end comes
     /// back with `decodeCompleted` false.
-    static func measure(reference: AVAsset, result: AVAsset, sampleEvery: Int) async throws -> FramePairMeasurements {
+    static func measure(reference: AVAsset, result: AVAsset, sampleEvery: Int,
+                        timestampTolerance: Double) async throws -> FramePairMeasurements {
         let referenceTracks = try await reference.loadTracks(withMediaType: .video)
         guard let referenceTrack = referenceTracks.first else {
             throw VerifyError.originalUnreadable("it has no video track")
@@ -57,7 +59,8 @@ enum FramePairReader {
         var measurements = try await Verifier.ReadLoop.run { loop in
             try FramePairReader.decode(reference: reference, referenceTrack: referenceTrack,
                                        result: result, resultTrack: resultTrack,
-                                       sampleEvery: sampleEvery, loop: loop)
+                                       sampleEvery: sampleEvery, timestampTolerance: timestampTolerance,
+                                       loop: loop)
         }
         if let trackMismatch {
             measurements.mismatch = trackMismatch
@@ -66,7 +69,7 @@ enum FramePairReader {
     }
 
     private static func decode(reference: AVAsset, referenceTrack: AVAssetTrack, result: AVAsset,
-                               resultTrack: AVAssetTrack, sampleEvery: Int,
+                               resultTrack: AVAssetTrack, sampleEvery: Int, timestampTolerance: Double,
                                loop: Verifier.ReadLoop) throws -> FramePairMeasurements {
         // Without the wide-colour flag the reader may convert HDR and wide-gamut frames toward
         // BT.709, and both sides would be compared after that conversion.
@@ -111,7 +114,7 @@ enum FramePairReader {
         }
         let pass = DecodePass(referenceReader: referenceReader, referenceOutput: referenceOutput,
                               resultReader: resultReader, resultOutput: resultOutput,
-                              sampleEvery: sampleEvery)
+                              sampleEvery: sampleEvery, timestampTolerance: timestampTolerance)
         return try pass.run(loop: loop)
     }
 
@@ -165,6 +168,7 @@ private final class DecodePass {
     private let resultReader: AVAssetReader
     private let resultOutput: AVAssetReaderTrackOutput
     private let sampleEvery: Int
+    private let timestampTolerance: Double
 
     private var measurements = FramePairMeasurements.undecodable
     private var referenceDone = false
@@ -177,12 +181,14 @@ private final class DecodePass {
     private var resultChroma: [UInt16] = []
 
     init(referenceReader: AVAssetReader, referenceOutput: AVAssetReaderTrackOutput,
-         resultReader: AVAssetReader, resultOutput: AVAssetReaderTrackOutput, sampleEvery: Int) {
+         resultReader: AVAssetReader, resultOutput: AVAssetReaderTrackOutput, sampleEvery: Int,
+         timestampTolerance: Double) {
         self.referenceReader = referenceReader
         self.referenceOutput = referenceOutput
         self.resultReader = resultReader
         self.resultOutput = resultOutput
         self.sampleEvery = max(1, sampleEvery)
+        self.timestampTolerance = timestampTolerance
     }
 
     func run(loop: Verifier.ReadLoop) throws -> FramePairMeasurements {
@@ -247,6 +253,12 @@ private final class DecodePass {
             ? abs(CMTimeGetSeconds(CMTimeSubtract(resultTime, referenceTime))) : .nan
         if delta.isFinite {
             measurements.maxTimestampDelta = max(measurements.maxTimestampDelta, delta)
+            if delta > timestampTolerance {
+                measurements.timestampMisses.note(.init(
+                    frame: index + 1, referenceSeconds: CMTimeGetSeconds(referenceTime),
+                    resultSeconds: CMTimeGetSeconds(resultTime), referenceTimescale: Int(referenceTime.timescale),
+                    resultTimescale: Int(resultTime.timescale)))
+            }
         } else {
             note("frame \(index + 1) has no usable timestamp")
         }

@@ -156,6 +156,32 @@ final class VerificationTests: XCTestCase {
         XCTAssertEqual(result.reason, "timestamps differ by 4.0 ms")
     }
 
+    func testTimestampFailureNamesTheFramesThatMissed() {
+        var misses = TimestampMisses()
+        misses.note(.init(frame: 3, referenceSeconds: 0.04, resultSeconds: 0.033333,
+                          referenceTimescale: 1_000_000, resultTimescale: 600))
+        misses.note(.init(frame: 9000, referenceSeconds: 300.0083, resultSeconds: 300,
+                          referenceTimescale: 1_000_000, resultTimescale: 600))
+        misses.note(.init(frame: 9001, referenceSeconds: 300.04, resultSeconds: 300.0383,
+                          referenceTimescale: 1_000_000, resultTimescale: 600))
+        var m = measurements(maxTimestampDelta: 0.0083)
+        m.timestampMisses = misses
+        XCTAssertEqual(verdict(m).reason,
+                       "timestamps differ by 8.3 ms (3 of 11067 frames, first frame 3 at 0.040000 s vs 0.033333 s, "
+                           + "worst frame 9000 at 300.008300 s vs 300.000000 s, time scales 1000000 vs 600)")
+    }
+
+    func testASingleMissIsNotNamedTwice() {
+        var misses = TimestampMisses()
+        misses.note(.init(frame: 1, referenceSeconds: 0, resultSeconds: 0.02,
+                          referenceTimescale: 600, resultTimescale: 600))
+        var m = measurements(maxTimestampDelta: 0.02)
+        m.timestampMisses = misses
+        XCTAssertEqual(verdict(m).reason,
+                       "timestamps differ by 20.0 ms (1 of 11067 frames, first frame 1 at 0.000000 s vs 0.020000 s, "
+                           + "time scales 600 vs 600)")
+    }
+
     func testNegativeTimestampDeltaFailsLikeAPositiveOne() {
         XCTAssertEqual(verdict(measurements(maxTimestampDelta: -0.004)).reason, "timestamps differ by 4.0 ms")
     }

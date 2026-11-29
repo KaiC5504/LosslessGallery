@@ -29,6 +29,55 @@ public struct VerificationPolicy: Codable, Equatable, Sendable {
     }
 }
 
+/// The frame pairs whose times are further apart than the tolerance. The largest difference alone
+/// does not say whether one frame is off or every one, nor which side rounds its times.
+public struct TimestampMisses: Equatable, Sendable {
+    public struct Pair: Equatable, Sendable {
+        /// Counted from 1.
+        public var frame: Int
+        public var referenceSeconds: Double
+        public var resultSeconds: Double
+        public var referenceTimescale: Int
+        public var resultTimescale: Int
+
+        public init(frame: Int, referenceSeconds: Double, resultSeconds: Double, referenceTimescale: Int,
+                    resultTimescale: Int) {
+            self.frame = frame
+            self.referenceSeconds = referenceSeconds
+            self.resultSeconds = resultSeconds
+            self.referenceTimescale = referenceTimescale
+            self.resultTimescale = resultTimescale
+        }
+
+        var apart: Double { abs(resultSeconds - referenceSeconds) }
+
+        var text: String {
+            String(format: "frame %d at %.6f s vs %.6f s", frame, referenceSeconds, resultSeconds)
+        }
+    }
+
+    public private(set) var count = 0
+    public private(set) var first: Pair?
+    public private(set) var worst: Pair?
+
+    public init() {}
+
+    public mutating func note(_ pair: Pair) {
+        count += 1
+        if first == nil { first = pair }
+        if pair.apart > (worst?.apart ?? -1) { worst = pair }
+    }
+
+    public func summary(ofFrames total: Int) -> String? {
+        guard let first, let worst else { return nil }
+        var text = "\(count) of \(total) frames, first \(first.text)"
+        if worst != first {
+            text += ", worst \(worst.text)"
+        }
+        return text + ", time scales \(first.referenceTimescale) vs \(first.resultTimescale)"
+    }
+}
+
 public struct VerificationMeasurements: Sendable {
     public var decodeCompleted: Bool
     public var referenceFrameCount: Int
@@ -42,6 +91,7 @@ public struct VerificationMeasurements: Sendable {
     public var ssimSamples: [Double]
     /// One per scored frame pair, the same pairs as `ssimSamples`.
     public var chromaSamples: [Double]
+    public var timestampMisses: TimestampMisses
 
     public init(
         decodeCompleted: Bool,
@@ -53,7 +103,8 @@ public struct VerificationMeasurements: Sendable {
         audioHashesEqual: Bool,
         maxAudioTimingDelta: Double,
         ssimSamples: [Double],
-        chromaSamples: [Double]
+        chromaSamples: [Double],
+        timestampMisses: TimestampMisses = TimestampMisses()
     ) {
         self.decodeCompleted = decodeCompleted
         self.referenceFrameCount = referenceFrameCount
@@ -65,6 +116,7 @@ public struct VerificationMeasurements: Sendable {
         self.maxAudioTimingDelta = maxAudioTimingDelta
         self.ssimSamples = ssimSamples
         self.chromaSamples = chromaSamples
+        self.timestampMisses = timestampMisses
     }
 
     /// 0 when there are no samples.
@@ -100,7 +152,9 @@ public enum VerificationVerdict {
         }
         // Every comparison below is written so a NaN fails it.
         if !(abs(m.maxTimestampDelta) <= policy.timestampToleranceSeconds) {
-            return (false, String(format: "timestamps differ by %.1f ms", abs(m.maxTimestampDelta) * 1000))
+            let reason = String(format: "timestamps differ by %.1f ms", abs(m.maxTimestampDelta) * 1000)
+            let detail = m.timestampMisses.summary(ofFrames: m.referenceFrameCount)
+            return (false, detail.map { "\(reason) (\($0))" } ?? reason)
         }
         if m.referenceAudioTracks != m.resultAudioTracks {
             return (false, "audio tracks differ")
