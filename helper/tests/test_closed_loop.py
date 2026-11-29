@@ -6,7 +6,7 @@ import pytest
 from lgallery_helper import encode
 from lgallery_helper.encode import EncodeFailed, encode_to_target
 from lgallery_helper.priority import background_popen_kwargs, worker_threads
-from lgallery_helper.ffmpeg import NO_AV1_ENCODER, HelperError, MediaInfo, Tools
+from lgallery_helper.ffmpeg import NO_AV1_ENCODER, HelperError, MediaInfo, Packets, Tools
 from lgallery_helper.vmaf import VmafScore
 
 SOURCE_FRAMES = 90
@@ -46,12 +46,16 @@ class Rig:
         self.stages: list[str] = []
         self.duration = 3.0
         self.frame_counts: list[int] = []
+        self.frame_times = [i / 30 for i in range(SOURCE_FRAMES)]
 
         monkeypatch.setattr(encode, "find_tools", lambda: Tools(Path("ffmpeg"), Path("ffprobe")))
         monkeypatch.setattr(encode, "probe", self._probe)
         monkeypatch.setattr(encode, "_run_encode", self._run_encode)
         monkeypatch.setattr(encode.vmaf, "score", self._score)
         monkeypatch.setattr(encode, "usable_av1_encoders", self._usable)
+        monkeypatch.setattr(
+            encode, "video_packets", lambda tools, path: Packets(0.0, list(self.frame_times), [1] * len(self.frame_times))
+        )
 
     def _usable(self, tools):
         self.usable_calls += 1
@@ -783,3 +787,16 @@ def test_the_debug_pass_is_announced_as_libsvtav1(rig):
     events = []
     encode_to_target(rig.src, rig.dst, "debug-bad", allow_debug_presets=True, encoder="av1_nvenc", **recorder(events))
     assert events == [("libsvtav1", False), "encoding"]
+
+
+def test_a_video_with_uneven_frame_times_is_encoded_in_display_order(rig):
+    rig.scores = [good()]
+    encode_to_target(rig.src, rig.dst, "balanced")
+    assert "pred-struct" not in rig.commands[0][rig.commands[0].index("-svtav1-params") + 1]
+
+    rig.commands.clear()
+    rig.dst.unlink()
+    rig.scores = [good()]
+    rig.frame_times[5] += 0.004
+    encode_to_target(rig.src, rig.dst, "balanced")
+    assert rig.commands[0][rig.commands[0].index("-svtav1-params") + 1].endswith(":pred-struct=1")

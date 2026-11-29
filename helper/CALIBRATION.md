@@ -103,6 +103,26 @@ The gate runs found two bugs that the old helper also had:
   time exactly (0.000 ms over all 11459 frames, both decode paths). With it, timestamp pairing
   on that clip also gives 97.104 / 94.138.
 
+### Unevenly spaced frames are encoded in display order
+
+With the file's frame times exact, the iPhone (17 Pro Max, iOS 27.2.1) still rejected
+`20548_raw.mp4`: its decoder reported every frame at its time rounded to the nearest
+1001/60000 s, a frame rate that is nowhere in the file. 10079 of the 11459 frames were off by
+more than 1 ms, at most 8.3 ms; rounding the original's times to that grid on the PC gives the
+same count, the same first frame (2) and the same worst frame (6515). The clip's frames are
+33.3 ms apart with some 20 and 35 ms gaps. A video whose frames are evenly spaced lands on the
+grid already, which is why no other clip failed.
+
+av1_nvenc codes some frames ahead of when they are shown (`show_frame=0`, shown later by
+`show_existing_frame=1`). Without them (`-bf 0`) the phone reports the stored times and the
+clip passes. So when the gaps between a video's frames differ by more than 0.5 ms, it is
+encoded with every frame shown as it is coded: `-bf 0` for the hardware encoders,
+`pred-struct=1` for libsvtav1. Only the av1_nvenc case has been on a phone.
+
+The cost, on this clip at cq 34: 176.8 MB (mean 97.02, worst 1% 94.54) in display order against
+140.5 MB (95.92, 92.61) with reordering. Display order scores higher at the same cq, so at a
+matched score the file is roughly 10 to 15% larger, not 26%.
+
 ## av1_nvenc
 
 Sample: the desk-test sample `1188_raw.MP4` (H.264 8-bit SDR, 1080x1920, 30 fps, 6:09,

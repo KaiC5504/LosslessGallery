@@ -49,6 +49,8 @@ class MediaInfo:
     frame_count: int
     duration: float
     audio_codecs: list[str]
+    # Set by the encode from the packet list; `probe` does not read every packet's time.
+    even_frame_times: bool = True
 
 
 @dataclass
@@ -188,6 +190,16 @@ def video_packets(tools: Tools, path: Path) -> Packets:
     except (KeyError, TypeError, ValueError) as exc:
         raise HelperError(f"ffprobe could not list the frames of {Path(path).name}.") from exc
     return Packets(start_time=start, pts=[t for t, _ in frames], sizes=[s for _, s in frames])
+
+
+# The phone accepts a frame time that is within 1 ms of the original's.
+EVEN_FRAME_GAP_SPREAD = 0.0005
+
+
+def frame_times_are_even(pts: list[float]) -> bool:
+    """Whether every frame is shown for the same time, give or take `EVEN_FRAME_GAP_SPREAD`."""
+    gaps = [later - earlier for earlier, later in zip(pts, pts[1:])]
+    return not gaps or max(gaps) - min(gaps) <= EVEN_FRAME_GAP_SPREAD
 
 
 def usable_av1_encoders(tools: Tools) -> list[str]:

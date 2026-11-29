@@ -268,3 +268,27 @@ def test_a_real_ten_bit_hlg_original_stays_ten_bit_with_its_colour_tags(tmp_path
         "bt2020", "arib-std-b67", "bt2020nc", "tv"
     )
     assert out.frame_count == info.frame_count
+
+
+@pytest.mark.parametrize("encoder", ["av1_nvenc", "av1_qsv", "av1_amf"])
+def test_uneven_frame_times_turn_frame_reordering_off(encoder):
+    even = build_command(TOOLS, make_info(), SRC, DST, encoder, 30, 8)
+    assert "-bf" not in even
+    uneven = build_command(TOOLS, make_info(even_frame_times=False), SRC, DST, encoder, 30, 8)
+    assert after(uneven, "-bf") == "0"
+    assert [a for a in uneven if a != "-bf" and a != "0"] == [a for a in even if a != "0"]
+
+
+def test_uneven_frame_times_put_svt_in_display_order():
+    even = build_command(TOOLS, make_info(), SRC, DST, "libsvtav1", 26, 8)
+    assert "pred-struct" not in after(even, "-svtav1-params")
+    uneven = build_command(TOOLS, make_info(even_frame_times=False), SRC, DST, "libsvtav1", 26, 8)
+    assert after(uneven, "-svtav1-params") == after(even, "-svtav1-params") + ":pred-struct=1"
+
+
+def test_samples_are_encoded_in_the_same_order_as_the_full_encode():
+    cmd = sample_command(
+        TOOLS, make_info(even_frame_times=False), SRC, (10.0, 4.0), [(Path("a.mp4"), 30), (Path("b.mp4"), 33)],
+        "av1_nvenc", 8,
+    )
+    assert cmd.count("-bf") == 2

@@ -126,3 +126,15 @@ def test_another_container_named_mp4_is_refused_not_opened_by_content(tmp_path):
     disguised = avi.rename(tmp_path / "clip.mp4")
     with pytest.raises(ffmpeg.HelperError, match="could not read clip.mp4"):
         ffmpeg.probe(disguised)
+
+
+def test_frame_times_are_even_within_half_a_millisecond():
+    assert ffmpeg.frame_times_are_even([])
+    assert ffmpeg.frame_times_are_even([0.0])
+    steady = [i / 30 for i in range(300)]
+    assert ffmpeg.frame_times_are_even(steady)
+    # Times stored in microseconds alternate between 33333 and 33334.
+    assert ffmpeg.frame_times_are_even([round(t, 6) for t in steady])
+    assert ffmpeg.frame_times_are_even([0.0, 0.0333, 0.0666 + 0.0004])
+    assert not ffmpeg.frame_times_are_even([0.0, 0.02, 0.04, 0.073333, 0.106667])
+    assert not ffmpeg.frame_times_are_even([0.0, 0.033333, 0.066667, 0.101667])

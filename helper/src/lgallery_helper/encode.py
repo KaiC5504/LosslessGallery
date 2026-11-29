@@ -11,7 +11,7 @@ from pathlib import Path
 from . import vmaf
 from .ffmpeg import (
     INPUT_FORMAT, KEEP_FRAME_TIMES, NO_AV1_ENCODER, SOFTWARE_ENCODER, HelperError, MediaInfo, Tools, find_tools,
-    probe, usable_av1_encoders, video_packets,
+    frame_times_are_even, probe, usable_av1_encoders, video_packets,
 )
 from .priority import background_popen_kwargs, worker_threads
 
@@ -92,17 +92,19 @@ class EncodeReport:
     score_seconds: list[float] = field(default_factory=list)
 
 
-def _quality_flags(encoder: str, quality: int, threads: int, svt_preset: int) -> list[str]:
+def _quality_flags(encoder: str, quality: int, threads: int, svt_preset: int, reorder: bool) -> list[str]:
     q = str(quality)
+    in_order = [] if reorder else ["-bf", "0"]
     match encoder:
         case "libsvtav1":
-            return ["-preset", str(svt_preset), "-crf", q, "-svtav1-params", f"lp={threads}"]
+            params = f"lp={threads}" if reorder else f"lp={threads}:pred-struct=1"
+            return ["-preset", str(svt_preset), "-crf", q, "-svtav1-params", params]
         case "av1_nvenc":
-            return ["-preset", NVENC_PRESET, "-tune", "hq", "-rc", "vbr", "-cq", q, "-b:v", "0"]
+            return ["-preset", NVENC_PRESET, "-tune", "hq", "-rc", "vbr", "-cq", q, "-b:v", "0", *in_order]
         case "av1_qsv":
-            return ["-global_quality", q]
+            return ["-global_quality", q, *in_order]
         case "av1_amf":
-            return ["-rc", "cqp", "-qp_i", q, "-qp_p", q]
+            return ["-rc", "cqp", "-qp_i", q, "-qp_p", q, *in_order]
     raise HelperError(f"Unknown encoder '{encoder}'. Use one of: {', '.join(START_QUALITY)}.")
 
 
@@ -128,7 +130,10 @@ def _input_args(
 def _video_args(
     info: MediaInfo, encoder: str, quality: int, threads: int, svt_preset: int, gpu: bool
 ) -> list[str]:
-    cmd = ["-c:v", encoder, *_quality_flags(encoder, quality, threads, svt_preset)]
+    # When an AV1 video holds frames coded ahead of when they are shown, an iPhone reports every
+    # frame's time rounded to a standard frame rate. That moves nothing in a video whose frames are
+    # evenly spaced; one whose frames are not is encoded with every frame shown as it is coded.
+    cmd = ["-c:v", encoder, *_quality_flags(encoder, quality, threads, svt_preset, info.even_frame_times)]
     if gpu:
         # The decoded frames never leave the GPU; scale_cuda only converts them to 10-bit.
         cmd += ["-vf", "scale_cuda=format=p010le"]
@@ -498,6 +503,7 @@ def encode_to_target(
     info = probe(src)
     _check_supported(info)
     tools = find_tools()
+    info.even_frame_times = frame_times_are_even(video_packets(tools, src).pts)
 
     def new_job() -> _Job:
         return _Job(
