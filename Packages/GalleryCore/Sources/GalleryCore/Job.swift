@@ -106,3 +106,21 @@ public enum JobTransition {
         }
     }
 }
+
+public enum JobHistory {
+    /// The failed and cancelled jobs still worth showing, latest change first. Converting a video
+    /// again makes a new job, so an older one for the same video and rendition has been replaced.
+    public static func notConverted(_ jobs: [Job]) -> [Job] {
+        var latest: [String: Date] = [:]
+        for job in jobs {
+            latest[key(job)] = max(latest[key(job)] ?? job.createdAt, job.createdAt)
+        }
+        return jobs
+            .filter { ($0.state == .failed || $0.state == .cancelled) && $0.createdAt == latest[key($0)] }
+            .sorted { $0.updatedAt > $1.updatedAt }
+    }
+
+    private static func key(_ job: Job) -> String {
+        "\(job.photosLocalIdentifier)|\(job.role.rawValue)"
+    }
+}

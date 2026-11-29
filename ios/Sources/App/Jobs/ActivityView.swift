@@ -52,8 +52,7 @@ private struct ActivityList: View {
                         }
                     }
                 }
-                let notConverted = feed.jobs.filter { $0.state == .failed || $0.state == .cancelled }
-                    .sorted { $0.updatedAt > $1.updatedAt }
+                let notConverted = JobHistory.notConverted(feed.jobs)
                 if !notConverted.isEmpty {
                     Section("Not converted") {
                         ForEach(notConverted) { job in
@@ -213,8 +212,13 @@ private struct JobRow: View {
 
     private func load() async {
         guard let asset = library.asset(localIdentifier: job.photosLocalIdentifier) else {
-            // Gone from Photos, after Delete Originals say; the vault remembers the name.
+            // Gone from Photos, after Delete Originals say; the vault remembers the name and
+            // has the picture.
             filename = library.vaultFilename(photosLocalIdentifier: job.photosLocalIdentifier)
+            if case .vault(let itemID, let master, let rendition) =
+                library.vaultThumbnailSource(photosLocalIdentifier: job.photosLocalIdentifier) {
+                image = await thumbnails.vaultThumbnail(itemID: itemID, master: master, rendition: rendition)
+            }
             return
         }
         filename = OriginalReader.resource(for: asset, role: .original)?.originalFilename

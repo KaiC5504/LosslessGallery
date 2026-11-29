@@ -210,6 +210,14 @@ final class LibraryModel: ObservableObject {
         return found
     }
 
+    /// The vault's picture of a video, for when Photos no longer has it.
+    func vaultThumbnailSource(photosLocalIdentifier: String) -> ThumbnailSource {
+        guard let sidecar = sidecarsByPhoto[photosLocalIdentifier], let master = playableMaster(of: sidecar) else {
+            return .missing
+        }
+        return .vault(itemID: sidecar.itemID, master: master.url, rendition: master.rendition)
+    }
+
     /// A converted video's size is its vault files'; one in Photos is known once it has been read.
     func byteSize(of entry: LibraryEntry) -> Int64? {
         guard case .inPhotos(let photo) = entry else { return entry.byteSize }
