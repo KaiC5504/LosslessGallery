@@ -9,9 +9,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import vmaf
-from .edits import copy_audio_edits
+from .edits import copy_edits
 from .ffmpeg import (
-    INPUT_FORMAT, KEEP_FRAME_TIMES, NO_AV1_ENCODER, SOFTWARE_ENCODER, HelperError, MediaInfo, Tools, find_tools,
+    ALL_FRAMES, INPUT_FORMAT, KEEP_FRAME_TIMES, NO_AV1_ENCODER, SOFTWARE_ENCODER, HelperError, MediaInfo, Tools,
+    find_tools,
     frame_times_are_even, probe, usable_av1_encoders, video_packets,
 )
 from .priority import background_popen_kwargs, worker_threads
@@ -114,7 +115,7 @@ def _gpu_decodes(encoder: str, gpu_decode: bool) -> bool:
 
 
 def _input_args(
-    tools: Tools, src: Path, threads: int, gpu: bool, window: tuple[float, float] | None = None
+    tools: Tools, info: MediaInfo, src: Path, threads: int, gpu: bool, window: tuple[float, float] | None = None
 ) -> list[str]:
     cmd = [
         str(tools.ffmpeg), "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
@@ -124,6 +125,8 @@ def _input_args(
         cmd += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
     if window:
         cmd += ["-ss", f"{window[0]:.3f}", "-t", f"{window[1]:.3f}"]
+    if info.cut_frames:
+        cmd += ALL_FRAMES
     # The display matrix stays in the file instead of being baked into the pixels.
     return [*cmd, "-noautorotate", "-f", INPUT_FORMAT, "-i", str(src)]
 
@@ -159,7 +162,7 @@ def build_command(
     """The full encode. `gpu_decode` only matters for av1_nvenc, which otherwise decodes on the GPU."""
     gpu = _gpu_decodes(encoder, gpu_decode)
     return [
-        *_input_args(tools, src, threads, gpu),
+        *_input_args(tools, info, src, threads, gpu),
         "-map", "0:v:0", "-map", "0:a?", "-c:a", "copy",
         *_video_args(info, encoder, quality, threads, svt_preset, gpu),
         "-map_metadata", "0",
@@ -176,7 +179,7 @@ def sample_command(
     """One (start, length) window of `src` encoded as the full encode would, once per (file, quality)."""
     gpu = _gpu_decodes(encoder, gpu_decode)
     per_output = max(1, threads // len(outputs))
-    cmd = _input_args(tools, src, threads, gpu, window)
+    cmd = _input_args(tools, info, src, threads, gpu, window)
     for dst, quality in outputs:
         cmd += ["-map", "0:v:0", "-an", *_video_args(info, encoder, quality, per_output, svt_preset, gpu), str(dst)]
     return cmd
@@ -289,7 +292,7 @@ def _encode_attempt(job: _Job, encoder: str, quality: int, part: Path, popen_kwa
             build_command(job.tools, job.info, job.src, part, encoder, quality, job.threads, gpu_decode=gpu_decode),
             job.info.duration, popen_kwargs, job.on_progress,
         )
-        copy_audio_edits(job.src, part)
+        copy_edits(job.src, part)
         return _count_frames(job, part)
 
     if _gpu_decodes(encoder, job.gpu_decode):
@@ -383,7 +386,7 @@ def _quick_start(job: _Job, encoder: str, start: int) -> int | None:
             for quality in qualities:
                 result = vmaf.score_samples(
                     job.tools, samples[quality], job.src, job.threads, job.full_speed,
-                    before_each=lambda: _check_stop(job, 1.0),
+                    before_each=lambda: _check_stop(job, 1.0), all_frames=job.info.cut_frames,
                 )
                 above = quality > start
                 if (
@@ -420,7 +423,9 @@ def _closed_loop(job: _Job, encoder: str) -> EncodeReport:
             frames = _timed(job, job.encode_seconds, lambda: _encode_attempt(job, encoder, quality, part, popen_kwargs))
             job.announce("scoring")
             result = _timed(
-                job, job.score_seconds, lambda: vmaf.score(job.tools, part, job.src, job.threads, full_speed=job.full_speed)
+                job, job.score_seconds, lambda: vmaf.score(
+                    job.tools, part, job.src, job.threads, full_speed=job.full_speed, all_frames=job.info.cut_frames
+                ),
             )
             met = result.mean >= job.target.vmaf_mean and result.p1 >= job.target.vmaf_p1
             if met or attempt == MAX_ATTEMPTS or quality <= QUALITY_FLOOR:
@@ -450,7 +455,7 @@ def _debug_pass(job: _Job) -> EncodeReport:
             ),
             job.info.duration, background_popen_kwargs(job.full_speed), job.on_progress,
         ))
-        copy_audio_edits(job.src, part)
+        copy_edits(job.src, part)
         frames = _count_frames(job, part)
         os.replace(part, job.dst)
     finally:
@@ -506,7 +511,9 @@ def encode_to_target(
     info = probe(src)
     _check_supported(info)
     tools = find_tools()
-    info.even_frame_times = frame_times_are_even(video_packets(tools, src).pts)
+    packets = video_packets(tools, src)
+    info.even_frame_times = frame_times_are_even(packets.pts)
+    info.cut_frames = packets.cut > 0
 
     def new_job() -> _Job:
         return _Job(

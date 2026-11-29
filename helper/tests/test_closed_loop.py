@@ -47,6 +47,8 @@ class Rig:
         self.duration = 3.0
         self.frame_counts: list[int] = []
         self.frame_times = [i / 30 for i in range(SOURCE_FRAMES)]
+        self.cut = 0
+        self.all_frames: list[bool] = []
 
         monkeypatch.setattr(encode, "find_tools", lambda: Tools(Path("ffmpeg"), Path("ffprobe")))
         monkeypatch.setattr(encode, "probe", self._probe)
@@ -54,7 +56,8 @@ class Rig:
         monkeypatch.setattr(encode.vmaf, "score", self._score)
         monkeypatch.setattr(encode, "usable_av1_encoders", self._usable)
         monkeypatch.setattr(
-            encode, "video_packets", lambda tools, path: Packets(0.0, list(self.frame_times), [1] * len(self.frame_times))
+            encode, "video_packets",
+            lambda tools, path: Packets(0.0, list(self.frame_times), [1] * len(self.frame_times), self.cut),
         )
 
     def _usable(self, tools):
@@ -77,8 +80,9 @@ class Rig:
             raise EncodeFailed("ffmpeg stopped with an error while encoding: boom")
         Path(cmd[-1]).write_bytes(f"{encoder}-q{quality}".encode())
 
-    def _score(self, tools, distorted, reference, threads, subsample=5, full_speed=False):
+    def _score(self, tools, distorted, reference, threads, subsample=5, full_speed=False, all_frames=False):
         self.vmaf_priorities.append(full_speed)
+        self.all_frames.append(all_frames)
         if self.vmaf_error:
             raise self.vmaf_error
         return self.scores.pop(0)
@@ -118,13 +122,30 @@ def test_each_attempt_gets_the_originals_audio_edits_before_it_is_checked(rig, m
     rig.scores = [short(), good()]
     seen = []
     monkeypatch.setattr(
-        encode, "copy_audio_edits", lambda src, part: seen.append((src, part.name, part.read_bytes()))
+        encode, "copy_edits", lambda src, part: seen.append((src, part.name, part.read_bytes()))
     )
     encode_to_target(rig.src, rig.dst, "balanced")
     assert seen == [
         (rig.src, ".out.attempt1.mp4", b"libsvtav1-q26"),
         (rig.src, ".out.attempt2.mp4", b"libsvtav1-q23"),
     ]
+
+
+def test_a_video_whose_edit_list_cuts_frames_off_is_read_and_scored_whole(rig):
+    rig.scores = [good()]
+    rig.cut = 1
+    encode_to_target(rig.src, rig.dst, "balanced")
+    reader = list(encode.ALL_FRAMES)
+    at = rig.commands[0].index("-i")
+    assert reader == [flag for flag in rig.commands[0][:at] if flag in reader]
+    assert rig.all_frames == [True]
+
+
+def test_other_videos_are_read_as_ffmpeg_reads_them(rig):
+    rig.scores = [good()]
+    encode_to_target(rig.src, rig.dst, "balanced")
+    assert encode.ALL_FRAMES[0] not in rig.commands[0]
+    assert rig.all_frames == [False]
 
 
 def test_each_attempt_announces_encoding_then_scoring(rig):
@@ -553,8 +574,9 @@ class Quick:
                 out[q].append((path, start, length))
         return out
 
-    def _score(self, tools, samples, reference, threads, full_speed, before_each=None):
+    def _score(self, tools, samples, reference, threads, full_speed, before_each=None, all_frames=False):
         self.stages_seen.append(self._stage())
+        self.rig.all_frames.append(all_frames)
         quality = int(samples[0][0].name[1:].split("-")[0])
         self.scored.append(quality)
         if self.fail:

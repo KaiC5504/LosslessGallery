@@ -21,6 +21,10 @@ TOO_OLD = (
 # The encoder otherwise rounds frame times to a 1/frame-rate grid; the phone checks each one.
 KEEP_FRAME_TIMES = ("-enc_time_base", "demux")
 
+# ffmpeg drops a frame the video's edit list cuts off. A screen recording's list ends a few
+# microseconds into its last frame, which an iPhone still counts; this reads every stored frame.
+ALL_FRAMES = ("-advanced_editlist", "0")
+
 # Tried in this order; the software encoder is the fallback and always comes last.
 _HARDWARE_ENCODERS = ("av1_nvenc", "av1_qsv", "av1_amf")
 SOFTWARE_ENCODER = "libsvtav1"
@@ -49,8 +53,9 @@ class MediaInfo:
     frame_count: int
     duration: float
     audio_codecs: list[str]
-    # Set by the encode from the packet list; `probe` does not read every packet's time.
+    # Both set by the encode from the packet list; `probe` does not read every packet.
     even_frame_times: bool = True
+    cut_frames: bool = False
 
 
 @dataclass
@@ -169,13 +174,14 @@ class Packets:
     start_time: float  # what ffmpeg's -ss counts from
     pts: list[float]
     sizes: list[int]
+    cut: int = 0  # frames the edit list leaves out, which ffmpeg would not decode
 
 
 def video_packets(tools: Tools, path: Path) -> Packets:
     result = _capture(
         [
             str(tools.ffprobe), "-v", "error", "-select_streams", "v:0",
-            "-show_entries", "packet=pts_time,size:format=start_time", "-of", "json",
+            "-show_entries", "packet=pts_time,size,flags:format=start_time", "-of", "json",
             "-f", INPUT_FORMAT, str(path),
         ],
         "ffprobe",
@@ -185,11 +191,13 @@ def video_packets(tools: Tools, path: Path) -> Packets:
         raise HelperError(f"ffprobe could not read {Path(path).name}: {detail[0]}")
     try:
         data = json.loads(result.stdout)
-        frames = sorted((float(p["pts_time"]), int(p["size"])) for p in data.get("packets", []))
+        packets = data.get("packets", [])
+        frames = sorted((float(p["pts_time"]), int(p["size"])) for p in packets)
+        cut = sum("D" in p.get("flags", "") for p in packets)
         start = float(data.get("format", {}).get("start_time", 0) or 0)
     except (KeyError, TypeError, ValueError) as exc:
         raise HelperError(f"ffprobe could not list the frames of {Path(path).name}.") from exc
-    return Packets(start_time=start, pts=[t for t, _ in frames], sizes=[s for _, s in frames])
+    return Packets(start_time=start, pts=[t for t, _ in frames], sizes=[s for _, s in frames], cut=cut)
 
 
 # The phone accepts a frame time that is within 1 ms of the original's.

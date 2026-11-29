@@ -134,6 +134,24 @@ ffmpeg's, in the new file's timescale (`edits.py`). Only numbers change, in plac
 5 bytes, with start and end then 0.000 ms from the original's. A list with a different number
 of entries, or on a track that does not hold the same samples, is left as ffmpeg wrote it.
 
+### Screen recordings: every stored frame, and the original's lists whole
+
+An iPhone screen recording failed in the helper itself: "1909 frames but the original has 1910".
+Its video edit list ends 12 microseconds into the last frame (1403630/44100 s against a frame at
+19097/600 s). ffmpeg rounds the end onto the frame and drops it; an iPhone works in exact
+fractions. Its audio list is a 12 ms delay followed by a skipped start, two entries that ffmpeg
+folds into one, which would have moved the start of the audio by 12 ms.
+
+- When ffprobe flags any video packet as cut off by the edit list, the encode and the VMAF pass
+  read the file with `-advanced_editlist 0`, which keeps every stored frame.
+- `edits.py` now gives the result the original's audio list whole, whatever its length, and the
+  video list's durations when both lists have the same shape. A list that keeps its size is
+  written in place. Otherwise the whole moov box is written again at the end of the file and
+  the old one is turned into free space, so no sample moves and no offset changes.
+
+On that recording the result then has the original's 1910 frames, every frame time (0.000 ms),
+both edit lists, and the same audio bytes.
+
 ## av1_nvenc
 
 Sample: the desk-test sample `1188_raw.MP4` (H.264 8-bit SDR, 1080x1920, 30 fps, 6:09,

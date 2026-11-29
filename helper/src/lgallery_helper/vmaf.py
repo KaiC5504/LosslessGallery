@@ -6,7 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
-from .ffmpeg import HelperError, Tools, video_packets
+from .ffmpeg import ALL_FRAMES, HelperError, Tools, video_packets
 from .priority import background_popen_kwargs
 
 # The quick test's samples are scored side by side, each with this share of the thread budget.
@@ -29,7 +29,7 @@ def pooled(values: list[float]) -> VmafScore:
 
 def _run_libvmaf(
     tools: Tools, distorted: tuple[list[str], Path], reference: tuple[list[str], Path],
-    threads: int, subsample: int, full_speed: bool,
+    threads: int, subsample: int, full_speed: bool, all_frames: bool = False,
 ) -> tuple[list[dict], int]:
     """libvmaf's per-frame log for `distorted` against `reference`, each given as (seek arguments,
     path), and how many frame pairs it compared, scored or not.
@@ -57,7 +57,8 @@ def _run_libvmaf(
             "-filter_threads", str(threads), "-filter_complex_threads", str(threads),
         ]
         for seek, path in (distorted, reference):
-            cmd += ["-threads", str(threads), "-noautorotate", *seek, "-i", str(Path(path).resolve())]
+            reader = ALL_FRAMES if all_frames else ()
+            cmd += ["-threads", str(threads), "-noautorotate", *reader, *seek, "-i", str(Path(path).resolve())]
         cmd += ["-lavfi", graph, "-f", "null", "-"]
         try:
             result = subprocess.run(
@@ -84,18 +85,22 @@ def score(
     threads: int,
     subsample: int = 5,
     full_speed: bool = False,
+    all_frames: bool = False,
 ) -> VmafScore:
     """VMAF of `distorted` against `reference` on every `subsample`-th frame, in one pass.
 
     Frames are paired by position, so the two files must hold the same frames in the same
     order, as the encode's frame-count check makes sure. Runs at background priority unless
     `full_speed`. Splitting the video into windows scored side by side was tried and dropped: it
-    was faster only by using more of the CPU (CALIBRATION.md).
+    was faster only by using more of the CPU (CALIBRATION.md). `all_frames` is for a video whose
+    edit list cuts frames off, which the encode keeps: both sides are then read whole.
     """
     count = len(video_packets(tools, reference).pts)
     if len(video_packets(tools, distorted).pts) != count:
         raise HelperError("Measuring quality with VMAF failed: the two videos do not have the same number of frames.")
-    frames, paired = _run_libvmaf(tools, ([], distorted), ([], reference), threads, subsample, full_speed)
+    frames, paired = _run_libvmaf(
+        tools, ([], distorted), ([], reference), threads, subsample, full_speed, all_frames
+    )
     # A frame lost in decoding on either side would shift every later pair by one.
     if paired != count or len(frames) != -(-count // subsample):
         raise HelperError("Measuring quality with VMAF failed: it did not compare every frame of the video.")
@@ -104,7 +109,7 @@ def score(
 
 def score_samples(
     tools: Tools, samples: list[tuple[Path, float, float]], reference: Path, threads: int, full_speed: bool,
-    before_each: Callable[[], None] | None = None,
+    before_each: Callable[[], None] | None = None, all_frames: bool = False,
 ) -> VmafScore:
     """Every frame of each (sample file, start, length) against that stretch of `reference`, pooled.
 
@@ -121,7 +126,7 @@ def score_samples(
         expected = len(video_packets(tools, path).pts)
         frames, paired = _run_libvmaf(
             tools, ([], path), (["-ss", f"{start:.3f}", "-t", f"{length:.3f}"], reference),
-            per, 1, full_speed,
+            per, 1, full_speed, all_frames,
         )
         if paired != expected or len(frames) != expected:
             raise HelperError(

@@ -66,6 +66,17 @@ def test_a_full_score_is_one_pass_over_both_whole_files_pairing_frames_by_positi
     assert "shortest=1" in graph
 
 
+def test_a_video_whose_edit_list_cuts_frames_off_is_read_whole_on_both_sides(fake_ffmpeg):
+    vmaf.score(TOOLS, Path("d.mp4"), Path("r.mp4"), threads=4)
+    assert "-advanced_editlist" not in fake_ffmpeg[0][0]
+    vmaf.score(TOOLS, Path("d.mp4"), Path("r.mp4"), threads=4, all_frames=True)
+    cmd, _ = fake_ffmpeg[1]
+    inputs = [i for i, a in enumerate(cmd) if a == "-i"]
+    reader = [i for i, a in enumerate(cmd) if a == "-advanced_editlist"]
+    assert len(reader) == 2 and reader[0] < inputs[0] < reader[1] < inputs[1]
+    assert [cmd[i + 1] for i in reader] == ["0", "0"]
+
+
 def test_videos_with_different_frame_counts_are_not_scored(fake_ffmpeg):
     fake_ffmpeg.frames["d.mp4"] = 199
     with pytest.raises(HelperError, match="same number of frames"):

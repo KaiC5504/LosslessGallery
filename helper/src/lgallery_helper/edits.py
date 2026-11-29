@@ -1,8 +1,9 @@
-"""Gives the encoded file the audio edit lists of the original.
+"""Gives the encoded file the edit lists of the original.
 
-The audio samples are copied, but ffmpeg writes its own edit list for them. For a track that
-starts after the video it ends the list early by the size of that delay, and it does not keep an
-end the original trimmed. Either moves where the audio ends, which the phone checks to 1 ms.
+An edit list says which part of a track is shown and when it starts. ffmpeg writes its own: for
+audio that starts after the video it ends the list early by the size of that delay, it folds a
+delay and a skipped start into one entry, and it does not keep an end the original trimmed. The
+phone compares where the audio starts and ends to 1 ms and counts the frames the list shows.
 """
 import logging
 import struct
@@ -11,12 +12,16 @@ from pathlib import Path
 
 log = logging.getLogger("lgallery_helper.edits")
 
-_AUDIO = b"soun"
+_AUDIO, _VIDEO = b"soun", b"vide"
+_EMPTY = -1
+
+# (length in the movie's timescale, media time or -1 for an empty edit, rate as 16.16)
+Edit = tuple[int, int, int]
 
 
 @dataclass
 class _Field:
-    at: int  # offset in the file
+    at: int  # offset in the moov box
     size: int  # 4 or 8 bytes
     value: int
 
@@ -26,24 +31,30 @@ class _Field:
 
 @dataclass
 class _Track:
+    start: int  # the trak box, as offsets in the moov box
+    end: int
     handler: bytes = b""
     media_timescale: int = 0
     media_duration: int = 0
     duration: _Field | None = None
-    edits_at: int = 0
-    edits_version: int = 0
-    # (segment duration in the movie's timescale, media time or -1 for an empty edit, rate as 16.16)
-    edits: list[tuple[int, int, int]] = field(default_factory=list)
+    header_end: int = 0
+    edts: tuple[int, int] | None = None
+    wide_edits: bool = False
+    edits: list[Edit] = field(default_factory=list)
 
 
 @dataclass
 class _Movie:
+    at: int  # the moov box in the file
+    last: bool  # nothing follows it
+    data: bytes  # the whole box
     timescale: int
     duration: _Field
     tracks: list[_Track]
 
 
 def _boxes(data: bytes, start: int, end: int):
+    """(type, where the box starts, where its content starts, where it ends) for each box in the range."""
     at = start
     while at + 8 <= end:
         size, kind = struct.unpack_from(">I4s", data, at)
@@ -54,49 +65,51 @@ def _boxes(data: bytes, start: int, end: int):
             size = end - at
         if size < header or at + size > end:
             raise ValueError("a box runs past its parent")
-        yield kind, at + header, at + size
+        yield kind, at, at + header, at + size
         at += size
 
 
-def _timed(data: bytes, body: int, base: int, after: int) -> tuple[int, _Field]:
-    """The timescale and duration of an mvhd or mdhd, or with `after` the duration of a tkhd."""
+def _timed(data: bytes, body: int, skipped: int, has_timescale: bool) -> tuple[int, _Field]:
+    """The timescale (0 when the box has none) and the duration field of an mvhd, mdhd or tkhd."""
     wide = data[body] == 1
-    at = body + 4 + (16 if wide else 8) + after
+    at = body + 4 + (16 if wide else 8) + skipped
     timescale = 0
-    if not after:
+    if has_timescale:
         timescale = struct.unpack_from(">I", data, at)[0]
         at += 4
-    size = 8 if wide else 4
     value = struct.unpack_from(">Q" if wide else ">I", data, at)[0]
-    return timescale, _Field(base + at, size, value)
+    return timescale, _Field(at, 8 if wide else 4, value)
 
 
-def _edits(data: bytes, body: int, end: int, base: int, track: _Track) -> None:
-    track.edits_version = data[body]
+def _edits(data: bytes, body: int, end: int) -> list[Edit]:
+    entry = ">QqI" if data[body] == 1 else ">IiI"
     count = struct.unpack_from(">I", data, body + 4)[0]
-    entry = ">QqI" if track.edits_version == 1 else ">IiI"
     if body + 8 + count * struct.calcsize(entry) > end:
         raise ValueError("an edit list runs past its box")
-    track.edits_at = base + body + 8
-    track.edits = [struct.unpack_from(entry, data, body + 8 + i * struct.calcsize(entry)) for i in range(count)]
+    return [struct.unpack_from(entry, data, body + 8 + i * struct.calcsize(entry)) for i in range(count)]
 
 
-def _track(data: bytes, start: int, end: int, base: int) -> _Track:
-    track = _Track()
-    for kind, body, stop in _boxes(data, start, end):
+def _track(data: bytes, start: int, body: int, end: int) -> _Track:
+    track = _Track(start, end)
+    if body - start != 8:
+        raise ValueError("a track box is larger than expected")
+    for kind, at, inner, stop in _boxes(data, body, end):
         if kind == b"tkhd":
-            track.duration = _timed(data, body, base, after=8)[1]
+            track.duration = _timed(data, inner, skipped=8, has_timescale=False)[1]
+            track.header_end = stop
         elif kind == b"edts":
-            for inner, inner_body, inner_stop in _boxes(data, body, stop):
-                if inner == b"elst":
-                    _edits(data, inner_body, inner_stop, base, track)
+            track.edts = (at, stop)
+            for child, _, child_body, child_stop in _boxes(data, inner, stop):
+                if child == b"elst":
+                    track.wide_edits = data[child_body] == 1
+                    track.edits = _edits(data, child_body, child_stop)
         elif kind == b"mdia":
-            for inner, inner_body, _ in _boxes(data, body, stop):
-                if inner == b"mdhd":
-                    track.media_timescale, length = _timed(data, inner_body, base, after=0)
+            for child, _, child_body, _ in _boxes(data, inner, stop):
+                if child == b"mdhd":
+                    track.media_timescale, length = _timed(data, child_body, skipped=0, has_timescale=True)
                     track.media_duration = length.value
-                elif inner == b"hdlr":
-                    track.handler = data[inner_body + 8:inner_body + 12]
+                elif child == b"hdlr":
+                    track.handler = data[child_body + 8:child_body + 12]
     if track.duration is None:
         raise ValueError("a track has no header")
     return track
@@ -109,86 +122,140 @@ def _movie(path: Path) -> _Movie:
         while at + 8 <= size:
             f.seek(at)
             length, kind = struct.unpack(">I4s", f.read(8))
-            header = 8
             if length == 1:
-                length, header = struct.unpack(">Q", f.read(8))[0], 16
+                length = struct.unpack(">Q", f.read(8))[0]
+                if kind == b"moov":
+                    raise ValueError("its moov box is larger than expected")
             elif length == 0:
                 length = size - at
-            if length < header:
+            if length < 8:
                 break
             if kind == b"moov":
-                f.seek(at + header)
-                data = f.read(length - header)
-                return _parse(data, at + header)
+                f.seek(at)
+                return _parse(f.read(length), at, at + length == size)
             at += length
     raise ValueError("it has no moov box")
 
 
-def _parse(data: bytes, base: int) -> _Movie:
+def _parse(data: bytes, at: int, last: bool) -> _Movie:
     header, tracks = None, []
-    for kind, body, stop in _boxes(data, 0, len(data)):
+    for kind, start, body, stop in _boxes(data, 8, len(data)):
         if kind == b"mvhd":
-            header = _timed(data, body, base, after=0)
+            header = _timed(data, body, skipped=0, has_timescale=True)
         elif kind == b"trak":
-            tracks.append(_track(data, body, stop, base))
+            tracks.append(_track(data, start, body, stop))
     if header is None or not header[0]:
         raise ValueError("it has no movie header")
-    return _Movie(header[0], header[1], tracks)
+    return _Movie(at, last, data, header[0], header[1], tracks)
 
 
-def _patches(original: _Movie, result: _Movie) -> list[tuple[int, bytes]]:
-    wanted = [t for t in original.tracks if t.handler == _AUDIO]
-    found = [t for t in result.tracks if t.handler == _AUDIO]
-    if len(wanted) != len(found):
-        return []
-    before = max(t.duration.value for t in result.tracks)
-    patches = []
-    for source, track in zip(wanted, found):
-        # The original's edits only mean the same on a track that holds the same samples.
-        if (source.media_timescale, source.media_duration) != (track.media_timescale, track.media_duration):
+def _lead(edits: list[Edit]) -> int:
+    """How many empty edits the list starts with, when one edit of the track follows them; else -1."""
+    empties = sum(1 for _, media, _ in edits[:-1] if media == _EMPTY)
+    return empties if edits and empties == len(edits) - 1 and edits[-1][1] != _EMPTY else -1
+
+
+def _wanted(original: _Movie, result: _Movie) -> dict[int, list[Edit]]:
+    """The edit list each track of the result should have, by its place in `result.tracks`, where it differs."""
+
+    def scaled(length: int) -> int:
+        return (length * result.timescale + original.timescale // 2) // original.timescale
+
+    wanted = {}
+    for handler in (_AUDIO, _VIDEO):
+        theirs = [t for t in original.tracks if t.handler == handler]
+        ours = [(i, t) for i, t in enumerate(result.tracks) if t.handler == handler]
+        if len(theirs) != len(ours):
             continue
-        edits = [
-            ((length * result.timescale + original.timescale // 2) // original.timescale, media, rate)
-            for length, media, rate in source.edits
-        ]
-        if edits == track.edits:
-            continue
-        # A list of another length would move every box after it, and with them the samples.
-        if not edits or len(edits) != len(track.edits):
-            log.warning("the audio edit list was left as ffmpeg wrote it: the original's has %d entries, not %d",
-                        len(edits), len(track.edits))
-            continue
-        entry = ">QqI" if track.edits_version == 1 else ">IiI"
-        total = sum(length for length, _, _ in edits)
-        try:
-            packed = b"".join(struct.pack(entry, *edit) for edit in edits)
-            patches += [(track.edits_at, packed), (track.duration.at, track.duration.packed(total))]
-        except struct.error:
-            log.warning("the audio edit list was left as ffmpeg wrote it: the original's does not fit its fields")
-            continue
-        track.duration.value = total
-    after = max(t.duration.value for t in result.tracks)
-    if patches and after != before and result.duration.value == before:
-        patches.append((result.duration.at, result.duration.packed(after)))
-    return patches
+        for source, (i, track) in zip(theirs, ours):
+            if not source.edits:
+                continue
+            if handler == _AUDIO:
+                # The samples are copied, so the original's list means the same on them.
+                if (source.media_timescale, source.media_duration) != (track.media_timescale, track.media_duration):
+                    continue
+                edits = [(scaled(length), media, rate) for length, media, rate in source.edits]
+            else:
+                # The frames are new and ffmpeg has already moved them to start where the original's
+                # list starts, so only how long each part lasts is taken over.
+                if _lead(source.edits) < 0 or _lead(source.edits) != _lead(track.edits):
+                    continue
+                edits = [
+                    (scaled(length), media, rate)
+                    for (length, _, _), (_, media, rate) in zip(source.edits, track.edits)
+                ]
+            if edits != track.edits:
+                wanted[i] = edits
+    return wanted
 
 
-def copy_audio_edits(src: Path, dst: Path) -> bool:
-    """Write the edit list of each audio track of `src` over the one in `dst`. True when `dst` changed.
+def _box(kind: bytes, body: bytes) -> bytes:
+    return struct.pack(">I4s", 8 + len(body), kind) + body
 
-    Only numbers are overwritten in place, so nothing in `dst` moves. A file that cannot be read
-    as an MP4, or whose lists cannot take the original's, is left as it is: the phone's check
-    decides about it.
+
+def _edts(edits: list[Edit], wide: bool) -> bytes:
+    # A list that keeps its width and its length keeps its size, and the file is then changed in place.
+    wide = wide or any(
+        length > 0xFFFFFFFF or not -0x80000000 <= media <= 0x7FFFFFFF for length, media, _ in edits
+    )
+    entries = b"".join(struct.pack(">QqI" if wide else ">IiI", *edit) for edit in edits)
+    return _box(b"edts", _box(b"elst", bytes([int(wide), 0, 0, 0]) + struct.pack(">I", len(edits)) + entries))
+
+
+def _rebuilt(movie: _Movie, wanted: dict[int, list[Edit]]) -> bytes:
+    data = bytearray(movie.data)
+    before = max(t.duration.value for t in movie.tracks)
+    for i, edits in wanted.items():
+        length = movie.tracks[i].duration
+        length.value = sum(part for part, _, _ in edits)
+        data[length.at:length.at + length.size] = length.packed(length.value)
+    after = max(t.duration.value for t in movie.tracks)
+    if movie.duration.value == before:
+        data[movie.duration.at:movie.duration.at + movie.duration.size] = movie.duration.packed(after)
+
+    body, at = bytearray(), 8
+    for i, track in enumerate(movie.tracks):
+        body += data[at:track.start]
+        at = track.end
+        if i not in wanted:
+            body += data[track.start:track.end]
+            continue
+        # The list goes where the old one was, or straight after the track header.
+        cut = track.edts or (track.header_end, track.header_end)
+        edts = _edts(wanted[i], track.wide_edits)
+        body += _box(b"trak", bytes(data[track.start + 8:cut[0]]) + edts + bytes(data[cut[1]:track.end]))
+    return _box(b"moov", bytes(body + data[at:]))
+
+
+def copy_edits(src: Path, dst: Path) -> bool:
+    """Give the audio and video tracks of `dst` the edit lists of `src`. True when `dst` changed.
+
+    Audio takes the original's list whole. Video takes how long each part lasts, when both lists
+    have the same shape. No sample moves: a moov box that keeps its size is written in place, one
+    that does not is written at the end of the file and the old one becomes free space. A file
+    that cannot be read as an MP4 is left as it is, for the phone's check to judge.
     """
     try:
-        patches = _patches(_movie(src), _movie(dst))
-        if not patches:
+        movie = _movie(dst)
+        wanted = _wanted(_movie(src), movie)
+        if not wanted:
             return False
+        moov = _rebuilt(movie, wanted)
         with open(dst, "r+b") as f:
-            for at, data in patches:
-                f.seek(at)
-                f.write(data)
+            if len(moov) == len(movie.data):
+                f.seek(movie.at)
+                f.write(moov)
+            elif movie.last:
+                f.seek(movie.at)
+                f.truncate()
+                f.write(moov)
+            else:
+                f.seek(0, 2)
+                f.write(moov)
+                f.flush()
+                f.seek(movie.at + 4)
+                f.write(b"free")
     except (OSError, ValueError, struct.error, IndexError) as exc:
-        log.warning("the audio edit list was left as ffmpeg wrote it: %s", exc)
+        log.warning("the edit lists were left as ffmpeg wrote them: %s", exc)
         return False
     return True

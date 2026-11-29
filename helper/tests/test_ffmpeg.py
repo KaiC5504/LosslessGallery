@@ -138,3 +138,16 @@ def test_frame_times_are_even_within_half_a_millisecond():
     assert ffmpeg.frame_times_are_even([0.0, 0.0333, 0.0666 + 0.0004])
     assert not ffmpeg.frame_times_are_even([0.0, 0.02, 0.04, 0.073333, 0.106667])
     assert not ffmpeg.frame_times_are_even([0.0, 0.033333, 0.066667, 0.101667])
+
+
+def test_the_packet_list_counts_the_frames_the_edit_list_cuts_off(monkeypatch):
+    listing = (
+        '{"packets": [{"pts_time": "0.033333", "size": "20", "flags": "___"},'
+        ' {"pts_time": "0.000000", "size": "900", "flags": "K__"},'
+        ' {"pts_time": "0.066667", "size": "30", "flags": "_D_"}], "format": {"start_time": "0.000000"}}'
+    )
+    monkeypatch.setattr(ffmpeg, "_capture", lambda cmd, what: subprocess.CompletedProcess(cmd, 0, listing, ""))
+    packets = ffmpeg.video_packets(ffmpeg.Tools(Path("ffmpeg"), Path("ffprobe")), Path("in.mp4"))
+    assert packets.pts == [0.0, 0.033333, 0.066667]
+    assert packets.sizes == [900, 20, 30]
+    assert packets.cut == 1
