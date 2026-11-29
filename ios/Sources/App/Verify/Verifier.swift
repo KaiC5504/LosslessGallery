@@ -95,7 +95,9 @@ final class Verifier: Sendable {
             maxAudioTimingDelta: audioTimingDelta,
             ssimSamples: frames.ssimSamples,
             chromaSamples: frames.chromaSamples,
-            timestampMisses: frames.timestampMisses)
+            timestampMisses: frames.timestampMisses,
+            pcMetTarget: helper?.metTarget == true)
+        let minimums = policy.ssimMinimums(pcMetTarget: measurements.pcMetTarget)
 
         let chroma = frames.chromaSamples
         let chromaMeasured = !chroma.isEmpty && chroma.count == frames.ssimSamples.count
@@ -109,7 +111,7 @@ final class Verifier: Sendable {
         let audioIdentical = convertedAudioTracks == originalAudio.count && audioHashesEqual
             && audioTimingDelta <= policy.timestampToleranceSeconds
         let fieldsPass = frameCountMatches && timestampsMatch && audioIdentical
-            && measurements.ssimMean >= policy.ssimMeanMin && measurements.ssimWorst >= policy.ssimWorstMin
+            && measurements.ssimMean >= minimums.mean && measurements.ssimWorst >= minimums.worst
             && (chromaMean.map { $0 <= policy.chromaMeanMax } ?? false)
             && (chromaWorst.map { $0 <= policy.chromaWorstMax } ?? false)
 
@@ -123,8 +125,8 @@ final class Verifier: Sendable {
             audioIdentical: audioIdentical,
             ssimMean: measurements.ssimMean,
             ssimWorst: measurements.ssimWorst,
-            ssimMeanThreshold: policy.ssimMeanMin,
-            ssimWorstThreshold: policy.ssimWorstMin,
+            ssimMeanThreshold: minimums.mean,
+            ssimWorstThreshold: minimums.worst,
             helperVMAFMean: helper?.vmafMean,
             helperVMAFWorst1Percent: helper?.vmafP1,
             encoder: encoder,

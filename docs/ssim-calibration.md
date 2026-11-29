@@ -52,6 +52,30 @@ This is one clip. SSIM shifts with content: noisy or fast-moving footage scores 
 visual quality, so a false reject is possible. It is safe, because the original is kept, and
 both thresholds are adjustable in Settings.
 
+## Results the PC brought to its target
+
+The two defaults above come from one clip, and SSIM is not steady across footage. Two videos the
+PC had brought to its VMAF target were turned down by them on 2026-11-29:
+
+| Video | PC result | VMAF mean / worst 1% | SSIM mean | SSIM worst |
+| --- | --- | --- | --- | --- |
+| `67806.mov`, 1080p, 15 min | Balanced, cq 28 | 97.59 / 95.74 | 0.9842 | 0.9774 |
+| `67806.mov` | cq 34, what Smaller aims at | 95.96 / 93.84 | 0.9735 | 0.9651 |
+| `8523_raw.mp4`, 720x1280, 20 s | Smaller, cq 31 | 99.26 / 95.32 | 0.9852 | 0.9625 |
+
+The `67806.mov` rows are from four 20 s samples (the phone measured 0.9839 on the whole Balanced
+result). The `8523_raw.mp4` row is the whole file; its low frame, 195, sits in a fast stretch
+(0.979, 0.9625, 0.970, 0.981 on neighbouring samples) and `ssim-cal` on the PC gives the phone's
+number exactly. At cq 31 `67806.mov` reads 0.9789 with VMAF 96.87, the SSIM of the clip above at
+CRF 46, its poor encode. No pair of fixed values separates the two.
+
+So the owner decided that the PC's target decides how good a PC result is. When the helper
+reports that it met the preset's target, the phone holds the result to
+`damageSsimMeanMin` 0.96 and `damageSsimWorstMin` 0.93 instead: low enough for the rows above,
+and there to catch a result that is broken rather than slightly soft. A result the PC did not
+score, or one that missed its target, and every video converted on the phone, still has to reach
+the two defaults above.
+
 ## Colour bounds
 
 SSIM here is luma only, so a result that lost its colour would still score well. The verdict

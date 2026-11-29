@@ -56,6 +56,40 @@ final class VerificationTests: XCTestCase {
         XCTAssertEqual(policy.ssimWorstMin, 0.975)
     }
 
+    func testDamageDefaultsSitBelowTheHardFootageThePCBroughtToItsTarget() {
+        // docs/ssim-calibration.md: 0.9735 / 0.9651 and 0.9852 / 0.9625 on the two videos measured.
+        XCTAssertEqual(policy.damageSsimMeanMin, 0.96)
+        XCTAssertEqual(policy.damageSsimWorstMin, 0.93)
+        XCTAssertLessThan(policy.damageSsimMeanMin, policy.ssimMeanMin)
+        XCTAssertLessThan(policy.damageSsimWorstMin, policy.ssimWorstMin)
+    }
+
+    func testAResultThePCBroughtToItsTargetIsOnlyCheckedForDamage() {
+        var m = measurements(ssimSamples: [0.9852, 0.9625, 0.9839])
+        XCTAssertEqual(verdict(m).reason, "quality below threshold (mean 0.9772 < 0.984)")
+        m.pcMetTarget = true
+        XCTAssertTrue(verdict(m).passed)
+    }
+
+    func testDamageStillFailsAResultThePCBroughtToItsTarget() {
+        var m = measurements(ssimSamples: [0.99, 0.99, 0.92])
+        m.pcMetTarget = true
+        XCTAssertEqual(verdict(m).reason, "quality below threshold (worst 0.9200 < 0.93)")
+        m.ssimSamples = [0.95, 0.95, 0.95]
+        XCTAssertEqual(verdict(m).reason, "quality below threshold (mean 0.9500 < 0.96)")
+    }
+
+    func testPoliciesSavedBeforeTheDamageBoundsDecodeWithTheDefaults() throws {
+        let saved = Data("""
+            {"ssimMeanMin":0.99,"ssimWorstMin":0.98,"timestampToleranceSeconds":0.001,"sampleEvery":15,            "chromaMeanMax":6.6,"chromaWorstMax":10.3}
+            """.utf8)
+        let decoded = try JSONDecoder().decode(VerificationPolicy.self, from: saved)
+        XCTAssertEqual(decoded.ssimMeanMin, 0.99)
+        XCTAssertEqual(decoded.damageSsimMeanMin, 0.96)
+        XCTAssertEqual(decoded.damageSsimWorstMin, 0.93)
+        XCTAssertEqual(try JSONDecoder().decode(VerificationPolicy.self, from: JSONEncoder().encode(decoded)), decoded)
+    }
+
     func testDefaultsAreOrderedAndInRange() {
         XCTAssertGreaterThan(policy.ssimMeanMin, policy.ssimWorstMin)
         XCTAssertLessThan(policy.ssimMeanMin, 1)

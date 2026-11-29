@@ -453,3 +453,17 @@ shape of the scheduler's inputs.
 
 More than one GPU encode at once, two checks at once, a GPU scoring filter, changing the quality
 targets, a "Convert again" action, moving existing backups between folders.
+
+## 2026-11-29: the PC's target decides the quality of a PC result
+
+Decided by the owner after two videos the PC had brought to its VMAF target were turned down by
+the phone's fixed SSIM thresholds. This amends "the helper's VMAF report is recorded as
+advisory" in the safety pipeline:
+
+- A PC result whose helper report says it met the preset's target is checked on the phone for
+  damage only: SSIM mean at least 0.96 and worst sampled frame at least 0.93. Every other check
+  (decode, frame count, frame times, audio, colour) is unchanged.
+- A PC result that missed its target or was not scored, and every video converted on the phone,
+  still has to reach the configured thresholds (0.984 and 0.975 by default).
+
+The measurements are in `docs/ssim-calibration.md`.

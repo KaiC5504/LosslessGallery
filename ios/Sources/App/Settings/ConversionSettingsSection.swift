@@ -46,9 +46,13 @@ struct ConversionSettingsSection: View {
     private var verificationFooter: String {
         let mean = Self.format(Self.factoryPolicy.ssimMeanMin)
         let worst = Self.format(Self.factoryPolicy.ssimWorstMin)
-        return "A conversion is kept only when its SSIM against the original reaches both values. "
-            + "Higher is stricter: more conversions are turned down, and their originals stay as they are. "
-            + "Defaults: \(mean) and \(worst)."
+        let damageMean = Self.format(Self.factoryPolicy.damageSsimMeanMin)
+        let damageWorst = Self.format(Self.factoryPolicy.damageSsimWorstMin)
+        return "A video converted on this phone, or one the PC could not bring to its quality target, is kept "
+            + "only when its SSIM against the original reaches both values. Higher is stricter: more "
+            + "conversions are turned down, and their originals stay as they are. Defaults: \(mean) and \(worst). "
+            + "A video the PC brought to its target is checked here for damage only "
+            + "(\(damageMean) and \(damageWorst))."
     }
 
     private var policy: VerificationPolicy {

@@ -9,14 +9,24 @@ public struct VerificationPolicy: Codable, Equatable, Sendable {
     /// Mean absolute CbCr difference in 10-bit code values; see `docs/ssim-calibration.md`.
     public var chromaMeanMax: Double = 6.6
     public var chromaWorstMax: Double = 10.3
+    /// What a result must still reach once the PC has scored it and found it on target. SSIM reads
+    /// lower on noisy or fast footage at the same quality, so there it only looks for damage; see
+    /// `docs/ssim-calibration.md`.
+    public var damageSsimMeanMin: Double = 0.96
+    public var damageSsimWorstMin: Double = 0.93
 
     public init() {}
 
-    private enum CodingKeys: String, CodingKey {
-        case ssimMeanMin, ssimWorstMin, timestampToleranceSeconds, sampleEvery, chromaMeanMax, chromaWorstMax
+    public func ssimMinimums(pcMetTarget: Bool) -> (mean: Double, worst: Double) {
+        pcMetTarget ? (damageSsimMeanMin, damageSsimWorstMin) : (ssimMeanMin, ssimWorstMin)
     }
 
-    /// Policies saved before the chroma bounds existed still decode, with the default bounds.
+    private enum CodingKeys: String, CodingKey {
+        case ssimMeanMin, ssimWorstMin, timestampToleranceSeconds, sampleEvery, chromaMeanMax, chromaWorstMax
+        case damageSsimMeanMin, damageSsimWorstMin
+    }
+
+    /// Policies saved before a bound existed still decode, with its default.
     public init(from decoder: Decoder) throws {
         self.init()
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -26,6 +36,9 @@ public struct VerificationPolicy: Codable, Equatable, Sendable {
         sampleEvery = try container.decode(Int.self, forKey: .sampleEvery)
         chromaMeanMax = try container.decodeIfPresent(Double.self, forKey: .chromaMeanMax) ?? chromaMeanMax
         chromaWorstMax = try container.decodeIfPresent(Double.self, forKey: .chromaWorstMax) ?? chromaWorstMax
+        damageSsimMeanMin = try container.decodeIfPresent(Double.self, forKey: .damageSsimMeanMin) ?? damageSsimMeanMin
+        damageSsimWorstMin = try container.decodeIfPresent(Double.self, forKey: .damageSsimWorstMin)
+            ?? damageSsimWorstMin
     }
 }
 
@@ -108,6 +121,9 @@ public struct VerificationMeasurements: Sendable {
     /// One per scored frame pair, the same pairs as `ssimSamples`.
     public var chromaSamples: [Double]
     public var timestampMisses: TimestampMisses
+    /// The PC scored the result against the preset's quality target and it reached it. False for
+    /// a video converted on the phone and for a PC result that missed or was not scored.
+    public var pcMetTarget: Bool
 
     public init(
         decodeCompleted: Bool,
@@ -120,7 +136,8 @@ public struct VerificationMeasurements: Sendable {
         maxAudioTimingDelta: Double,
         ssimSamples: [Double],
         chromaSamples: [Double],
-        timestampMisses: TimestampMisses = TimestampMisses()
+        timestampMisses: TimestampMisses = TimestampMisses(),
+        pcMetTarget: Bool = false
     ) {
         self.decodeCompleted = decodeCompleted
         self.referenceFrameCount = referenceFrameCount
@@ -133,6 +150,7 @@ public struct VerificationMeasurements: Sendable {
         self.ssimSamples = ssimSamples
         self.chromaSamples = chromaSamples
         self.timestampMisses = timestampMisses
+        self.pcMetTarget = pcMetTarget
     }
 
     /// 0 when there are no samples.
@@ -184,13 +202,14 @@ public enum VerificationVerdict {
         if m.ssimSamples.isEmpty || m.ssimSamples.contains(where: { !$0.isFinite || $0 > 1 }) {
             return (false, "quality not measured")
         }
+        let minimums = policy.ssimMinimums(pcMetTarget: m.pcMetTarget)
         let mean = m.ssimMean
-        if !(mean >= policy.ssimMeanMin) {
-            return (false, "quality below threshold (mean \(format(mean)) < \(threshold(policy.ssimMeanMin)))")
+        if !(mean >= minimums.mean) {
+            return (false, "quality below threshold (mean \(format(mean)) < \(threshold(minimums.mean)))")
         }
         let worst = m.ssimWorst
-        if !(worst >= policy.ssimWorstMin) {
-            return (false, "quality below threshold (worst \(format(worst)) < \(threshold(policy.ssimWorstMin)))")
+        if !(worst >= minimums.worst) {
+            return (false, "quality below threshold (worst \(format(worst)) < \(threshold(minimums.worst)))")
         }
         if m.chromaSamples.count != m.ssimSamples.count || m.chromaSamples.contains(where: { !$0.isFinite || $0 < 0 }) {
             return (false, "colour not measured")
